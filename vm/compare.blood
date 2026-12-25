@@ -1,91 +1,166 @@
 /// Equality and order over all terms.
 ///
-/// Both work through a list of pairs instead of calling themselves, so a term may be as deep as it likes
-/// without a danger to the native stack.
+/// Both look at two terms without their parts first, which settles numbers, atoms and binaries. Parts are followed by
+/// calls, which is quickest, but only [[NESTED]] levels down. Terms that are nested deeper are worked through with a
+/// list of what is left to compare, so a term may be as deep as it likes without a danger to the native stack. Neither
+/// way keeps anything from one comparison to the next.
 namespace vm
 
 @derive(Copy)
 priv struct Pair { a: Term, b: Term, exact: bool }
 
+/// Two terms that are compared from part `at` on: an element of a tuple, a field of a map or fun, and 0 for anything else.
+@derive(Copy)
+priv struct Frame { a: Term, b: Term, exact: bool, at: u64 }
+
+/// How deep the parts of a term are followed by calls. Few terms are nested deeper, and for those a list takes over.
+priv const NESTED: u64 = 20
+
+// What looking at two terms without their parts says.
+priv const NO: u64 = 0
+priv const YES: u64 = 1
+/// Their parts have to be compared.
+priv const DEEP: u64 = 3
+
 /// `a =:= b` if `exact`, and otherwise `a == b`, for which `1` and `1.0` are the same.
 fn Heap.equal(h: Heap, a: Term, b: Term, exact: bool) -> bool {
-    if a.word == b.word { return true }
-    if exact && !(is_pointer(a.word) && is_pointer(b.word)) { return false }
-    let todo: Vec<Pair> = []
-    let p = Pair { a, b, exact }
-    loop {
-        if !equal_one(h, p, mut todo) { return false }
-        let .Some(next) = todo.try_pop() else { return true }
-        p = next
-    }
+    let quick = equal_quick(h, a, b, exact)
+    if quick != DEEP { return quick == YES }
+    let nested = equal_parts(h, a, b, exact, NESTED)
+    if nested != DEEP { return nested == YES }
+    equal_listed(h, a, b, exact)
 }
 
-/// Compares two terms as far as this can be done without their parts, which it adds to `todo`.
-priv fn equal_one(h: Heap, p: Pair, mut todo: Vec<Pair>) -> bool {
-    let a = p.a
-    let b = p.b
-    while a.is_cons() && b.is_cons() {
-        if a.word == b.word { return true }
-        let x = h.head(a)
-        let y = h.head(b)
-        if x.word != y.word {
-            // The usual list of small things needs no list of pairs.
-            if p.exact && !(is_pointer(x.word) && is_pointer(y.word)) { return false }
-            todo.push(Pair { a: x, b: y, exact: p.exact })
-        }
-        a = h.tail(a)
-        b = h.tail(b)
+/// Whether two terms are equal, as far as that shows without their parts: all but lists, tuples, funs and maps.
+@inline(always)
+priv fn equal_quick(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
+    if a.word == b.word { return YES }
+    if !(is_pointer(a.word) && is_pointer(b.word)) {
+        if exact || !(a.is_small() || b.is_small()) { return NO }
+        return if is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal { YES } else { NO }
     }
-    if a.word == b.word { return true }
-    if !p.exact && (a.is_small() || b.is_small()) {
-        return is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal
-    }
-    if !a.is_boxed() || !b.is_boxed() { return false }
-    let kind = h.kind(a)
-    let other = h.kind(b)
-    if kind != other {
-        if p.exact { return false }
-        return is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal
+    if a.is_cons() || b.is_cons() { return if a.is_cons() && b.is_cons() { DEEP } else { NO } }
+    // Tuples, maps and funs of one size, without a call.
+    let first = h.word(a, 0)
+    if first == h.word(b, 0) && first & 0xff <= (KIND_FUN << 4 | TAG_HEADER) { return if first >> 8 == 0 { YES } else { DEEP } }
+    equal_boxed(h, a, b, exact)
+}
+
+/// The same for two boxed terms that are not the same one.
+priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
+    let first = h.word(a, 0)
+    let second = h.word(b, 0)
+    let kind = first >> 4 & 15
+    if first != second {
+        // Another size is another term. Another kind is, too, unless both are numbers.
+        if exact || kind == second >> 4 & 15 { return NO }
+        return if is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal { YES } else { NO }
     }
     match kind {
-        KIND_TUPLE | KIND_FUN => {
-            let n = h.size(a)
-            if h.size(b) != n { return false }
-            for i in 0..n {
-                let x = h.field(a, i)
-                let y = h.field(b, i)
-                if x.word != y.word { todo.push(Pair { a: x, b: y, exact: p.exact }) }
-            }
-            true
-        }
-        KIND_MAP => {
-            let n = h.size(a)
-            if h.map_size(a) != h.map_size(b) { return false }
-            if h.is_tree(a) { return equal_nodes(h, h.field(a, 1), h.field(b, 1), FIRST_SHIFT, p.exact, mut todo) }
-            // Keys are always compared exactly.
-            todo.push(Pair { a: h.field(a, 0), b: h.field(b, 0), exact: true })
-            for i in 1..n { todo.push(Pair { a: h.field(a, i), b: h.field(b, i), exact: p.exact }) }
-            true
-        }
+        KIND_TUPLE | KIND_MAP | KIND_FUN => if first >> 8 == 0 { YES } else { DEEP }
         KIND_BITS => {
             let s = h.span(a)
             let t = h.span(b)
-            s.bits == t.bits && h.compare_bits(s, t) is .Equal
+            if s.bits == t.bits && h.compare_bits(s, t) is .Equal { YES } else { NO }
         }
         KIND_FLOAT => {
             let x = h.float_value(a)
             let y = h.float_value(b)
             // Since OTP 27, 0.0 and -0.0 are different terms of the same value.
-            x == y && (!p.exact || x.to_bits() == y.to_bits())
+            if x == y && (!exact || x.to_bits() == y.to_bits()) { YES } else { NO }
         }
         // The second word is only where to look first.
-        KIND_EXPORT => h.word(a, 1) == h.word(b, 1)
+        KIND_EXPORT => if h.word(a, 1) == h.word(b, 1) { YES } else { NO }
         _ => {
-            let n = h.size(a)
-            if h.size(b) != n { return false }
-            for i in 1..n + 1 { if h.word(a, i) != h.word(b, i) { return false } }
-            true
+            for i in 1..(first >> 8) + 1 { if h.word(a, i) != h.word(b, i) { return NO } }
+            YES
         }
+    }
+}
+
+/// Two parts of terms. Those without parts are settled at once, and the others are followed `left` levels down. [[DEEP]] if
+/// they are nested deeper than that.
+@inline(always)
+priv fn equal_part(h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
+    let quick = equal_quick(h, a, b, exact)
+    if quick != DEEP || left == 0 { return quick }
+    equal_parts(h, a, b, exact, left - 1)
+}
+
+/// Two lists, or two tuples, funs or maps of one size, part by part.
+priv fn equal_parts(h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
+    if a.is_cons() {
+        let x = a
+        let y = b
+        loop {
+            let part = equal_part(h, h.head(x), h.head(y), exact, left)
+            if part != YES { return part }
+            x = h.tail(x)
+            y = h.tail(y)
+            if x.word == y.word { return YES }
+            if !(x.is_cons() && y.is_cons()) { return equal_part(h, x, y, exact, left) }
+        }
+    }
+    if h.kind(a) != KIND_MAP {
+        for i in 0..h.size(a) {
+            let part = equal_part(h, h.field(a, i), h.field(b, i), exact, left)
+            if part != YES { return part }
+        }
+        return YES
+    }
+    if h.is_tree(a) != h.is_tree(b) { return NO }
+    if h.is_tree(a) {
+        if h.map_size(a) != h.map_size(b) { return NO }
+        return equal_nodes(h, h.field(a, 1), h.field(b, 1), FIRST_SHIFT, exact, left)
+    }
+    // Keys are always compared exactly.
+    let keys = equal_part(h, h.field(a, 0), h.field(b, 0), true, left)
+    if keys != YES { return keys }
+    for i in 1..h.size(a) {
+        let part = equal_part(h, h.field(a, i), h.field(b, i), exact, left)
+        if part != YES { return part }
+    }
+    YES
+}
+
+/// Two parts of terms, of which those with parts of their own wait in `todo`. False if they are different.
+@inline(always)
+priv fn equal_later(h: Heap, a: Term, b: Term, exact: bool, mut todo: Vec<Pair>) -> bool {
+    let quick = equal_quick(h, a, b, exact)
+    if quick == DEEP { todo.push(Pair { a, b, exact }) }
+    quick != NO
+}
+
+/// The same with a list of what is left to compare instead of calls, so a term may be as deep as it likes without a danger
+/// to the native stack.
+@inline(never)
+priv fn equal_listed(h: Heap, a: Term, b: Term, exact: bool) -> bool {
+    let todo: Vec<Pair> = []
+    let p = Pair { a, b, exact }
+    loop {
+        if p.a.is_cons() {
+            let x = p.a
+            let y = p.b
+            loop {
+                if !equal_later(h, h.head(x), h.head(y), p.exact, mut todo) { return false }
+                x = h.tail(x)
+                y = h.tail(y)
+                if x.word == y.word { break }
+                if !(x.is_cons() && y.is_cons()) {
+                    if !equal_later(h, x, y, p.exact, mut todo) { return false }
+                    break
+                }
+            }
+        } else if h.kind(p.a) != KIND_MAP {
+            for i in 0..h.size(p.a) { if !equal_later(h, h.field(p.a, i), h.field(p.b, i), p.exact, mut todo) { return false } }
+        } else if h.is_tree(p.a) != h.is_tree(p.b) || h.map_size(p.a) != h.map_size(p.b) { return false } else {
+            // Maps with equal keys list them in the same order. Keys are always compared exactly.
+            let x = h.entries(p.a)
+            let y = h.entries(p.b)
+            for i in 0..x.len() { if !equal_later(h, x[i].key, y[i].key, true, mut todo) || !equal_later(h, x[i].value, y[i].value, p.exact, mut todo) { return false } }
+        }
+        let .Some(next) = todo.try_pop() else { return true }
+        p = next
     }
 }
 
@@ -110,75 +185,196 @@ priv fn rank(h: Heap, t: Term) -> u64 {
     }
 }
 
-/// The order of terms. With `exact`, all integers come before all floats, which is how the keys of maps are ordered.
-priv fn compare(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool) -> std.Ordering { compare_at(world, atoms, h, a, b, exact, 0) }
+// An order as a number, so that [[DEEP]] can stand beside it.
+priv const LESS: u64 = 0
+priv const SAME: u64 = 1
+priv const MORE: u64 = 2
 
-/// The same for terms that are keys of `depth` maps around each other. Sorting the keys of a tree calls this again, the only place
-/// where depth costs native stack.
-priv fn compare_at(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64) -> std.Ordering {
-    let todo: Vec<Pair> = []
-    let p = Pair { a, b, exact }
-    loop {
-        let order = compare_one(world, atoms, h, p, depth, mut todo)
-        if !(order is .Equal) { return order }
-        let .Some(next) = todo.try_pop() else { return .Equal }
-        p = next
-    }
+@inline(always)
+priv fn as_number(order: std.Ordering) -> u64 { match order { .Less => LESS, .Equal => SAME, .Greater => MORE } }
+@inline(always)
+priv fn as_order(n: u64) -> std.Ordering { if n == LESS { .Less } else if n == SAME { .Equal } else { .Greater } }
+
+/// The order of terms. With `exact`, all integers come before all floats, which is how the keys of maps are ordered.
+@inline
+priv fn compare(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool) -> std.Ordering {
+    if a.word == b.word { return .Equal }
+    if (a.word | b.word) & 15 == TAG_SMALL { return if a.word.to_i64() < b.word.to_i64() { .Less } else { .Greater } }
+    compare_at(world, atoms, h, a, b, exact, 0)
 }
 
-/// As [[equal_one]]. What must be compared first is added to `todo` last.
-priv fn compare_one(world: World, atoms: Atoms, h: Heap, p: Pair, depth: u64, mut todo: Vec<Pair>) -> std.Ordering {
-    let a = p.a
-    let b = p.b
-    if a.word == b.word { return .Equal }
-    if a.is_small() && b.is_small() { return a.small_value().cmp(b.small_value()) }
+/// The same for terms that are keys of `depth` maps around each other. Sorting the keys of a tree calls this again.
+priv fn compare_at(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64) -> std.Ordering {
+    let quick = compare_quick(world, atoms, h, a, b, exact)
+    if quick != DEEP { return as_order(quick) }
+    let nested = compare_parts(world, atoms, h, a, b, exact, NESTED)
+    if nested != DEEP { return as_order(nested) }
+    compare_listed(world, atoms, h, a, b, exact, depth)
+}
+
+/// The order of two terms, as far as it shows without their parts: all but lists, funs, and tuples and maps of one size.
+priv fn compare_quick(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool) -> u64 {
+    if a.word == b.word { return SAME }
+    if (a.word | b.word) & 15 == TAG_SMALL { return if a.word.to_i64() < b.word.to_i64() { LESS } else { MORE } }
+    if a.is_atom() && b.is_atom() { return as_number(std.text.cmp(atoms.name((a.word >> 4).to_u32()), atoms.name((b.word >> 4).to_u32()))) }
     let ra = rank(h, a)
     let rb = rank(h, b)
-    if ra != rb { return ra.cmp(rb) }
+    if ra != rb { return if ra < rb { LESS } else { MORE } }
     match ra {
         0 => {
             let fa = h.is_float(a)
-            if p.exact && fa != h.is_float(b) { return if fa { .Greater } else { .Less } }
+            if exact && fa != h.is_float(b) { return if fa { MORE } else { LESS } }
             let order = h.compare_numbers(a, b)
-            if !p.exact || !(order is .Equal) { return order }
+            if !exact || !(order is .Equal) { return as_number(order) }
             // -0.0 before 0.0.
-            if fa { h.float_value(a).to_bits().to_i64().cmp(h.float_value(b).to_bits().to_i64()) } else { .Equal }
+            if fa { as_number(h.float_value(a).to_bits().to_i64().cmp(h.float_value(b).to_bits().to_i64())) } else { SAME }
         }
-        1 => std.text.cmp(atoms.name((a.word >> 4).to_u32()), atoms.name((b.word >> 4).to_u32()))
-        3 => compare_funs(world, atoms, h, p, mut todo)
+        2 => as_number(compare_references(atoms, h, a, b))
+        3 | 9 => DEEP
         6 => {
             let n = h.size(a)
-            if h.size(b) != n { return n.cmp(h.size(b)) }
-            push_fields(h, p, 0, n, mut todo)
-            .Equal
+            let m = h.size(b)
+            if n != m { if n < m { LESS } else { MORE } } else if n == 0 { SAME } else { DEEP }
         }
         7 => {
-            let n = h.size(a)
-            if h.map_size(a) != h.map_size(b) { return h.map_size(a).cmp(h.map_size(b)) }
-            if h.is_tree(a) {
-                compare_trees(world, atoms, h, p, depth, mut todo)
-                return .Equal
-            }
-            push_fields(h, p, 1, n, mut todo)
-            todo.push(Pair { a: h.field(a, 0), b: h.field(b, 0), exact: true })
-            .Equal
+            let n = h.map_size(a)
+            let m = h.map_size(b)
+            if n != m { if n < m { LESS } else { MORE } } else { DEEP }
         }
-        9 => {
-            todo.push(Pair { a: h.tail(a), b: h.tail(b), exact: p.exact })
-            todo.push(Pair { a: h.head(a), b: h.head(b), exact: p.exact })
-            .Equal
-        }
-        10 => h.compare_bits(h.span(a), h.span(b))
-        2 => compare_references(atoms, h, a, b)
-        _ => compare_addresses(atoms, h, a, b)
+        10 => as_number(h.compare_bits(h.span(a), h.span(b)))
+        _ => as_number(compare_addresses(atoms, h, a, b))
     }
 }
 
-priv fn push_fields(h: Heap, p: Pair, from: u64, to: u64, mut todo: Vec<Pair>) {
-    let i = to
-    while i > from {
-        i -= 1
-        todo.push(Pair { a: h.field(p.a, i), b: h.field(p.b, i), exact: p.exact })
+/// Two parts of terms. Those without parts are settled at once, and the others are followed `left` levels down. [[DEEP]] if
+/// they are nested deeper than that.
+@inline(always)
+priv fn compare_part(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
+    if a.word == b.word { return SAME }
+    if (a.word | b.word) & 15 == TAG_SMALL { return if a.word.to_i64() < b.word.to_i64() { LESS } else { MORE } }
+    // Lists, and tuples of one size, without a call.
+    let plain = if a.is_cons() { b.is_cons() } else if a.is_boxed() && b.is_boxed() {
+        let first = h.word(a, 0)
+        first == h.word(b, 0) && first & 0xff == (KIND_TUPLE << 4 | TAG_HEADER) && first >> 8 != 0
+    } else { false }
+    if !plain {
+        let quick = compare_quick(world, atoms, h, a, b, exact)
+        if quick != DEEP { return quick }
+    }
+    if left == 0 { return DEEP }
+    compare_parts(world, atoms, h, a, b, exact, left - 1)
+}
+
+/// Two lists, funs, or tuples or maps of one size, part by part: the first parts that differ decide. [[DEEP]] also for maps
+/// with many keys, which need a list.
+priv fn compare_parts(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
+    if a.is_cons() {
+        let x = a
+        let y = b
+        loop {
+            let part = compare_part(world, atoms, h, h.head(x), h.head(y), exact, left)
+            if part != SAME { return part }
+            x = h.tail(x)
+            y = h.tail(y)
+            if x.word == y.word { return SAME }
+            if !(x.is_cons() && y.is_cons()) { return compare_part(world, atoms, h, x, y, exact, left) }
+        }
+    }
+    let kind = h.kind(a)
+    let from: u64 = 0
+    if kind == KIND_MAP { if h.is_tree(a) { return DEEP } } else if kind != KIND_TUPLE {
+        let order = fun_order(world, atoms, h, a, b, exact)
+        if order != DEEP { return order }
+        from = 1
+    }
+    // The keys of a map with few keys are its first field, and always compared exactly. Then the values.
+    for i in from..h.size(a) {
+        let part = compare_part(world, atoms, h, h.field(a, i), h.field(b, i), exact || kind == KIND_MAP && i == 0, left)
+        if part != SAME { return part }
+    }
+    SAME
+}
+
+/// The same with a list of what is left to compare instead of calls, so a term may be as deep as it likes without a danger
+/// to the native stack. What must be compared first is added to the list last.
+@inline(never)
+priv fn compare_listed(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64) -> std.Ordering {
+    let todo: Vec<Frame> = []
+    let f = Frame { a, b, exact, at: 0 }
+    loop {
+        // A part that has to be looked into before the rest of `f`, which then waits.
+        let into = false
+        let inner = f
+        let walk = true
+        let from = f.at
+        if f.at == 0 {
+            let quick = compare_quick(world, atoms, h, f.a, f.b, f.exact)
+            if quick != DEEP {
+                if quick != SAME { return as_order(quick) }
+                walk = false
+            }
+        }
+        if !walk { } else if f.a.is_cons() {
+            let x = f.a
+            let y = f.b
+            loop {
+                let s = h.head(x)
+                let t = h.head(y)
+                let order = compare_quick(world, atoms, h, s, t, f.exact)
+                x = h.tail(x)
+                y = h.tail(y)
+                if order == DEEP {
+                    todo.push(Frame { a: x, b: y, exact: f.exact, at: 0 })
+                    inner = Frame { a: s, b: t, exact: f.exact, at: 0 }
+                    into = true
+                    break
+                }
+                if order != SAME { return as_order(order) }
+                if x.word == y.word { break }
+                if !(x.is_cons() && y.is_cons()) {
+                    inner = Frame { a: x, b: y, exact: f.exact, at: 0 }
+                    into = true
+                    break
+                }
+            }
+        } else {
+            let kind = h.kind(f.a)
+            if kind == KIND_MAP { if h.is_tree(f.a) {
+                compare_trees(world, atoms, h, f.a, f.b, f.exact, depth, mut todo)
+                walk = false
+            } } else if kind != KIND_TUPLE && f.at == 0 {
+                let order = fun_order(world, atoms, h, f.a, f.b, f.exact)
+                if order != DEEP {
+                    if order != SAME { return as_order(order) }
+                    walk = false
+                }
+                from = 1
+            }
+            if walk {
+                let n = h.size(f.a)
+                let i = from
+                while i < n {
+                    let s = h.field(f.a, i)
+                    let t = h.field(f.b, i)
+                    let strict = f.exact || kind == KIND_MAP && i == 0
+                    let order = compare_quick(world, atoms, h, s, t, strict)
+                    i += 1
+                    if order == DEEP {
+                        if i < n { todo.push(Frame { a: f.a, b: f.b, exact: f.exact, at: i }) }
+                        inner = Frame { a: s, b: t, exact: strict, at: 0 }
+                        into = true
+                        break
+                    }
+                    if order != SAME { return as_order(order) }
+                }
+            }
+        }
+        if into {
+            f = inner
+            continue
+        }
+        let .Some(next) = todo.try_pop() else { return .Equal }
+        f = next
     }
 }
 
@@ -186,45 +382,46 @@ priv fn push_fields(h: Heap, p: Pair, from: u64, to: u64, mut todo: Vec<Pair>) {
 priv const NESTED_KEYS: u64 = 40
 
 /// First all keys, from the smallest on, and then the values in the same order.
-priv fn compare_trees(world: World, atoms: Atoms, h: Heap, p: Pair, depth: u64, mut todo: Vec<Pair>) {
-    if h.equal(p.a, p.b, true) { return }
-    let x = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, p.a, depth + 1) } else { h.entries(p.a) }
-    let y = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, p.b, depth + 1) } else { h.entries(p.b) }
+priv fn compare_trees(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
+    if h.equal(a, b, true) { return }
+    let x = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, a, depth + 1) } else { h.entries(a) }
+    let y = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, b, depth + 1) } else { h.entries(b) }
     let i = x.len()
     while i > 0 {
         i -= 1
-        if x[i].value.word != y[i].value.word { todo.push(Pair { a: x[i].value, b: y[i].value, exact: p.exact }) }
+        if x[i].value.word != y[i].value.word { todo.push(Frame { a: x[i].value, b: y[i].value, exact, at: 0 }) }
     }
     i = x.len()
     while i > 0 {
         i -= 1
-        if x[i].key.word != y[i].key.word { todo.push(Pair { a: x[i].key, b: y[i].key, exact: true }) }
+        if x[i].key.word != y[i].key.word { todo.push(Frame { a: x[i].key, b: y[i].key, exact: true, at: 0 }) }
     }
 }
 
-/// Local funs before external ones. Local ones by module, place in it and what they captured.
-priv fn compare_funs(world: World, atoms: Atoms, h: Heap, p: Pair, mut todo: Vec<Pair>) -> std.Ordering {
-    let local = h.is_kind(p.a, KIND_FUN)
-    if local != h.is_kind(p.b, KIND_FUN) { return if local { .Less } else { .Greater } }
+/// Local funs before external ones. Local ones by module, place in it and what they captured: [[DEEP]] if that is all that
+/// is left to compare, from the second field on.
+priv fn fun_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool) -> u64 {
+    let local = h.is_kind(a, KIND_FUN)
+    if local != h.is_kind(b, KIND_FUN) { return if local { LESS } else { MORE } }
     if !local {
-        let x = world.named_by(h, p.a)
-        let y = world.named_by(h, p.b)
-        return std.text.cmp(atoms.name(x.module), atoms.name(y.module))
-            .then(std.text.cmp(atoms.name(x.function), atoms.name(y.function))).then(x.arity.cmp(y.arity))
+        let x = world.named_by(h, a)
+        let y = world.named_by(h, b)
+        return as_number(std.text.cmp(atoms.name(x.module), atoms.name(y.module))
+            .then(std.text.cmp(atoms.name(x.function), atoms.name(y.function))).then(x.arity.cmp(y.arity)))
     }
-    let n = h.size(p.a)
-    if h.field(p.a, 0).word != h.field(p.b, 0).word {
-        let x = identity(world, h, p.a)
-        let y = identity(world, h, p.b)
+    let n = h.size(a)
+    let m = h.size(b)
+    if h.field(a, 0).word != h.field(b, 0).word {
+        let x = identity(world, h, a)
+        let y = identity(world, h, b)
         let order = std.text.cmp(atoms.name(x.module), atoms.name(y.module)).then(x.old_index.small_value().cmp(y.old_index.small_value()))
-            .then(x.uniq.small_value().cmp(y.uniq.small_value())).then(n.cmp(h.size(p.b)))
-        if !(order is .Equal) { return order }
+            .then(x.uniq.small_value().cmp(y.uniq.small_value())).then(n.cmp(m))
+        if !(order is .Equal) { return as_number(order) }
         // Only `==` and `=:=` look at the rest.
-        if p.exact && (x.index != y.index || !std.slice.eq(x.digest, y.digest)) { return .Less }
+        if exact && (x.index != y.index || !std.slice.eq(x.digest, y.digest)) { return LESS }
     }
-    let order = n.cmp(h.size(p.b))
-    if order is .Equal { push_fields(h, p, 1, n, mut todo) }
-    order
+    if n != m { return if n < m { LESS } else { MORE } }
+    if n <= 1 { SAME } else { DEEP }
 }
 
 /// Pids by their numbers first, ports by their nodes first.

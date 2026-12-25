@@ -121,3 +121,100 @@ test "a map has what was put and not removed, whichever way it got there" {
         }
     }
 }
+
+test "few entries make the same map in any order, with the last of those that share a key" {
+    let seed: u64 = 5
+    for round in 0..300u64 {
+        let vm = Vm.new()
+        let h = Heap.new()
+        let keys: Vec<Term> = []
+        for i in 0..48u64 {
+            keys.push(match i % 8 {
+                0 => count(i)
+                1 => atom(i.to_u32())
+                2 => h.float(i.to_f64() - 1.0)
+                3 => h.tuple([atom(3), count(i)])
+                4 => h.binary(std.bytes.of_str("key $i"))
+                5 => h.cons(count(i), NIL)
+                6 => small(0 - i.to_i64())
+                _ => h.tuple([keys[next(mut seed) % keys.len()], h.float(i.to_f64())])
+            })
+        }
+        let (some, others) = (Vec.with_capacity<Entry>(48), Vec.with_capacity<Entry>(48))
+        let (first, second) = (Vec.with_capacity<Entry>(48), Vec.with_capacity<Entry>(48))
+        let twice = false
+        for i in 0..1 + next(mut seed) % 44 {
+            let e = Entry { key: keys[next(mut seed) % keys.len()], value: count(i) }
+            // An equal key from elsewhere is the same key.
+            if i % 5 == 0 { e.key = h.import_copy(h.export_flat(e.key)) }
+            let at: Option<u64> = .None
+            for k in 0..first.len() { if h.equal(first[k].key, e.key, true) { at = .Some(k) } }
+            if at is .Some(k) {
+                first[k] = e
+                twice = true
+            } else { first.push(e) }
+            some.push(e)
+        }
+        for i in 0..next(mut seed) % 40 {
+            let e = Entry { key: keys[next(mut seed) % keys.len()], value: count(100 + i) }
+            let known = false
+            for x in second { if h.equal(x.key, e.key, true) { known = true } }
+            if !known {
+                second.push(e)
+                others.push(e)
+            }
+        }
+        let unique = true
+        let a = map_of(vm.world, vm.core, mut h, some.clone(), mut unique)
+        assert unique != twice
+        check_map(vm, mut h, a, first, mut seed)
+        unique = true
+        let b = map_of(vm.world, vm.core, mut h, others.clone(), mut unique)
+        assert unique
+        check_map(vm, mut h, b, second, mut seed)
+        // Of two maps the second one counts, and its key is the one that stays.
+        let both = second.clone()
+        for e in first { if map_get(vm.world, vm.core, h, b, e.key) is .None { both.push(e) } }
+        let merged = map_merge(vm.world, vm.core, mut h, a, b)
+        check_map(vm, mut h, merged, both, mut seed)
+        for e in second {
+            let at = h.own.words.len()
+            for x in h.entries(merged) { if h.equal(x.key, e.key, true) { assert x.key.word == e.key.word } }
+            assert h.own.words.len() == at
+        }
+    }
+}
+
+test "a key has one hash, however deep the calls go that find it" {
+    let h = Heap.new()
+    let seed: u64 = 9
+    let terms: Vec<Term> = [count(7), atom(3), NIL]
+    for i in 0..400u64 {
+        let x = terms[next(mut seed) % terms.len()]
+        let y = terms[next(mut seed) % terms.len()]
+        terms.push(match i % 7 {
+            0 => h.tuple([x, y, count(i)])
+            1 => h.cons(x, y)
+            2 => h.float(i.to_f64() / 3.0)
+            3 => h.binary(std.bytes.of_str("some bytes, $i of them or more"))
+            4 => h.tuple([x])
+            5 => h.list([x, y, x], NIL)
+            _ => h.tuple([])
+        })
+    }
+    // Deeper than calls go, in the first field, the last field, a head and a tail.
+    let deep = [NIL, NIL, NIL, NIL]
+    for i in 0..3 * HASH_NESTED {
+        deep[0] = h.tuple([deep[0], count(i)])
+        deep[1] = h.tuple([count(i), deep[1]])
+        deep[2] = h.cons(deep[2], count(i))
+        deep[3] = h.cons(count(i), deep[3])
+    }
+    for t in deep { terms.push(t) }
+    for t in terms {
+        let listed = hash_listed(h, t, 0)
+        for left in 0..HASH_NESTED + 2 { assert hash_parts(h, t, 0, left) == listed }
+        assert hash_parts(h, t, 77, HASH_NESTED) == hash_listed(h, t, 77)
+        if is_pointer(t.word) { assert term_hash(h, t) == listed >> 64 - HASH_BITS }
+    }
+}

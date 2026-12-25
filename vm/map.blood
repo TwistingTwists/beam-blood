@@ -49,7 +49,25 @@ priv fn sorted_entries(world: World, atoms: Atoms, h: Heap, m: Term, depth: u64)
 
 priv fn map_get(world: World, core: Core, h: Heap, m: Term, key: Term) -> Option<Term> {
     if h.is_tree(m) { return tree_get(h, h.field(m, 1), key) }
-    match flat_find(world, core, h, m, key) { .Ok(i) => .Some(h.field(m, i + 1)), .Err(_) => .None }
+    let keys = h.field(m, 0)
+    let high = h.size(keys)
+    // An atom or a small number is only equal to the same word, so no order is needed to see that it is missing.
+    if !is_pointer(key.word) {
+        let from = (keys.word >> 4) + 1
+        let all = if keys.word & LITERAL == 0 { h.own.words[from..from + high] } else { h.literals.words[from..from + high] }
+        for i in 0..all.len() { if all[i] == key.word { return .Some(h.field(m, i + 1)) } }
+        return .None
+    }
+    let low: u64 = 0
+    while low < high {
+        let middle = (low + high) / 2
+        match compare(world, core.atoms, h, key, h.field(keys, middle), true) {
+            .Equal => return .Some(h.field(m, middle + 1))
+            .Less => high = middle
+            .Greater => low = middle + 1
+        }
+    }
+    .None
 }
 
 /// The map with `key` at `value`.
@@ -136,6 +154,38 @@ priv fn map_merge(world: World, core: Core, mut h: Heap, a: Term, b: Term) -> Te
         for e in h.entries(a) { if map_get(world, core, h, b, e.key) is .None { merged = map_put(world, core, mut h, merged, e.key, e.value) } }
         return merged
     }
+    if !h.is_tree(a) && !h.is_tree(b) {
+        // Both have their keys in order, so one pass finds the keys of the result in order.
+        let x = h.field(a, 0)
+        let y = h.field(b, 0)
+        let all: Vec<Entry> = Vec.with_capacity(n + m)
+        let i: u64 = 0
+        let k: u64 = 0
+        while i < n && k < m {
+            let p = h.field(x, i)
+            let q = h.field(y, k)
+            let order = if p.word == q.word { SAME } else {
+                match compare(world, core.atoms, h, p, q, true) { .Less => LESS, .Equal => SAME, .Greater => MORE }
+            }
+            if order == LESS {
+                all.push(Entry { key: p, value: h.field(a, i + 1) })
+                i += 1
+            } else {
+                all.push(Entry { key: q, value: h.field(b, k + 1) })
+                k += 1
+                if order == SAME { i += 1 }
+            }
+        }
+        while i < n {
+            all.push(Entry { key: h.field(x, i), value: h.field(a, i + 1) })
+            i += 1
+        }
+        while k < m {
+            all.push(Entry { key: h.field(y, k), value: h.field(b, k + 1) })
+            k += 1
+        }
+        return if all.len() > FLAT_MOST { tree_of(world, core, mut h, all) } else { flat(mut h, all) }
+    }
     let all = h.entries(a)
     all.append_copy(h.entries(b))
     let unique = true
@@ -157,15 +207,47 @@ priv fn map_of(world: World, core: Core, mut h: Heap, move entries: Vec<Entry>, 
         all.clear()
         for x in hashed { all.push(x.entry) }
     }
-    // The sort keeps the order of equal keys.
-    all.sort_by { x, y => compare(world, core.atoms, h, x.key, y.key, true) }
+    // Each goes to its place among those before it, and a later one replaces an earlier one with its key.
     let kept: Vec<Entry> = Vec.with_capacity(all.len())
     for e in all {
-        let last = kept.len()
-        if last > 0 && h.equal(kept[last - 1].key, e.key, true) {
+        let n = kept.len()
+        // Most of the time they come in order.
+        let low: u64 = 0
+        let high = n
+        let found = false
+        if n > 0 {
+            match compare(world, core.atoms, h, e.key, kept[n - 1].key, true) {
+                .Greater => low = n
+                .Equal => {
+                    low = n - 1
+                    found = true
+                }
+                .Less => high = n - 1
+            }
+        }
+        while !found && low < high {
+            let middle = (low + high) / 2
+            match compare(world, core.atoms, h, e.key, kept[middle].key, true) {
+                .Equal => {
+                    low = middle
+                    found = true
+                }
+                .Less => high = middle
+                .Greater => low = middle + 1
+            }
+        }
+        if found {
             unique = false
-            kept[last - 1] = e
-        } else { kept.push(e) }
+            kept[low] = e
+            continue
+        }
+        kept.push(e)
+        let i = n
+        while i > low {
+            kept[i] = kept[i - 1]
+            i -= 1
+        }
+        kept[low] = e
     }
     flat(mut h, kept)
 }
@@ -177,7 +259,10 @@ priv fn push_part(mut h: Heap, t: Term, from: u64, to: u64) {
     let n = to - from
     if t.word & LITERAL != 0 { return append(mut h.own.words, h.literals.words, at, n) }
     make_space(mut h.own.words, n)
-    for i in at..at + n { h.own.words.push(h.own.words[i]) }
+    if n <= 8 { for i in at..at + n { h.own.words.push(h.own.words[i]) } } else {
+        let end = h.own.words.len()
+        h.own.words.items.copy_within(end, at, n)
+    }
 }
 
 // ---- few keys
@@ -228,10 +313,80 @@ priv fn mixed(x: u64) -> u64 {
 /// table of atoms.
 priv fn term_hash(h: Heap, t: Term) -> u64 { if is_pointer(t.word) { deep_hash(h, t) } else { mixed(t.word) >> 64 - HASH_BITS } }
 
+/// How deep a key is hashed by calls. Below that a list of what is left does it.
+priv const HASH_NESTED: u64 = 16
+
+priv fn deep_hash(h: Heap, t: Term) -> u64 { hash_parts(h, t, 0, HASH_NESTED) >> 64 - HASH_BITS }
+
+/// `sum` with all of `t` mixed in: a list cell and then its head before its tail, an object and then its fields from
+/// the last one.
 @overflow(wrap)
-priv fn deep_hash(h: Heap, t: Term) -> u64 {
-    let sum: u64 = 0
-    let todo: Vec<Term> = [t]
+priv fn hash_parts(h: Heap, first: Term, start: u64, left: u64) -> u64 {
+    if left == 0 { return hash_listed(h, first, start) }
+    let sum = start
+    let t = first
+    while t.is_cons() {
+        sum = mixed(sum ^ TAG_CONS)
+        let x = h.head(t)
+        sum = if is_pointer(x.word) { hash_parts(h, x, sum, left - 1) } else { mixed(sum + x.word) }
+        t = h.tail(t)
+    }
+    if !t.is_boxed() { return mixed(sum + t.word) }
+    let kind = h.kind(t)
+    let n = h.size(t)
+    if kind == KIND_BITS { return hash_bits(h, t, sum) }
+    sum = mixed(sum ^ h.word(t, 0))
+    if kind < KIND_RAW {
+        let i = n
+        while i > 0 {
+            i -= 1
+            let x = h.field(t, i)
+            sum = if is_pointer(x.word) { hash_parts(h, x, sum, left - 1) } else { mixed(sum + x.word) }
+        }
+    } else {
+        // The second word of an external fun is only where to look first.
+        for i in 1..(if kind == KIND_EXPORT { 2 } else { n + 1 }) { sum = mixed(sum + h.word(t, i)) }
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn hash_bits(h: Heap, t: Term, start: u64) -> u64 {
+    let sum = start
+    let s = h.span(t)
+    sum = mixed(sum ^ (s.bits << 8 | TAG_HEADER))
+    let bytes = h.bytes(s.chunk)
+    let at = h.start(s.chunk) * 8 + s.first
+    let end = at + s.bits
+    if at % 8 == 0 {
+        while at + 64 <= end {
+            sum = mixed(sum + std.bytes.load_u64_le(bytes, at / 8))
+            at += 64
+        }
+        while at + 8 <= end {
+            sum = mixed(sum + bytes[at / 8].to_u64())
+            at += 8
+        }
+    } else {
+        // The same numbers in the same order.
+        while at + 64 <= end {
+            sum = mixed(sum + get_bits(bytes, at, 64).swap_bytes())
+            at += 64
+        }
+        while at + 8 <= end {
+            sum = mixed(sum + get_bits(bytes, at, 8))
+            at += 8
+        }
+    }
+    if at < end { sum = mixed(sum + get_bits(bytes, at, end - at)) }
+    sum
+}
+
+/// The same for terms of any depth.
+@overflow(wrap)
+priv fn hash_listed(h: Heap, first: Term, start: u64) -> u64 {
+    let sum = start
+    let todo: Vec<Term> = [first]
     while todo.try_pop() is .Some(t) {
         if t.is_cons() {
             sum = mixed(sum ^ TAG_CONS)
@@ -245,34 +400,7 @@ priv fn deep_hash(h: Heap, t: Term) -> u64 {
         }
         let kind = h.kind(t)
         let n = h.size(t)
-        if kind == KIND_BITS {
-            let s = h.span(t)
-            sum = mixed(sum ^ (s.bits << 8 | TAG_HEADER))
-            let bytes = h.bytes(s.chunk)
-            let at = h.start(s.chunk) * 8 + s.first
-            let end = at + s.bits
-            if at % 8 == 0 {
-                while at + 64 <= end {
-                    sum = mixed(sum + std.bytes.load_u64_le(bytes, at / 8))
-                    at += 64
-                }
-                while at + 8 <= end {
-                    sum = mixed(sum + bytes[at / 8].to_u64())
-                    at += 8
-                }
-            } else {
-                // The same numbers in the same order.
-                while at + 64 <= end {
-                    sum = mixed(sum + get_bits(bytes, at, 64).swap_bytes())
-                    at += 64
-                }
-                while at + 8 <= end {
-                    sum = mixed(sum + get_bits(bytes, at, 8))
-                    at += 8
-                }
-            }
-            if at < end { sum = mixed(sum + get_bits(bytes, at, end - at)) }
-        } else if kind < KIND_RAW {
+        if kind == KIND_BITS { sum = hash_bits(h, t, sum) } else if kind < KIND_RAW {
             sum = mixed(sum ^ h.word(t, 0))
             for i in 0..n { todo.push(h.field(t, i)) }
         } else {
@@ -281,7 +409,7 @@ priv fn deep_hash(h: Heap, t: Term) -> u64 {
             for i in 1..(if kind == KIND_EXPORT { 2 } else { n + 1 }) { sum = mixed(sum + h.word(t, i)) }
         }
     }
-    sum >> 64 - HASH_BITS
+    sum
 }
 
 // ---- many keys
@@ -620,25 +748,20 @@ priv fn gather(h: Heap, node: Term, shift: u64, least: u64, most: u64, mut out: 
     true
 }
 
-/// Compares two trees with equally many keys place by place, and adds to `todo` what decides.
-priv fn equal_nodes(h: Heap, a: Term, b: Term, shift: u64, exact: bool, mut todo: Vec<Pair>) -> bool {
-    if a.word == b.word { return true }
+/// Compares two trees with equally many keys place by place, as [[equal_parts]] compares terms.
+priv fn equal_nodes(h: Heap, a: Term, b: Term, shift: u64, exact: bool, left: u64) -> u64 {
+    if a.word == b.word { return YES }
     let n = h.size(a)
     let map = h.field(a, 0)
-    if h.size(b) != n || h.field(b, 0).word != map.word { return false }
+    if h.size(b) != n || h.field(b, 0).word != map.word { return NO }
     let keys = if shift == CROWD { n } else { 1 + 2 * ones(map.word >> 4 & 0xffff) }
     for i in 1..n {
         let x = h.field(a, i)
         let y = h.field(b, i)
         if x.word == y.word { continue }
-        if i >= keys {
-            if !equal_nodes(h, x, y, shift.wrapping_sub(4), exact, mut todo) { return false }
-        } else {
-            // Keys are always compared exactly.
-            let same = exact || i % 2 == 1
-            if same && !(is_pointer(x.word) && is_pointer(y.word)) { return false }
-            todo.push(Pair { a: x, b: y, exact: same })
-        }
+        // Keys are always compared exactly.
+        let part = if i >= keys { equal_nodes(h, x, y, shift.wrapping_sub(4), exact, left) } else { equal_part(h, x, y, exact || i % 2 == 1, left) }
+        if part != YES { return part }
     }
-    true
+    YES
 }

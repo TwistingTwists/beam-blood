@@ -590,8 +590,29 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
                 next = p.heap.cons(count(path_to(p.heap, p.heap.field(a.b, 1), least)), a.b)
             }
         } else {
-            found = p.heap.entries(a.b)
-            if a.a.as_count()? > found.len() { return .None }
+            let i = p.heap.map_size(a.b)
+            if a.a.as_count()? > i { return .None }
+            // The same objects in the same order as below, without a list of what was found.
+            if listed {
+                let pairs = a.c
+                while i > 0 {
+                    i -= 1
+                    let pair = p.heap.begin(KIND_TUPLE, 2)
+                    p.heap.push(flat_key(p.heap, a.b, i))
+                    p.heap.push(p.heap.field(a.b, i + 1))
+                    pairs = p.heap.cons(pair, pairs)
+                }
+                return .Some(pairs)
+            }
+            while i > 0 {
+                i -= 1
+                let item = p.heap.begin(KIND_TUPLE, 3)
+                p.heap.push(flat_key(p.heap, a.b, i))
+                p.heap.push(p.heap.field(a.b, i + 1))
+                p.heap.push(next)
+                next = item
+            }
+            return .Some(next)
         }
     }
     let i = found.len()

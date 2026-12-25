@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs unmodified .beam files on this project's VM and compares with OTP. Two minutes, or four with two releases.
+# Runs unmodified .beam files on this project's VM and compares with OTP. About five minutes, and longer with two releases.
 #
 #   vm/check.sh      needs `erl` of OTP 28 or 29 and `elixir` on PATH, and compat/atomvm/setup.sh to have run once
 #
@@ -41,6 +41,7 @@ for bin in "" ${OTHER_OTP:-}; do
   run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms
   run "regressions-$release" env OTHER_OTP= "$root/compat/regressions/run.py"
   run "inside-$release" "$root/compat/inside/run.py"
+  run "terms-$release" env WORK="$work/terms" "$root/bench/vm/terms/fuzz.sh" "$(dirname "$(command -v erl)")" 1 4000 "$VM"
   run "library-$release" "$root/compat/otp/compare.py" lists maps string binary trees small rand more
   run "functions-$release" "$root/compat/otp/functions.py"
   run "expressions-$release" "$root/compat/otp/regex.py" --vm "$VM" --count 100000 --jobs 2

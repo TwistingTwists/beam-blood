@@ -255,6 +255,57 @@ test "the order of terms is one" {
     }
 }
 
+test "two terms compare the same, however deep the calls go that do it" {
+    let seed: u64 = 8
+    let vm = Vm.new()
+    let h = Heap.new()
+    let some: Vec<Term> = [small(1), h.float(1.0), h.float(-0.0), h.float(0.0)]
+    for _ in 0..12 { some.push(random_term(mut vm, mut h, mut seed, 3)) }
+    // Built around one of two terms, so that they differ at the bottom or not at all. The last ones are deeper than calls go.
+    for depth in [1u64, 2, NESTED - 1, NESTED, NESTED + 1, 3 * NESTED] {
+        for inner in [small(1), h.float(1.0), small(2)] {
+            for shape in 0..5u64 {
+                let t = inner
+                for i in 0..depth {
+                    t = match if shape == 4 { i % 4 } else { shape } {
+                        0 => h.tuple([atom(3), t, NIL])
+                        1 => h.cons(t, NIL)
+                        2 => h.cons(NIL, t)
+                        _ => {
+                            let unique = true
+                            map_of(vm.world, vm.core, mut h, [Entry { key: small(1), value: t }], mut unique)
+                        }
+                    }
+                }
+                some.push(t)
+            }
+        }
+    }
+    for exact in [false, true] {
+        for a in some {
+            for b in some {
+                if a.word == b.word { continue }
+                let same = h.equal(a, b, exact)
+                let order = compare(vm.world, vm.core.atoms, h, a, b, exact)
+                if equal_quick(h, a, b, exact) == DEEP {
+                    assert equal_listed(h, a, b, exact) == same
+                    for left in [0u64, 1, 2, NESTED, 4 * NESTED] {
+                        let found = equal_parts(h, a, b, exact, left)
+                        assert found == DEEP || (found == YES) == same
+                    }
+                }
+                if compare_quick(vm.world, vm.core.atoms, h, a, b, exact) == DEEP {
+                    assert as_number(compare_listed(vm.world, vm.core.atoms, h, a, b, exact, 0)) == as_number(order)
+                    for left in [0u64, 1, 2, NESTED, 4 * NESTED] {
+                        let found = compare_parts(vm.world, vm.core.atoms, h, a, b, exact, left)
+                        assert found == DEEP || found == as_number(order)
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "what is no module is refused, and the engine goes on" {
     let vm = Vm.new()
     let before = vm.world.code.len()

@@ -40,7 +40,7 @@ them are of the ten modules that the milestone names: `lists` 91,000, `maps` 40,
 
 **An installed OTP boots**: `init`, `kernel`, `stdlib` and `sasl`, from OTP's own boot script. The same processes, applications and tables are
 there afterwards. [78 programs](../compat/otp/boot.py) that OTP's `erlexec` starts have the same output, error output and exit status
-as with `beam.smp`. From `erl -noshell` to the end of `halt()` it takes 0.053 seconds. The BEAM without JIT takes 0.069, and with it 0.114.
+as with `beam.smp`. From `erl -noshell` to the end of `halt()` it takes 0.050 seconds. The BEAM without JIT takes 0.065, and with it 0.106.
 
 **OTP's `crypto` and `asn1` load as they are installed**, machine code included, and so does any other library that was made for `erl_nif.h`:
 all 180 functions of that header exist. 120,000 generated calls of the two answer as on OTP.
@@ -65,6 +65,7 @@ One integer or `ok` per test is a coarse verdict, so more is checked:
 | Generated calls of built-in functions, answers different from OTP | 0 of 207,627 | 0 of 209,127 |
 | Generated calls of OTP's library modules, answers different from OTP | 0 of 305,800 | 0 of 311,900 |
 | Generated steps with `ets`, files on the disk and in memory, compressed streams, packets, counters and patterns, and mistakes of all kinds, different from OTP | 0 of 388,018 | 0 of 388,018 |
+| Random steps of comparing and sorting terms and of working with maps, different from OTP | 0 of 8,000 | 0 of 8,000 |
 | Generated regular expressions with subjects and options, different from OTP | 0 of 100,000 | 0 of 100,000 |
 | Generated calls of native libraries, 120,000 of them of `crypto` and `asn1`, and of drivers, different from OTP | 0 of 235,003 | 0 of 235,003 |
 | Calls that once had another answer than OTP, most of them generated | 0 of 16,621 | 0 of 16,621 |
@@ -109,7 +110,7 @@ memory and collections, in six ways of running. With and without the shortcuts t
 
 ```sh
 compat/atomvm/setup.sh                       # once
-vm/check.sh                                  # all of it, about two minutes
+vm/check.sh                                  # all of it, about five minutes
 OTHER_OTP=/path/to/other/bin vm/check.sh     # with the modules of two releases
 scripts/blood test vm
 ```
@@ -134,11 +135,12 @@ cores is in ADR [12](../docs/decisions/0012-one-scheduler-per-core.md).
 
 ## Speed
 
-Processes and messages take 0.81 of the time of the BEAM without JIT. Sequential code takes 3.1 times as long as there. A full replacement
-[has to beat the JIT](../docs/roadmap.md#the-gate), and for sequential code it is 5.6 times away from that.
+Processes and messages take 0.81 of the time of the BEAM without JIT. Sequential code takes 2.1 times as long as there. A full replacement
+[has to beat the JIT](../docs/roadmap.md#the-gate), and for sequential code it is 3.9 times away from that.
 
-Run in turns with the VM of 0.2, sequential code became 8% faster and the programs with processes 6% slower. [The gate of
-0.3](../docs/roadmap.md#the-gate-of-03) has the limits, and says why three programs lost more than 10%.
+Since [the gate of 0.3](../docs/roadmap.md#the-gate-of-03) sequential code has become 1.5 times as fast and processes and messages 2% faster, by
+[a loop of its own](../docs/decisions/0016-a-second-loop-for-sequential-code.md) and by comparing terms without a list. The second is measured
+by itself in [`bench/vm/terms`](../bench/vm/terms): 62 small programs take 0.85 of the time, merging two small maps a ninth, and OTP's compiler 0.94.
 
 The same `.beam` files on several machines. Medians in microseconds, lower is better. [`bench/vm`](../bench/vm) has the programs, the
 script and the results. The BEAM is OTP 28.5, once as installed and once built without its JIT.
@@ -147,40 +149,40 @@ script and the results. The BEAM is OTP 28.5, once as installed and once built w
 
 | Program | What it does | Here | BEAM, JIT | BEAM, interpreter | Here / JIT |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `spawn_one` | 150,000 processes, one after the other: start it, see it end | 77,703 | 116,828 | 111,686 | 0.67 |
-| `spawn_alive` | 100,000 processes alive at once. Each then sends one message | 61,589 | 129,673 | 123,502 | 0.47 |
-| `spawn_linked` | 90,000 linked processes, one after the other. Their exits are messages | 45,483 | 78,619 | 73,212 | 0.58 |
-| `ping` | 450,000 times there and back between two processes | 131,945 | 216,426 | 214,422 | 0.61 |
-| `pairs` | The same, 100 pairs at once | 136,395 | 221,546 | 221,841 | 0.62 |
-| `ping_100_words` | 180,000 times there and back with a list of 50 numbers | 149,442 | 163,711 | 163,244 | 0.91 |
-| `ping_100_kb` | 300 times with a list of 6,400 numbers | 30,178 | 13,465 | 14,227 | 2.24 |
-| `ping_binary` | 60,000 times with a binary of 100,000 bytes | 25,939 | 34,973 | 34,775 | 0.74 |
-| `ring` | 600,000 messages around 1,000 processes | 95,583 | 147,861 | 156,216 | 0.65 |
-| `crowd` | 600,000 messages from 100 processes to one | 50,005 | 69,497 | 69,982 | 0.72 |
-| `call` | 180,000 times what `gen_server:call` does: monitor, ask, wait, demonitor | 91,312 | 131,470 | 133,416 | 0.69 |
-| `call_behind` | 60,000 such calls with 1,000 other messages in the mailbox | 38,467 | 49,394 | 53,827 | 0.78 |
-| `search_behind` | 6,000 answers without a reference, found behind 1,000 other messages | 101,449 | 25,420 | 34,059 | 3.99 |
-| `patient` | 450,000 times there and back, waiting with a timeout that never comes | 140,376 | 242,243 | 247,887 | 0.58 |
-| `timers` | 300,000 timers set and cancelled | 46,181 | 49,081 | 50,438 | 0.94 |
+| `spawn_one` | 150,000 processes, one after the other: start it, see it end | 81,092 | 110,459 | 107,931 | 0.73 |
+| `spawn_alive` | 100,000 processes alive at once. Each then sends one message | 58,680 | 112,004 | 114,568 | 0.52 |
+| `spawn_linked` | 90,000 linked processes, one after the other. Their exits are messages | 43,819 | 74,646 | 70,681 | 0.59 |
+| `ping` | 450,000 times there and back between two processes | 125,552 | 201,532 | 204,131 | 0.62 |
+| `pairs` | The same, 100 pairs at once | 129,568 | 203,606 | 209,211 | 0.64 |
+| `ping_100_words` | 180,000 times there and back with a list of 50 numbers | 151,854 | 154,843 | 156,356 | 0.98 |
+| `ping_100_kb` | 300 times with a list of 6,400 numbers | 27,965 | 13,205 | 13,564 | 2.12 |
+| `ping_binary` | 60,000 times with a binary of 100,000 bytes | 25,192 | 32,665 | 33,230 | 0.77 |
+| `ring` | 600,000 messages around 1,000 processes | 87,873 | 138,097 | 144,269 | 0.64 |
+| `crowd` | 600,000 messages from 100 processes to one | 40,446 | 66,135 | 66,069 | 0.61 |
+| `call` | 180,000 times what `gen_server:call` does: monitor, ask, wait, demonitor | 93,194 | 122,032 | 123,540 | 0.76 |
+| `call_behind` | 60,000 such calls with 1,000 other messages in the mailbox | 38,375 | 45,975 | 49,874 | 0.83 |
+| `search_behind` | 6,000 answers without a reference, found behind 1,000 other messages | 80,495 | 24,173 | 31,347 | 3.33 |
+| `patient` | 450,000 times there and back, waiting with a timeout that never comes | 132,317 | 226,899 | 229,795 | 0.58 |
+| `timers` | 300,000 timers set and cancelled | 48,240 | 47,683 | 47,917 | 1.01 |
 | **Time here, relative to it** | | | **0.83** | **0.81** | |
 
-The last line is the geometric mean of the ratios. **One waiting process takes 959 bytes here and 1,983 or more on the BEAM**: resident memory
+The last line is the geometric mean of the ratios. **One waiting process takes 958 bytes here and 2,670 or more on the BEAM**: resident memory
 with 100,000 of them, compared with none.
 
-- **Thirteen of fifteen programs take less time here than on the BEAM**, down to 0.47. Starting a process and seeing it end takes 0.52
-  microseconds here and 0.78 there. A message there and back takes 0.29 and 0.48.
+- **Twelve of fifteen programs take less time here than on the BEAM**, down to 0.52, and `timers` as much. Starting a process and seeing it end takes 0.54
+  microseconds here and 0.74 there. A message there and back takes 0.28 and 0.45.
 - **Part of that is a head start.** The BEAM locks and counts atomically so that all its schedulers can work at once. This VM has only
   one so far and does not pay for that yet. The gate of stage 0.5 will show how much remains.
-- **Two are slower.** `search_behind` is nothing but the interpreter, looking at a thousand messages for each answer: 4.0 times. Real
+- **Two are slower.** `search_behind` is nothing but the interpreter, looking at a thousand messages for each answer: 3.3 times. Real
   calls have a reference in them, and then both skip what is older (`call_behind`). `ping_100_kb` copies a long list twice, when it is
-  sent and when it is received. The BEAM can write it straight into the heap of the receiver: 2.2 times.
+  sent and when it is received. The BEAM can write it straight into the heap of the receiver: 2.1 times.
 - **The BEAM got its best setting.** Each program ran with a scheduler per core and with a single one, and the faster of the two is in the
   table. With a single one it also got `+IOs false`: on macOS it otherwise asks the system for events before every turn, and takes
   three to four times as long. The programs run nearly everything in one process after the other, so more schedulers gain it little.
-- **AtomVM** managed the first program in 2,124 milliseconds and none of the others within 20 seconds. It is made for a few processes in
+- **AtomVM** managed the first program in 2,022 milliseconds and none of the others within 20 seconds. It is made for a few processes in
   little memory.
-- Only macOS on one computer, with other programs open. Medians of five runs. The slowest run of a program was at most 2.38 times
-  the fastest. Nothing here is about real applications.
+- Only macOS on one computer, with other programs open. Medians of five runs, each while the others used less than two of eight cores. The slowest
+  run of a program was at most 1.80 times the fastest. Nothing here is about real applications.
 
 ### Sequential code
 
@@ -188,26 +190,26 @@ Thirteen programs with one process.
 
 | Program | Here | BEAM, JIT | BEAM, interpreter | AtomVM, interpreter |
 | --- | ---: | ---: | ---: | ---: |
-| `fib` | 52,890 | 8,445 | 32,767 | 223,678 |
-| `tak` | 90,592 | 8,091 | 44,720 | 320,628 |
-| `reverse` | 74,304 | 54,473 | 41,792 | 3,204,744 |
-| `quicksort` | 97,193 | 37,438 | 51,869 | 3,782,030 |
-| `queens` | 31,586 | 4,460 | 16,967 | 186,796 |
-| `sieve` | 35,442 | 18,903 | 13,400 | 6,094,734 |
-| `floats` | 37,016 | 18,448 | 22,488 | 4,602,276 |
-| `tuples` | 57,691 | 11,933 | 20,951 | 149,716 |
-| `maps` | 32,419 | 33,794 | 13,604 | 176,725 |
-| `parse` | 96,669 | 8,069 | 50,735 | 315,273 |
-| `build` | 95,758 | 5,049 | 26,532 | 389,726 |
-| `closures` | 76,673 | 21,601 | 33,827 | 537,308 |
-| `catches` | 59,522 | 35,062 | 31,312 | 470,244 |
+| `fib` | 63,775 | 8,076 | 30,948 | 225,286 |
+| `tak` | 85,903 | 7,953 | 42,956 | 280,290 |
+| `reverse` | 72,542 | 52,710 | 39,903 | 2,900,996 |
+| `quicksort` | 93,222 | 36,702 | 49,650 | 3,657,622 |
+| `queens` | 30,275 | 4,273 | 16,159 | 185,052 |
+| `sieve` | 34,896 | 18,127 | 13,274 | 5,821,884 |
+| `floats` | 36,670 | 17,984 | 22,067 | 4,423,122 |
+| `tuples` | 57,276 | 11,689 | 20,422 | 149,396 |
+| `maps` | 26,633 | 33,254 | 13,305 | 173,353 |
+| `parse` | 94,855 | 7,807 | 48,399 | 309,434 |
+| `build` | 94,712 | 4,876 | 25,482 | 375,674 |
+| `closures` | 77,025 | 20,985 | 32,789 | 540,511 |
+| `catches` | 57,928 | 33,116 | 30,392 | 458,200 |
 | **Time here, relative to it** | | **3.9** | **2.1** | **0.09** |
 
-- **The interpreter of the BEAM is the fair rival, and it is 1.6 to 3.6 times as fast.** With the JIT it is 19 times as fast at most, and not
-  faster at all in `maps`. The largest distance, to both, is in `build`, which makes long binaries out of small pieces.
-- **Against AtomVM this engine is faster in all thirteen**, from 2.6 times for tuples to 172 for programs with much
+- **The interpreter of the BEAM is the fair rival, and it is 1.7 to 3.7 times as fast.** With the JIT it is 19 times as fast at most, and slower
+  in `maps`. The largest distance, to both, is in `build`, which makes long binaries out of small pieces.
+- **Against AtomVM this engine is faster in all thirteen**, from 2.6 times for tuples to 167 for programs with much
   garbage. A likely reason for the second, not measured, is that AtomVM keeps heaps as small as it can, for microcontrollers.
-- Medians of five runs, for AtomVM of two, each while other programs left most of the computer alone. The slowest run of a program was at most 1.24 times the fastest.
+- Medians of five runs, for AtomVM of two. The slowest run of a program was at most 1.18 times the fastest.
 
 ### Built-in libraries
 
@@ -216,20 +218,20 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 
 | | Programs | BEAM, interpreter | Least | Most | BEAM, JIT |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ets`: insert, look up, select and walk, four kinds of tables; counters, names, `match`, `foldl` | 20 | **1.42** | 0.75 | 2.48 | 1.52 |
-| `re:run`, `re:split`, `re:replace`, `re:compile` | 12 | **1.32** | 0.81 | 2.06 | 1.31 |
-| `zlib:compress/1`, 1 MB | 1 | **1.01** | | | 1.01 |
-| `zlib:uncompress/1` of that | 1 | **1.33** | | | 1.34 |
-| `crypto:hash(sha256, _)`, 1 MB | 1 | **1.03** | | | 1.01 |
-| The same with 32 bytes, 20,000 times | 1 | **1.73** | | | 1.91 |
-| `crypto:crypto_one_time/5`, AES of 1 MB | 1 | **2.37** | | | 2.24 |
-| A native function with an integer in and out | 1 | **3.65** | | | 3.95 |
+| `ets`: insert, look up, select and walk, four kinds of tables; counters, names, `match`, `foldl` | 20 | **1.34** | 0.75 | 2.14 | 1.44 |
+| `re:run`, `re:split`, `re:replace`, `re:compile` | 12 | **1.22** | 0.77 | 1.89 | 1.24 |
+| `zlib:compress/1`, 1 MB | 1 | **1.01** | | | 1.02 |
+| `zlib:uncompress/1` of that | 1 | **1.36** | | | 1.35 |
+| `crypto:hash(sha256, _)`, 1 MB | 1 | **1.05** | | | 1.04 |
+| The same with 32 bytes, 20,000 times | 1 | **1.63** | | | 1.87 |
+| `crypto:crypto_one_time/5`, AES of 1 MB | 1 | **2.38** | | | 2.34 |
+| A native function with an integer in and out | 1 | **2.73** | | | 3.33 |
 
-- **Regular expressions are slower by a third than a C library that was tuned for decades**, PCRE2 without its JIT. The engine is
+- **Regular expressions are slower by a fifth than a C library that was tuned for decades**, PCRE2 without its JIT. The engine is
   [safe Blood](../regex/README.md).
-- **A call into a native library misses its limit, which is 2 times.** The interpreter's loop around the call is the larger part of the reason:
-  without any call in it a round takes 17.8 nanoseconds here and 4.3 there, of the 26.6 that the limit allows in all. The call itself takes 29 and
-  9 nanoseconds. Two switches of stacks and an engine without `Unsafe` are in that.
+- **A call into a native library misses its limit, which is 2 times.** At the gate of 0.3 it took 3.65 times as long, and a large part of
+  that was the interpreter's loop around the call, which is faster now. What is left is the call itself. Two switches of stacks and an
+  engine without `Unsafe` are in that.
 - Of `zlib` the compression itself is the system's library here, too. Only what is around it is compared.
 
 ## What is different from the BEAM
