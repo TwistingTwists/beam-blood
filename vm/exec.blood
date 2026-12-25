@@ -91,6 +91,7 @@ priv fn forget_caller(mut core: Core, h: Heap, how: Reached) {
 @inline
 priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>, move outcome: actor.Execution<Fragment>) -> actor.Execution<Fragment> {
     note_spent(mut me.core, mut process, cx)
+    note_memory(mut me.core, mut process)
     let outcome = move outcome
     if process.again {
         process.again = false
@@ -117,6 +118,7 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
 priv fn rest(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
     tell_holders(mut p, mut cx)
     note_spent(mut me.core, mut p, cx)
+    note_memory(mut me.core, mut p)
     std.mem.swap(mut me.core.literals, mut p.heap.literals)
     std.mem.swap(mut me.core.blobs, mut p.heap.blobs)
     .Waiting

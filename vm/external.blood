@@ -241,9 +241,13 @@ priv fn decode_big(mut h: Heap, mut r: std.bytes.Reader, n: u64) -> Option<u64> 
     .Some(h.big(Big.of(negative, move words)).word)
 }
 
+/// A binary in the external form of a term, and where its bytes begin there.
+priv struct Placed { at: u64, what: Term }
+
 /// Writes a term, without the leading 131. `None` for a term that has no external form here. Below `minor` version 2
 /// atoms are in Latin-1 if they can be, and in version 0 floats are text. `sorted`: also the keys of large maps are in order.
-priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes) -> Option<()> {
+/// `long`: which binaries begin where in it, if they are not short.
+priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>) -> Option<()> {
     let todo: Vec<Term> = [t]
     while todo.try_pop() is .Some(t) {
         if t.is_small() || h.is_big(t) { encode_integer(h, t, mut out) }
@@ -289,6 +293,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     out.push_byte(if s.bits % 8 == 0 { 109 } else { 77 })
                     out.push_u32_be(bytes.len().to_u32())
                     if s.bits % 8 != 0 { out.push_byte((s.bits % 8).to_u8()) }
+                    if bytes.len() > SHORT_BYTES && s.first % 8 == 0 { long.push(Placed { at: out.len(), what: t }) }
                     out.push_bytes(bytes)
                 }
                 KIND_EXPORT => {
@@ -303,6 +308,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     // The size in front counts what comes behind it, so the fun is written apart.
                     let l = identity(world, h, t)
                     let body = std.bytes.Bytes.new()
+                    let before = long.len()
                     body.push_byte(l.arity.to_u8())
                     body.push_bytes(l.digest)
                     body.push_u32_be(l.index)
@@ -311,18 +317,19 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     encode_integer(h, l.old_index, mut body)
                     encode_integer(h, l.uniq, mut body)
                     body.push_byte(88)
-                    encode_atom(world, core, core.atoms.node, 2, mut body)
+                    encode_atom(world, core, core.atoms.node, minor, mut body)
                     for _ in 0..12u64 { body.push_byte(0) }
-                    for i in 0..l.free.to_u64() { encode(world, core, h, h.field(t, i + 1), minor, sorted, mut body)? }
+                    for i in 0..l.free.to_u64() { encode(world, core, h, h.field(t, i + 1), minor, sorted, mut body, mut long)? }
                     out.push_byte(112)
                     out.push_u32_be((body.len() + 4).to_u32())
+                    for i in before..long.len() { long[i].at += out.len() }
                     out.push_bytes(body.view_of())
                 }
                 KIND_PID => {
                     let (node, creation) = node_of(core, h, t)
                     let n = address_number(h, t)
                     out.push_byte(88)
-                    encode_atom(world, core, node, 2, mut out)
+                    encode_atom(world, core, node, minor, mut out)
                     out.push_u32_be((n & 0xffff_ffff).to_u32())
                     out.push_u32_be((n >> 32).to_u32())
                     out.push_u32_be(creation.to_u32())
@@ -331,7 +338,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     let (node, creation) = node_of(core, h, t)
                     let n = address_number(h, t)
                     out.push_byte(120)
-                    encode_atom(world, core, node, 2, mut out)
+                    encode_atom(world, core, node, minor, mut out)
                     out.push_u64_be(n)
                     out.push_u32_be(creation.to_u32())
                 }
@@ -340,7 +347,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     let numbers = reference_numbers(h, t)
                     out.push_byte(90)
                     out.push_u16_be(numbers.len().to_u16())
-                    encode_atom(world, core, node, 2, mut out)
+                    encode_atom(world, core, node, minor, mut out)
                     out.push_u32_be(creation.to_u32())
                     for n in numbers { out.push_u32_be(n.to_u32()) }
                 }

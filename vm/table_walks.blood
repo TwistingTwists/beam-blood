@@ -254,7 +254,7 @@ priv fn table_info(core: Core, mut h: Heap, cx: actor.Context<Process, Message, 
         "read_concurrency" => truth(t.frequent_reads)
         "write_concurrency" => atom(t.writers)
         "compressed" => truth(t.compressed)
-        "memory" => count(64 + t.rows.len() * 6 + t.words)
+        "memory" => count(table_words(t))
         "owner" => h.address(t.owner)
         "heir" => if t.heir != 0 && (cx.is_alive(pid_of(t.heir))) { h.address(t.heir) } else { atom(NONE) }
         "name" => atom(t.name)

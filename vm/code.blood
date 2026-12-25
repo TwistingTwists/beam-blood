@@ -666,6 +666,8 @@ pub struct Core {
     pub zone: Vec<Change>,
     /// Processes that have not ended.
     priv processes: u64,
+    /// Words that their heaps and stacks take: the sum of [[Process.weight]].
+    priv weight: u64,
     priv unique: u64,
     /// How much of what this turn has spent the process that runs knows of.
     priv counted: u64,
@@ -775,7 +777,7 @@ pub fn Vm.new() -> Vm {
         atoms: Atoms.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
         spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], driving: 0, net_kernel: 0, node_watchers: [],
         console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), sockets: [], environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, counted: 0, failure: NO_FAILURE,
-        halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0,
+        halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
     }
     let vm = Vm { world: move world, core: move core }
     install(mut vm)

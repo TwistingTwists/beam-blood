@@ -444,14 +444,18 @@ priv fn tree_get(h: Heap, root: Term, key: Term) -> Option<Term> {
     let node = root
     let shift = FIRST_SHIFT
     while shift != CROWD {
-        let map = h.field(node, 0).word >> 4
+        let words = if node.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+        let at = (node.word >> 4) + 1
+        let map = words[at] >> 4
         let bit: u64 = 1 << (hash >> shift & 15)
         if map & bit != 0 {
-            let at = 1 + 2 * ones(map & bit - 1)
-            return if is_key(h, h.field(node, at), key) { .Some(h.field(node, at + 1)) } else { .None }
+            let i = at + 1 + 2 * ones(map & bit - 1)
+            return if is_key(h, Term { word: words[i] }, key) { .Some(Term { word: words[i + 1] }) } else { .None }
         }
         if map & bit << 16 == 0 { return .None }
-        node = h.field(node, 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & bit - 1))
+        // Every key takes two places, and every node before this one takes one: all of them counted at once.
+        let keys = map & 0xffff
+        node = Term { word: words[at + 1 + ones(keys | keys << 32 | map & (bit - 1) << 16)] }
         shift = shift.wrapping_sub(4)
     }
     for i in 0..h.size(node) / 2 { if is_key(h, h.field(node, 1 + 2 * i), key) { return .Some(h.field(node, 2 + 2 * i)) } }
@@ -733,22 +737,30 @@ priv fn gather(h: Heap, node: Term, shift: u64, least: u64, most: u64, mut out: 
         for i in 0..h.size(node) / 2 { out.push(Entry { key: h.field(node, 1 + 2 * i), value: h.field(node, 2 + 2 * i) }) }
         return true
     }
-    let map = h.field(node, 0).word >> 4
+    let words = if node.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+    let at = (node.word >> 4) + 1
+    let map = words[at] >> 4
     let first = least >> shift & 15
-    let key = 1 + 2 * ones(map & (1 << first) - 1)
-    let child = 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & (1 << first) - 1)
-    for place in first..16 {
+    let before = (1 << first) - 1
+    let key = at + 1 + 2 * ones(map & before)
+    let child = at + 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & before)
+    // The places from `first` on where something is.
+    let left = (map | map >> 16) & 0xffff & ~before
+    while left != 0 {
+        let rest = left & left - 1
+        let bit = left ^ rest
+        left = rest
         // Only the first place has some that come before `least`.
-        let from = if place == first { least } else { 0 }
-        if map >> place & 1 != 0 {
-            let k = h.field(node, key)
+        let from = if bit == 1 << first { least } else { 0 }
+        if map & bit != 0 {
+            let k = Term { word: words[key] }
             if from & (1 << shift) - 1 == 0 || term_hash(h, k) & (1 << shift + 4) - 1 >= from & (1 << shift + 4) - 1 {
                 if out.len() >= most { return false }
-                out.push(Entry { key: k, value: h.field(node, key + 1) })
+                out.push(Entry { key: k, value: Term { word: words[key + 1] } })
             }
             key += 2
-        } else if map >> 16 + place & 1 != 0 {
-            if !gather(h, h.field(node, child), shift.wrapping_sub(4), from, most, mut out) { return false }
+        } else {
+            if !gather(h, Term { word: words[child] }, shift.wrapping_sub(4), from, most, mut out) { return false }
             child += 1
         }
     }

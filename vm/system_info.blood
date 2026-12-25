@@ -1,7 +1,6 @@
 /// `erlang:system_info/1` and `erlang:system_flag/2`: what this system is, and the few things about it that can be changed.
 ///
-/// What the BEAM reports of parts that this engine does not have, such as its allocators, is what it would report if they
-/// were switched off or empty.
+/// What the BEAM reports of parts that this engine does not have is what it would report if they were switched off or empty.
 namespace vm
 
 /// What the host knows of the machine.
@@ -118,8 +117,13 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list([clock, time], NIL)
         }
         "multi_scheduling" => atom(core.atoms.intern("disabled"))
-        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "decentralized_counter_groups_map" | "allocated_areas" | "alloc_util_allocators" | "compile_info" => NIL
-        "allocator" => p.heap.tuple([atom(UNDEFINED), NIL, NIL, NIL])
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "decentralized_counter_groups_map" | "compile_info" => NIL
+        "allocated_areas" => allocated_areas(world, mut core, mut p.heap)
+        "alloc_util_allocators" => allocators(mut core, mut p.heap)
+        "allocator" => {
+            let all = all_allocators(mut core, mut p.heap)
+            p.heap.tuple([atom(UNDEFINED), NIL, all, NIL])
+        }
         "taints" => {
             let all: Vec<Term> = []
             for name in core.taints { all.push(atom(name)) }
@@ -181,6 +185,12 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
 priv fn max_heap_map(world: World, mut core: Core, mut h: Heap, size: u64) -> Term { small_map(world, mut core, mut h, [("error_logger", truth(true)), ("include_shared_binaries", truth(false)), ("kill", truth(true)), ("size", count(size))]) }
 
 priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Term) -> Option<Term> {
+    if p.heap.size(what) == 3 {
+        return match core.atoms.name(p.heap.field(what, 0).as_atom()?) {
+            "allocator" | "allocator_sizes" | "memory_internal" => ask_allocators(world, mut core, mut p, what)
+            _ => .None
+        }
+    }
     if p.heap.size(what) != 2 { return .None }
     let detail = p.heap.field(what, 1)
     match core.atoms.name(p.heap.field(what, 0).as_atom()?) {
@@ -188,13 +198,9 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
             let kind = core.atoms.name(detail.as_atom()?)
             if kind == "internal" || kind == "external" { .Some(count(8)) } else { .None }
         }
-        // For each allocator asked for. The engine has none of them.
-        "allocator" | "allocator_sizes" => {
-            if detail.is_atom() { return .Some(truth(false)) }
-            let all: Vec<Term> = []
-            for one in p.heap.items(detail)? { if one.is_atom() { all.push(p.heap.tuple([one, truth(false)])) } else { return .None } }
-            .Some(p.heap.list(all, NIL))
-        }
+        // The Erlang half asks for them with a reference and puts the answers together.
+        "allocator" => leave_allocators(world, mut core, "alloc_info", detail)
+        "allocator_sizes" => leave_allocators(world, mut core, "alloc_sizes", detail)
         "cpu_topology" => .Some(atom(UNDEFINED))
         _ => .None
     }

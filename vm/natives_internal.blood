@@ -9,7 +9,7 @@ priv fn install_internal(mut vm: Vm) {
     vm.native(i, "map_to_tuple_keys", 1, internal_map_to_tuple_keys)
     vm.native(i, "map_hashmap_children", 1, internal_map_hashmap_children)
     vm.native(i, "perf_counter_unit", 0, native_time_unit)
-    vm.native(i, "no_aux_work_threads", 0, internal_one)
+    vm.native(i, "no_aux_work_threads", 0, internal_two)
     vm.native(i, "is_process_executing_dirty", 1, internal_never_a_process)
     vm.native(i, "check_dirty_process_code", 2, internal_never)
     vm.native(i, "gather_alloc_histograms", 1, internal_never)
@@ -48,6 +48,8 @@ priv fn install_internal(mut vm: Vm) {
 priv fn internal_never(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
 priv fn internal_never_a_process(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) { .Some(truth(false)) } else { .None } }
 priv fn internal_never_at_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
+/// One for the scheduler, and one that a BEAM counts in any case.
+priv fn internal_two(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(2)) }
 priv fn internal_one(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(1)) }
 priv fn native_no_coverage(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .None }
 priv fn native_coverage_mode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(NONE)) }
@@ -133,11 +135,30 @@ priv fn native_adler32_combine(world: World, mut core: Core, mut p: Process, mov
 /// The size of the external format, without compression.
 priv fn native_external_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let level: i32 = 0
-    .Some(count(packed_term(world, core, p, a, mut level)?.len()))
+    .Some(count(packed_term(world, core, p, a, mut level, mut [])?.len()))
 }
 priv fn act_term_to_iovec(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let whole = act_term_to_binary(world, mut core, mut p, mut cx, a)?
-    .Some(p.heap.list([whole], NIL))
+    let level: i32 = 0
+    let long: Vec<Placed> = []
+    let bytes = packed_term(world, core, p, a, mut level, mut long)?
+    // So it is on the BEAM: what may be compressed is no list.
+    if level != 0 { return act_term_to_binary(world, mut core, mut p, mut cx, a) }
+    // Long binaries are parts of their own. So is the mark in front of a local form.
+    let head: u64 = if bytes[1] == 121 { 6 } else { 1 }
+    let all: Vec<Term> = []
+    let from: u64 = 0
+    if head == 6 {
+        all.push(p.heap.binary(bytes[0..6]))
+        from = 6
+    }
+    for l in long {
+        let s = p.heap.span(l.what)
+        all.push(p.heap.binary(bytes[from..head + l.at]))
+        all.push(if s.bits % 8 == 0 { l.what } else { p.heap.view_bits(Span { bits: s.bits / 8 * 8, ..s }) })
+        from = head + l.at + s.bits / 8
+    }
+    if from < bytes.len() { all.push(p.heap.binary(bytes[from..])) }
+    .Some(p.heap.list(all, NIL))
 }
 
 /// How many bytes a binary keeps alive.

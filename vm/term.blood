@@ -544,6 +544,13 @@ fn Fragment.held(f: Fragment) -> [u64] { f.data[f.words.to_u64() + packed_words(
 @inline
 priv fn pack_rest(mut data: Vec<u64>, bytes: [u8], held: [u32]) {
     let i: u64 = 0
+    while i + 64 <= bytes.len() {
+        let some = bytes[i..i + 64]
+        let words = [0u64; 8]
+        for k in 0..8u64 { words[k] = std.bytes.load_u64_le(some, 8 * k) }
+        append_eight(mut data, words)
+        i += 64
+    }
     while i + 8 <= bytes.len() {
         data.push(std.bytes.load_u64_le(bytes, i))
         i += 8
@@ -559,6 +566,13 @@ priv fn pack_rest(mut data: Vec<u64>, bytes: [u8], held: [u32]) {
 /// Appends bytes `from..to` of packed ones.
 priv fn unpack(mut bytes: Vec<u8>, packed: [u64], from: u64, to: u64) {
     let i = from
+    if i % 8 == 0 { while i + 64 <= to {
+        let some = packed[i / 8..i / 8 + 8]
+        let all = [0u8; 64]
+        for k in 0..8u64 { std.bytes.store_u64_le_slice(mut all[..], 8 * k, some[k]) }
+        bytes.push_bytes(all[..])
+        i += 64
+    } }
     while i < to {
         let w = packed[i / 8] >> (8 * (i % 8))
         if i % 8 == 0 && i + 8 <= to {
@@ -574,7 +588,10 @@ priv fn unpack(mut bytes: Vec<u8>, packed: [u64], from: u64, to: u64) {
 priv fn fragment_of(move a: Area, root: Term) -> Fragment {
     let Area { words, bytes, held } = move a
     let n = words.len().to_u32()
-    if !bytes.is_empty() || !held.is_empty() { pack_rest(mut words, bytes, held) }
+    if !bytes.is_empty() || !held.is_empty() {
+        make_space(mut words, packed_words(bytes.len()) + held.len())
+        pack_rest(mut words, bytes, held)
+    }
     Fragment { data: move words, words: n, bytes: bytes.len().to_u32(), root }
 }
 
@@ -619,11 +636,11 @@ fn Heap.literal(mut h: Heap, t: Term) -> Term {
 priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, t: Term, flat: bool) -> Term {
     if !is_own(t.word) { return t }
     let scan = to.words.len()
-    let root = copy_object(mut to, words, t.word)
+    let root = copy_object(words, bytes, packed, mut to, mut blobs, t.word, flat)
     while scan < to.words.len() {
         let w = to.words[scan]
         if is_own(w) {
-            let copied = copy_object(mut to, words, w)
+            let copied = copy_object(words, bytes, packed, mut to, mut blobs, w, flat)
             to.words[scan] = copied
         } else if w & 15 == TAG_HEADER {
             if w >> 4 & 15 >= KIND_RAW {
@@ -633,10 +650,7 @@ priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut bl
                     blobs.hold(i)
                 } }
                 scan += w >> 8
-            } else if w == header(KIND_BITS, 3) && is_own(to.words[scan + 1]) {
-                copy_view(words, bytes, packed, mut to, mut blobs, scan, flat)
-                scan += 3
-            }
+            } else if w == header(KIND_BITS, 3) { scan += 3 }
         }
         scan += 1
     }
@@ -644,43 +658,58 @@ priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut bl
 }
 
 @inline(always)
-priv fn copy_object(mut to: Area, words: [u64], pointer: u64) -> u64 {
+priv fn copy_object(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, pointer: u64, flat: bool) -> u64 {
     let at = pointer >> 4
     let new = to.words.len()
+    let first = words[at]
     if pointer & 15 == TAG_CONS {
-        to.words.push(words[at])
+        to.words.push(first)
         to.words.push(words[at + 1])
-    } else { append(mut to.words, words, at, 1 + (words[at] >> 8)) }
+    } else if first == header(KIND_BITS, 3) && is_own(words[at + 1]) { copy_view(words, bytes, packed, mut to, mut blobs, at, flat) } else { append(mut to.words, words, at, 1 + (first >> 8)) }
     new << 4 | pointer & 15
 }
 
-/// Gives the bit string whose header is at `scan` a chunk of its own.
-priv fn copy_view(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, scan: u64, flat: bool) {
-    let chunk = to.words[scan + 1] >> 4
-    let first = to.words[scan + 2] >> 4
-    let bits = to.words[scan + 3] >> 4
+/// Copies the bit string at `at`, and right behind it a chunk of its own with only the bytes in view.
+priv fn copy_view(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, at: u64, flat: bool) {
+    let chunk = words[at + 1] >> 4
+    let first = words[at + 2] >> 4
+    let bits = words[at + 3]
     let start = words[chunk + 1]
-    let used = (first % 8 + bits + 7) / 8
-    let new = to.words.len()
-    to.words.push(header(KIND_CHUNK, 3))
-    to.words[scan + 1] = new << 4 | TAG_BOXED
+    let used = (first % 8 + (bits >> 4) + 7) / 8
+    let there = to.words.len() + 4 << 4 | TAG_BOXED
     if start & OUTSIDE != 0 && used >= BLOB && !flat {
+        append_eight(mut to.words, [header(KIND_BITS, 3), there, first << 4, bits, header(KIND_CHUNK, 3), start, 0, 0])
         let i = (start & 0xffff_ffff).to_u32()
-        to.words.push(start)
-        to.words.push(0)
-        to.words.push(0)
         to.held.push(i)
         blobs.hold(i)
         return
     }
-    to.words.push(to.bytes.len())
-    to.words.push(used)
-    to.words.push(used)
-    to.words[scan + 2] = first % 8 << 4
+    append_eight(mut to.words, [header(KIND_BITS, 3), there, first % 8 << 4, bits, header(KIND_CHUNK, 3), to.bytes.len(), used, used])
     let from = first / 8
     if start & OUTSIDE != 0 { to.bytes.push_bytes(blobs.all[start & ~OUTSIDE].bytes[from..from + used]) } else if packed.is_empty() {
-        to.bytes.push_bytes(bytes[start + from..start + from + used])
+        append_bytes(mut to.bytes, bytes, start + from, used)
     } else { unpack(mut to.bytes, packed, start + from, start + from + used) }
+}
+
+@inline
+priv fn append_eight(mut to: Vec<u64>, all: [u64; 8]) {
+    let end = to.len()
+    make_space(mut to, 8)
+    to.items.copy_from_slice(end, all[..], 0, 8)
+}
+
+/// Appends `from[at..at + n]`. Most binaries are short, for which a few steps are quicker than a call.
+@inline
+priv fn append_bytes(mut to: Vec<u8>, from: [u8], at: u64, n: u64) {
+    if n > 32 || at + n + 8 > from.len() { return to.push_bytes(from[at..at + n]) }
+    let end = to.len() + n
+    let i = at
+    // The last step takes some bytes too many.
+    while i < at + n {
+        to.push_u64_le(std.bytes.load_u64_le(from, i))
+        i += 8
+    }
+    to.truncate(end)
 }
 
 /// Appends the words of a small message, which lead to no bytes.
@@ -701,7 +730,12 @@ priv fn relocate(mut words: Vec<u64>, base: u64, bytes: u64, root: u64, mark: u6
     let i: u64 = 0
     while i < new.len() {
         let w = new[i]
-        if is_own(w) { new[i] = w + by } else if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+        if is_own(w) { new[i] = w + by } else if w == header(KIND_BITS, 3) && i + 8 <= new.len() && new[i + 4] == header(KIND_CHUNK, 3) {
+            // As [[copy_view]] lays them out.
+            if is_own(new[i + 1]) { new[i + 1] += by }
+            if new[i + 5] & OUTSIDE == 0 { new[i + 5] += bytes }
+            i += 7
+        } else if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
             if w >> 4 & 15 == KIND_CHUNK && new[i + 1] & OUTSIDE == 0 { new[i + 1] += bytes }
             i += w >> 8
         }

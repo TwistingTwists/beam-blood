@@ -63,6 +63,11 @@ priv fn native_binary_to_list_part(world: World, mut core: Core, mut p: Process,
     .Some(p.heap.string(bytes[from - 1..to], NIL))
 }
 
+/// Up to this size `iolist_to_iovec` copies a binary.
+priv const COPIED_BYTES: u64 = 512
+/// Above this size `term_to_iovec` does not.
+priv const SHORT_BYTES: u64 = 64
+
 /// Adds nested lists of bytes and binaries to `out`, whose last byte holds `out_bits % 8` bits if that is not
 /// 0. False if there is something else. Only `loose` data may have bit strings.
 priv fn flatten(h: Heap, data: Term, loose: bool, mut out: Vec<u8>, mut out_bits: u64) -> bool {
@@ -124,8 +129,39 @@ priv fn native_iolist_to_binary(world: World, mut core: Core, mut p: Process, mo
     .Some(p.heap.binary(io_bytes(p.heap, a.a)?))
 }
 priv fn native_iolist_to_iovec(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let whole = native_iolist_to_binary(world, mut core, mut p, a)?
-    .Some(if p.heap.span(whole).bits == 0 { NIL } else { p.heap.cons(whole, NIL) })
+    if p.heap.is_binary(a.a) { return .Some(if p.heap.span(a.a).bits == 0 { NIL } else { p.heap.cons(a.a, NIL) }) }
+    if !a.a.is_cons() && !a.a.is_nil() { return .None }
+    let all: Vec<Term> = []
+    let out: Vec<u8> = []
+    let bits: u64 = 0
+    let todo: Vec<Term> = [a.a]
+    while todo.try_pop() is .Some(t) {
+        if t.is_cons() && p.heap.head(t).is_cons() {
+            todo.push(p.heap.tail(t))
+            todo.push(p.heap.head(t))
+            continue
+        }
+        // What is long stays as it is, and the rest is put together.
+        let x = if t.is_cons() { p.heap.head(t) } else { t }
+        let long = p.heap.is_binary(x) && p.heap.span(x).bits > COPIED_BYTES * 8 && p.heap.span(x).first % 8 == 0
+        if long {
+            if out.len() > 0 { all.push(p.heap.binary(out)) }
+            out.clear()
+            all.push(x)
+        } else if t.is_cons() {
+            if x.is_small() {
+                if x.word >> 4 > 255 { return .None }
+                out.push((x.word >> 4).to_u8())
+            } else if !flatten(p.heap, x, false, mut out, mut bits) { return .None }
+        } else if !flatten(p.heap, t, false, mut out, mut bits) { return .None }
+        if t.is_cons() {
+            let tail = p.heap.tail(t)
+            if tail.is_small() { return .None }
+            todo.push(tail)
+        }
+    }
+    if out.len() > 0 { all.push(p.heap.binary(out)) }
+    .Some(p.heap.list(all, NIL))
 }
 priv fn native_iolist_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(io_bytes(p.heap, a.a)?.len())) }
 priv fn native_bitstring_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -374,14 +410,14 @@ priv fn decode_whole(world: World, mut core: Core, mut h: Heap, bytes: [u8], saf
 }
 priv fn native_term_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let level: i32 = 0
-    .Some(p.heap.binary(packed_term(world, core, p, a, mut level)?))
+    .Some(p.heap.binary(packed_term(world, core, p, a, mut level, mut [])?))
 }
 /// The host has to do the compressing, so that the result is the same as OTP's, byte for byte.
 priv fn act_term_to_binary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let answer = host_answer(mut p)
     if answer is .Some(t) { if p.heap.is_binary(t) { return .Some(t) } }
     let level: i32 = 0
-    let bytes = packed_term(world, core, p, a, mut level)?
+    let bytes = packed_term(world, core, p, a, mut level, mut [])?
     // It did not help, or there is nothing to gain.
     if answer is .Some(_) || level == 0 || bytes.len() < 6 { return .Some(p.heap.binary(bytes)) }
     let number = new_request(mut core, mut p)?
@@ -405,8 +441,8 @@ pub fn Vm.squeezed(mut vm: Vm, number: u64, size: u64, packed: Option<Vec<u8>>) 
     std.mem.swap(mut h.blobs, mut vm.core.blobs)
     .Answer { number, answer: move answer }
 }
-/// The external form without compression, and which level of that the options ask for.
-priv fn packed_term(world: World, core: Core, p: Process, a: Args, mut level: i32) -> Option<Vec<u8>> {
+/// The external form without compression, and which level of that the options ask for. `long` as for [[encode]].
+priv fn packed_term(world: World, core: Core, p: Process, a: Args, mut level: i32, mut long: Vec<Placed>) -> Option<Vec<u8>> {
     let minor: u64 = 2
     let local = false
     let deterministic = false
@@ -419,7 +455,7 @@ priv fn packed_term(world: World, core: Core, p: Process, a: Args, mut level: i3
     }
     if local && deterministic { return .None }
     let out = std.bytes.Bytes.new()
-    encode(world, core, p.heap, a.a, minor, deterministic, mut out)?
+    encode(world, core, p.heap, a.a, minor, deterministic, mut out, mut long)?
     let plain = out.view_of().to_vec()
     let whole: Vec<u8> = [131]
     if local {

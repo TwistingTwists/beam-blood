@@ -18,7 +18,10 @@ Others are libraries that happen to be linked into the emulator: `prim_file`, `p
    and answers with bytes or with the name of an error. The engine makes the term. So `vm` keeps `caps: []` and has no `Unsafe`,
    and `vm/cli` knows no terms.
 4. **A library that has a standard of its own is used, not rewritten**, if programs can see its exact output. Compressed data comes from
-   the system's `zlib`, which OTP links on this system, too.
+   the system's `zlib`, which OTP links on this system, too. `zstd`, new in OTP 28, is the same with one difference: OTP carries a copy of
+   that library inside the emulator, and macOS has none. So this VM opens an installed `libzstd` when the module `zstd` is loaded
+   (stage 3 of 0.4: `vm/nif/zstd.c`). Without one, loading the module fails and says why. Two versions of the library may compress the same data to
+   different bytes, and each can read what the other wrote.
 5. **What nothing refers to any more is ended by its owner.** Open files, compressed streams, compiled patterns and counters are
    *resources*: entries in the table of long binaries, with the same count. When the last reference goes, in a heap, a message or a table,
    the engine tells the host to close what is behind it. Native libraries will get their resources from the same table.

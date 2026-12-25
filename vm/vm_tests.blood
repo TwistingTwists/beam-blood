@@ -67,7 +67,7 @@ test "a term survives a collection, a message and the external format" {
         assert other.export_flat(arrived) == sent
 
         let out = std.bytes.Bytes.new()
-        let .Some(_) = encode(vm.world, vm.core, other, arrived, 2, false, mut out) else { assert false; return }
+        let .Some(_) = encode(vm.world, vm.core, other, arrived, 2, false, mut out, mut []) else { assert false; return }
         let at: u64 = 0
         let .Some(back) = decode(vm.world, mut vm.core, mut other, out.view_of(), mut at, Reading { safe: true }) else { assert false; return }
         assert at == out.len()
@@ -222,7 +222,7 @@ test "damaged bytes are no term, or another one, but never a trap" {
         let h = Heap.new()
         let t = random_term(mut vm, mut h, mut seed, 10 + round % 20)
         let out = std.bytes.Bytes.new()
-        let .Some(_) = encode(vm.world, vm.core, h, t, round % 3, round % 2 == 0, mut out) else { assert false; return }
+        let .Some(_) = encode(vm.world, vm.core, h, t, round % 3, round % 2 == 0, mut out, mut []) else { assert false; return }
         for _ in 0..100 {
             let bytes = out.view_of().to_vec()
             let i = next(mut seed) % bytes.len()

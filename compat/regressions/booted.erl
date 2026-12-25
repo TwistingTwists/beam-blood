@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0]).
+-export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0]).
 
 say(X) -> io:format("~0p~n", [X]).
 
@@ -15,6 +15,23 @@ stopped_with_sockets() -> spawn(fun() -> _ = pair([]), receive never -> ok end e
 first_killed() -> say([erts_internal:is_system_process(P) || P <- [whereis(init), whereis(erts_code_purger), whereis(kernel_sup), self()]]), exit(whereis(init), kill), receive after 10000 -> say(still_there) end.
 supervisor_killed() -> logger:set_primary_config(level, none), exit(whereis(kernel_sup), kill), receive after 10000 -> say(still_there) end.
 halted_with_words() -> halt("some words").
+
+%% What is there takes other amounts in each system, but what a program adds is as much in both.
+memory_for_what() ->
+    All = erlang:memory(), M = maps:from_list(All),
+    say([K || {K, _} <- All]),
+    say([[N > 0 || {_, N} <- All], maps:get(total, M) =:= maps:get(processes, M) + maps:get(system, M),
+        maps:get(system, M) >= lists:sum([maps:get(K, M) || K <- [atom, binary, code, ets]])]),
+    What = [binary, ets, processes, atom, code], Before = erlang:memory(What),
+    B = binary:copy(<<"abcd">>, 1000000), T = ets:new(t, []), [ets:insert(T, {I, lists:seq(1, 20)}) || I <- lists:seq(1, 10000)], L = lists:seq(1, 200000),
+    say([{K, (N - O) div 1000000} || {{K, O}, {K, N}} <- lists:zip(Before, erlang:memory(What)), K =/= processes]),
+    More = erlang:memory(processes) - proplists:get_value(processes, Before),
+    say({More > 3000000, More < 20000000, byte_size(B), length(L)}),
+    say([try erlang:memory(X) of [] -> []; N -> N > 0 catch E:R -> {E, R} end || X <- [ets, [], foo, [foo], "a", 1, low, maximum, [total, foo]]]),
+    Names = erlang:system_info(alloc_util_allocators), say(Names),
+    say([lists:sort([K || K <- Names, V <- [erlang:system_info({Q, K})], [{instance, _, I} | _] <- [V], lists:keymember(mbcs, 1, I)]) || Q <- [allocator, allocator_sizes]]),
+    say([try erlang:system_info(X) of _ -> ok catch E:R -> {E, R} end || X <- [{allocator, foo}, {allocator, [foo]}, {allocator_sizes, 1}, {memory_internal, a, []}, {memory_internal, make_ref(), [foo]},
+        {memory_internal, make_ref(), a}, {memory_internal, make_ref(), []}, {allocator_sizes, make_ref(), [ets_alloc]}]]).
 
 %% ---- sockets
 

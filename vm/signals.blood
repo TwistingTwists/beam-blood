@@ -283,10 +283,14 @@ priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message
     .Term(move f)
 }
 
-/// Takes what is in [[Core.scratch]], in as much memory as it needs. A large one goes itself.
+/// Takes what is in [[Core.scratch]], in as much memory as it needs. A large one goes itself, unless much of its memory is not in use.
 priv fn Core.scratch_out(mut core: Core, root: Term) -> Fragment {
     let n = core.scratch.words.len()
-    if n > 1024 { return fragment_of(move std.mem.replace(mut core.scratch, Area.new()), root) }
+    if n > 1024 && core.scratch.words.cap() <= 2 * n {
+        // Often another one of that size follows, and making room step by step would copy it once more.
+        let next = Area { words: Vec.with_capacity(std.num.min(n + packed_words(core.scratch.bytes.len()), 65_536)), bytes: Vec.with_capacity(std.num.min(core.scratch.bytes.len(), 262_144)), held: [] }
+        return fragment_of(move std.mem.replace(mut core.scratch, move next), root)
+    }
     let data: Vec<u64> = Vec.with_capacity(n + packed_words(core.scratch.bytes.len()) + core.scratch.held.len())
     append(mut data, core.scratch.words, 0, n)
     pack_rest(mut data, core.scratch.bytes, core.scratch.held)

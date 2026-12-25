@@ -96,6 +96,14 @@ priv fn Blobs.put_aside(mut b: Blobs, at: u64) {
         return
     } }
 }
+/// What all of them take, for whoever adds up memory.
+fn Blobs.bytes(b: Blobs) -> u64 {
+    let n = b.all.cap() * std.mem.size_of<Blob>()
+    for one in b.all { n += one.bytes.cap() }
+    for one in b.spare { n += one.cap() }
+    n
+}
+
 /// Room for `n` bytes. What is in it does not matter to whoever asks for this.
 fn Blobs.any_room(mut b: Blobs, n: u64) -> Vec<u8> {
     if n >= SPARE_LEAST {

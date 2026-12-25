@@ -465,7 +465,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         }
         23 => {
             let out = std.bytes.Bytes.new()
-            let _ = encode(world, core, h, a, 2, false, mut out)
+            let _ = encode(world, core, h, a, 2, false, mut out, mut [])
             let whole: Vec<u8> = [131]
             whole.push_bytes(out.view_of())
             core.talk[SAID] = Gate.keep(whole)
@@ -737,7 +737,8 @@ priv fn open_library(world: World, mut core: Core, mut p: Process, mut cx: actor
     for l in core.libraries { if l.unit == unit { return library_error("reload", "NIF library already loaded (reload disallowed since OTP 20).") } }
     let why: Vec<u8> = Vec.filled(4096, 0)
     let about: Vec<u64> = Vec.filled(4, 0)
-    let file = std.bytes.of_str("$path.so")
+    // This one is part of the program, as it is on the BEAM, whatever the path says.
+    let file = std.bytes.of_str(if core.atoms.name(module) == "zstd" { ":zstd" } else { "$path.so" })
     file.push(0)
     let at = Gate.open(file, mut why, mut about)
     if at == 0 {

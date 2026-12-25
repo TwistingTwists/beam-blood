@@ -1,0 +1,136 @@
+/// How much memory there is and what for: what `erlang:memory/0,1` adds up.
+///
+/// The BEAM answers from its allocators, one for each purpose, and the Erlang half of OTP asks them. Here nothing is
+/// allocated for one purpose or another, so each of the names stands for what is kept for that purpose and counts it when
+/// somebody asks: bytes in use, of which the parts nobody looks after are not in any sum.
+namespace vm
+
+/// The allocators of a BEAM. Programs ask for them by these names.
+priv const ALLOCATORS: [str; 10] = [
+    "temp_alloc", "sl_alloc", "std_alloc", "ll_alloc", "eheap_alloc", "ets_alloc", "fix_alloc", "literal_alloc", "binary_alloc", "driver_alloc",
+]
+/// Those that it has beside them and that do not say what is in use.
+priv const OTHER_ALLOCATORS: [str; 4] = ["sys_alloc", "mseg_alloc", "sys_aligned_alloc", "literal_mmap"]
+
+/// Notes how much memory a process keeps, for the sum of all.
+@inline
+priv fn note_memory(mut core: Core, mut p: Process) {
+    let now = p.heap.own.words.cap() + p.heap.own.bytes.cap() / 8 + p.stack.cap()
+    if now != p.weight {
+        core.weight = core.weight + now - p.weight
+        p.weight = now
+    }
+}
+
+priv fn names_of(mut core: Core, mut h: Heap, names: [str]) -> Term {
+    let all: Vec<Term> = []
+    for n in names { all.push(atom(core.atoms.intern(n))) }
+    h.list(all, NIL)
+}
+priv fn allocators(mut core: Core, mut h: Heap) -> Term { names_of(mut core, mut h, ALLOCATORS[..]) }
+priv fn all_allocators(mut core: Core, mut h: Heap) -> Term {
+    let names: Vec<str> = []
+    for n in OTHER_ALLOCATORS { names.push(n.clone()) }
+    for n in ALLOCATORS { names.push(n.clone()) }
+    names_of(mut core, mut h, names)
+}
+
+priv fn is_among(all: [str], name: str) -> bool {
+    for one in all { if one == name { return true } }
+    false
+}
+
+/// Bytes in use for what the BEAM has this allocator for.
+priv fn bytes_for(world: World, core: Core, h: Heap, allocator: str) -> u64 {
+    match allocator {
+        "eheap_alloc" => 8 * core.weight
+        "fix_alloc" => core.processes * std.mem.size_of<Process>()
+        "ets_alloc" => {
+            let n = 0
+            for t in core.tables.all { n += 8 * table_words(t) }
+            n
+        }
+        "binary_alloc" => h.blobs.bytes()
+        "literal_alloc" => 8 * h.literals.words.cap() + h.literals.bytes.cap()
+        _ => 0
+    }
+}
+
+/// Words of a table: what `ets:info(Table, memory)` answers.
+priv fn table_words(t: Table) -> u64 { 64 + t.rows.len() * 6 + t.words }
+
+/// `{Purpose, Bytes}` of what no allocator is asked for, with the names that the BEAM uses.
+priv fn allocated_areas(world: World, mut core: Core, mut h: Heap) -> Term {
+    let texts = core.atoms.text_bytes()
+    let atoms = core.atoms.count() * 56
+    let modules = world.modules.cap() * std.mem.size_of<Loaded>()
+    let exports = world.exports.cap() * std.mem.size_of<Export>()
+    let lambdas = world.lambdas.cap() * std.mem.size_of<Lambda>()
+    let code = world.code_bytes()
+    let all = [
+        h.tuple([atom(core.atoms.intern("atom_space")), count(texts), count(texts)]), named_count(mut core, mut h, "atom_table", atoms),
+        named_count(mut core, mut h, "module_table", modules), named_count(mut core, mut h, "export_table", exports),
+        named_count(mut core, mut h, "fun_table", lambdas), named_count(mut core, mut h, "loaded_code", code),
+        // All of these, which no allocator has in its sum.
+        named_count(mut core, mut h, "external_alloc", texts + atoms + modules + exports + lambdas + code),
+    ]
+    h.list(all, NIL)
+}
+
+/// The bytes of the instructions and of the tables they refer to.
+priv fn World.code_bytes(w: World) -> u64 {
+    w.code.cap() * std.mem.size_of<Op>() + w.matches.cap() * std.mem.size_of<Match>() + w.fields.cap() * std.mem.size_of<Field>() + w.segments.cap() * std.mem.size_of<Segment>()
+        + 4 * w.lists.cap() + 8 * w.constants.cap() + w.strings.cap() + w.functions.cap() * std.mem.size_of<Function>() + w.places.cap() * std.mem.size_of<Place>()
+}
+
+/// `system_info({Question, Allocators})` belongs to the Erlang half.
+priv fn leave_allocators(world: World, mut core: Core, function: str, of: Term) -> Option<Term> {
+    core.instead = [of.word, TAG_NIL, TAG_NIL]
+    core.failure.go = .Some(world.named(ERLANG, core.atoms.intern(function), 1))
+    .None
+}
+
+/// `{size, Now, Most, MostEver}`, or the same of something else. Nobody keeps the largest.
+priv fn amount(mut core: Core, mut h: Heap, name: str, n: u64) -> Term { h.tuple([atom(core.atoms.intern(name)), count(n), count(n), count(n)]) }
+
+/// `system_info({Question, Reference, Allocators})`: each scheduler sends what its allocators have. This is how the Erlang half asks.
+priv fn ask_allocators(world: World, mut core: Core, mut p: Process, question: Term) -> Option<Term> {
+    let reference = p.heap.field(question, 1)
+    if !p.heap.is_kind(reference, KIND_REFERENCE) { return .None }
+    let names: Vec<str> = []
+    for one in p.heap.items(p.heap.field(question, 2))? {
+        let name = core.atoms.name(one.as_atom()?).to_owned()
+        if !is_among(ALLOCATORS[..], name) && !is_among(OTHER_ALLOCATORS[..], name) { return .None }
+        names.push(move name)
+    }
+    if names.is_empty() { return .None }
+    note_memory(mut core, mut p)
+    let all: Vec<Term> = []
+    for name in names {
+        let own = atom(core.atoms.intern(name))
+        let n = bytes_for(world, core, p.heap, name)
+        let parts: Vec<Term> = []
+        if name == "fix_alloc" {
+            let kinds = [p.heap.tuple([atom(core.atoms.intern("proc")), count(n), count(n)])]
+            let kinds = p.heap.list(kinds, NIL)
+            parts.push(p.heap.tuple([atom(core.atoms.intern("fix_types")), kinds]))
+        }
+        for kind in ["mbcs", "sbcs"] {
+            let here = if kind == "mbcs" { n } else { 0 }
+            let blocks = NIL
+            if here > 0 {
+                let size = p.heap.list([amount(mut core, mut p.heap, "size", here)], NIL)
+                blocks = p.heap.list([p.heap.tuple([own, size])], NIL)
+            }
+            let both = [p.heap.tuple([atom(core.atoms.intern("blocks")), blocks]), amount(mut core, mut p.heap, "carriers_size", here)]
+            let both = p.heap.list(both, NIL)
+            parts.push(p.heap.tuple([atom(core.atoms.intern(kind)), both]))
+        }
+        // The BEAM says no more than that it has these.
+        let parts = if is_among(ALLOCATORS[..], name) { p.heap.list(parts, NIL) } else { NIL }
+        all.push(p.heap.tuple([own, count(1), parts]))
+    }
+    let list = p.heap.list(all, NIL)
+    p.inbox.push(p.heap.tuple([reference, count(1), list]))
+    .Some(truth(true))
+}

@@ -95,8 +95,27 @@ terms() ->
         show(order, [S], fun() -> {A < B, A == B, A =:= B, A =:= binary_to_term(term_to_binary(A)), [erlang:phash2(X) || X <- lists:sort([A, B, a, [A]])]} end), S4 end),
     S3 = many(60, S2, fun(S) -> large_maps(S) end),
     New = [list_to_atom("made_" ++ [C | "_just_now"]) || C <- "qbxamcdzklvfnt"],
-    many(150, S3, fun(S) -> small_maps(New, S) end),
+    S4 = many(150, S3, fun(S) -> small_maps(New, S) end),
+    many(600, S4, fun pieces/1),
     ok.
+
+%% Which binaries stay whole in a vector, and what is put together: that shows in what `writev` or a stream of `zstd` gets at once.
+pieces(S) ->
+    {Kind, S1} = random(4, S), {L, S2} = lists:mapfoldl(fun(_, SI) -> piece(SI) end, S1, lists:seq(1, Kind * 2 + 1)),
+    Cut = fun(V) when is_list(V) -> [byte_size(B) || B <- V]; (B) -> {whole, byte_size(B)} end,
+    %% Not `local`, which writes over the end of its memory in OTP if there is a fun.
+    {O, S3} = pick([[], [], [], [{compressed, 0}], [compressed], [{compressed, 10}], [{minor_version, 1}]], S2),
+    {Tail, S4} = pick([[], [], <<>>, binary:copy(<<"tail">>, 200), 1, a], S3),
+    show({erlang, iolist_to_iovec}, [S], fun() -> V = erlang:iolist_to_iovec([[L | L] | Tail]), {Cut(V), erlang:md5(V)} end),
+    show({erlang, iolist_to_iovec}, [first, S], fun() -> [Cut(erlang:iolist_to_iovec(X)) || X <- L, not is_integer(X)] end),
+    show({erlang, term_to_iovec}, [S, O], fun() -> V = erlang:term_to_iovec({L, #{a => hd(L)}, fun() -> L end}, O), Cut(V) end),
+    show({erlang, term_to_iovec}, [local, S], fun() -> Cut(erlang:term_to_iovec([Tail | L], [local])) end),
+    show({erlang, term_to_iovec}, [back, S], fun() -> [[binary_to_term(iolist_to_binary(erlang:term_to_iovec(X))) =:= X, Cut(erlang:term_to_iovec(X))] || X <- [Tail | L]] end),
+    S4.
+piece(S) ->
+    {Kind, S1} = random(9, S), {Near, S2} = random(5, S1), {Size, S3} = pick([64, 64, 512, 512, 3000, 20], S2), N = Size + Near - 2, {At, S4} = random(9, S3),
+    <<_:At, Off:N/binary, _/bits>> = <<_:8, Sub/binary>> = binary:copy(<<"0123456789">>, 400),
+    {case Kind of 0 -> At; 1 -> [N rem 256, [], At]; 2 -> Off; 3 -> binary:part(Sub, At, N); 4 -> [Off, [Off | Sub]]; 5 when At =:= 0 -> <<Off/binary, 1:3>>; _ -> binary:copy(<<"x">>, N) end, S4}.
 
 %% The keys of a small map have an order that programs see: atoms in that in which they were made, those that are there from the start first.
 small_maps(New, S) ->

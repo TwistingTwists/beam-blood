@@ -513,6 +513,9 @@ static size_t say(unsigned char *to, size_t room, const char *what)
     return n;
 }
 
+/* A library that is always there, as it is in the BEAM. Its name has a colon in front. */
+extern ErlNifEntry *own_zstd(void);
+
 void *open_file_of(const char *path) { return dlopen(path, interface_minor() >= 18 ? RTLD_NOW | RTLD_LOCAL : RTLD_NOW); }
 
 /* Opens a library. Answers its address, or 0 with a text in `why`, and in about[0] how long that is and in about[1] which kind of
@@ -520,23 +523,27 @@ void *open_file_of(const char *path) { return dlopen(path, interface_minor() >= 
 Word vm_nif_open(const char *path, unsigned char *why, size_t room, Word *about, size_t about_size)
 {
     (void)about_size;
-    void *handle = open_file_of(path);
-    if (!handle) {
+    bool own = !strcmp(path, ":zstd");
+    ErlNifEntry *entry = own ? own_zstd() : NULL;
+    void *handle = own ? NULL : open_file_of(path);
+    if (!handle && !entry) {
         const char *e = dlerror();
         about[0] = say(why, room, e ? e : "");
         about[1] = 1;
         return 0;
     }
-    ErlNifEntry *(*init)(void) = (ErlNifEntry * (*)(void)) dlsym(handle, "nif_init");
-    if (!init) init = (ErlNifEntry * (*)(void)) dlsym(handle, "_nif_init");
-    if (!init) {
-        const char *e = dlerror();
-        about[0] = say(why, room, e ? e : "");
-        about[1] = 2;
-        dlclose(handle);
-        return 0;
+    if (!own) {
+        ErlNifEntry *(*init)(void) = (ErlNifEntry * (*)(void)) dlsym(handle, "nif_init");
+        if (!init) init = (ErlNifEntry * (*)(void)) dlsym(handle, "_nif_init");
+        if (!init) {
+            const char *e = dlerror();
+            about[0] = say(why, room, e ? e : "");
+            about[1] = 2;
+            dlclose(handle);
+            return 0;
+        }
+        entry = init();
     }
-    ErlNifEntry *entry = init();
     if (!entry) {
         about[0] = 0, about[1] = 3;
         dlclose(handle);
@@ -589,7 +596,7 @@ void library_done(struct Library *l)
         if (l->entry->unload) l->entry->unload(env, l->data);
         enif_free_env(env);
     }
-    dlclose(l->handle);
+    if (l->handle) dlclose(l->handle);
     free(l);
 }
 void vm_nif_close(Word library) { library_done((struct Library *)library); }

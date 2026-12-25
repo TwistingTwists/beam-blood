@@ -241,7 +241,7 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 - **A call into a native library misses its limit, which is 2 times.** At the gate of 0.3 it took 3.65 times as long, and a large part of
   that was the interpreter's loop around the call, which is faster now. What is left is the call itself. Two switches of stacks and an
   engine without `Unsafe` are in that.
-- Of `zlib` the compression itself is the system's library here, too. Only what is around it is compared.
+- Of `zlib` and `zstd` the compression itself is done by a library here, too. Only what is around it is compared.
 
 ## What is different from the BEAM
 
@@ -270,6 +270,10 @@ Known, and not hidden by the tests above:
 - **What a driver can tell apart**: long data may reach `outputv` in fewer or more pieces, if it had been cut out of longer binaries. The numbers of ports
   are larger, and a newer port may have a smaller one, which `otp_5119` of OTP's `port_SUITE` does not accept. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
 - **Nobody is warned** when a program switches on the functions that are only for tests, `erts_debug:set_internal_state/2`.
+- **`erlang:memory/0` adds up what is kept, not what allocators have handed out.** Nothing here is allocated for one purpose or another. What a program
+  adds, such as a large binary or the rows of a table, counts as much as on the BEAM, the sum of all is smaller, and nobody keeps the largest there ever was.
+- **`zstd` needs an installed `libzstd`**, which OTP brings along inside the emulator. Without one that module cannot be loaded. The same data may be compressed to
+  other bytes if the version of the library is another.
 - **There is no port `forker`** in the list of ports. On the BEAM it belongs to the program that starts others.
 - **`dbg` can write trace files, but nothing is traced yet.** That is a part of the test ladder.
 - **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
@@ -296,7 +300,7 @@ Known, and not hidden by the tests above:
 | `process.blood`, `signals.blood`, `timers.blood` | What one process consists of, what processes tell each other, and when |
 | `ports.blood`, `sockets.blood`, `persistent.blood`, `counters.blood` | Opening ports and asking about them, sockets, `persistent_term`, `atomics` and `counters` |
 | `tables.blood`, `table_walks.blood`, `specifications.blood` | `ets`: single rows, everything that goes through a table, match specifications |
-| `boot.blood`, `versions.blood`, `system_info.blood`, `terminal.blood` | What starts first, two versions of a module and purging, what a system says about itself, standard input and output |
+| `boot.blood`, `versions.blood`, `system_info.blood`, `memory_info.blood`, `terminal.blood` | What starts first, two versions of a module and purging, what a system says about itself, standard input and output |
 | `resources.blood`, `disk.blood`, `codecs.blood`, `expressions.blood` | Things that end with the last reference to them: open files, compressed streams, patterns |
 | `natives*.blood`, `number.blood`, `floats.blood`, `dates.blood`, `phash.blood`, `md5.blood`, `random.blood` | Built-in functions |
 | `atomvm.blood` | 19 functions that only AtomVM's libraries need, and only they get |

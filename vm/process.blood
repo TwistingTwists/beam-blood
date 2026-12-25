@@ -74,6 +74,8 @@ pub struct Process {
     priv searches: Vec<Matching>,
     /// A function of a native library that goes on in the next turn: its address and how many arguments it takes. Otherwise 0.
     priv later: (u64, u64),
+    /// Words that its heap and stack took after its last turn.
+    priv weight: u64,
     /// Whether its last turn ended because it waits.
     priv waits: bool,
     /// Whether the host gets what the first function returns.
@@ -133,7 +135,7 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
         inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
         me: 0, name: NO_NAME, parent: 0, leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], aliases: [], holds: [], kept: [], asking: 0,
         traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), waits: false,
-        report: false, collections: 0, reductions: 0,
+        report: false, collections: 0, reductions: 0, weight: 0,
     }
 }
 
@@ -147,6 +149,7 @@ priv struct Spare { heap: Vec<u64>, stack: Vec<u64>, saved: Vec<u64> }
 /// Keeps the memory of an ended process if it is not much.
 priv fn process_end(mut core: Core, move p: Process) {
     core.processes -= 1
+    core.weight -= p.weight
     for i in p.heap.own.held { core.blobs.release(i) }
     if core.spares.len() >= 256 || p.heap.own.words.cap() > 1024 || p.stack.cap() > 256 { return }
     let Process { heap, stack, saved, .. } = move p
