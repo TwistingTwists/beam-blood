@@ -48,31 +48,51 @@ priv const LONGEST_NAME: u64 = 50
 
 priv fn install_packets(mut vm: Vm) { vm.native("erlang", "decode_packet", 3, native_decode_packet) }
 
+/// A kind of packets by its name, and whether texts in it become binaries.
+priv fn named_cut(name: str) -> Option<(Cut, bool)> {
+    .Some(match name {
+        "raw" => (.Raw, false)
+        "asn1" => (.Asn1, false)
+        "sunrm" => (.Record, false)
+        "cdr" => (.Cdr, false)
+        "fcgi" => (.Fcgi, false)
+        "line" => (.Line, false)
+        "tpkt" => (.Tpkt, false)
+        "http" => (.Start, false)
+        "httph" => (.Headers, false)
+        "http_bin" => (.Start, true)
+        "httph_bin" => (.Headers, true)
+        "ssl_tls" => (.Tls, false)
+        _ => return .None
+    })
+}
+
+/// The first packet in what a socket has read: 0 if there has to be more, 1 if it is there, 2 if there can be none. Then its size, as
+/// far as it is known, and for HTTP and TLS what it says.
+fn socket_packet(mut core: Core, mut h: Heap, move bytes: Vec<u8>, name: str, most: u64, longest_line: u64) -> (u64, u64, u64) {
+    let .Some((cut, as_binaries)) = named_cut(name) else { return (2, 0, 0) }
+    let n = bytes.len()
+    let size = match packet_extent(bytes, cut, most, longest_line, 10) {
+        .Invalid => return (2, 0, 0)
+        .More => return (0, 0, 0)
+        .Whole(size) => size
+    }
+    if size == 0 || size > n { return (0, size, 0) }
+    if !(cut == .Start || cut == .Headers || cut == .Tls) { return (1, size, 0) }
+    bytes.truncate(size)
+    let whole = h.binary_of(move bytes)
+    let s = h.span(whole)
+    let t = if cut == .Tls { tls_term(mut core, mut h, s, size) } else { http_term(mut core, mut h, s, size, cut == .Headers, as_binaries) }
+    (1, size, t.word)
+}
+
 priv fn native_decode_packet(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let as_binaries = false
     let cut = Cut.Raw
+    let as_binaries = false
     if a.a.as_atom() is .Some(name) {
-        cut = match core.atoms.name(name) {
-            "raw" => .Raw
-            "asn1" => .Asn1
-            "sunrm" => .Record
-            "cdr" => .Cdr
-            "fcgi" => .Fcgi
-            "line" => .Line
-            "tpkt" => .Tpkt
-            "http" => .Start
-            "httph" => .Headers
-            "http_bin" => {
-                as_binaries = true
-                .Start
-            }
-            "httph_bin" => {
-                as_binaries = true
-                .Headers
-            }
-            "ssl_tls" => .Tls
-            _ => return core.told("badopt")
-        }
+        let .Some(found) = named_cut(core.atoms.name(name)) else { return core.told("badopt") }
+        cut = found.0
+        as_binaries = found.1
     } else {
         cut = match a.a.as_count() {
             .Some(0) => .Raw

@@ -62,5 +62,6 @@ Until stage 3 this VM had one kind of port, for programs. The engine started the
 - *Everything on the first thread, and `wx` left out.* One thread less. But then an installed OTP has an application that cannot start.
 
 **Consequences.** `os:cmd/1`, `open_port/2`, `erl_tar`, `ram_file`, `dbg` with trace files and `wx` run on OTP's own code. A driver can bring down
-everything, as on the BEAM. The sockets of `gen_tcp`, which are a driver inside of the BEAM, come with stage 0.4. What a driver can still tell apart is
+everything, as on the BEAM. The sockets of `gen_tcp` and `gen_udp` are drivers inside of the BEAM, and since stage 0.4 also
+[here](../../vm/nif/sockets.c), made with the same header as all others. What a driver can still tell apart is
 in [the list of differences](../../vm/README.md#what-is-different-from-the-beam).

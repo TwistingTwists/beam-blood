@@ -255,8 +255,13 @@ priv fn assignment(name: [u8], value: [u8]) -> Vec<u8> {
 
 /// The port that `t` means, by its name or itself, if it is open.
 priv fn open_port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
-    let address = if t.as_atom() is .Some(name) { core.names.lookup(name)? } else if h.is_kind(t, KIND_PORT) { h.as_address(t)? } else { return .None }
+    let address = port_at(core, h, t)?
     if port_is_open(core, address) { .Some(address) } else { .None }
+}
+/// The port that `t` means if one can ask about it.
+priv fn port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
+    let address = if t.as_atom() is .Some(name) { core.names.lookup(name)? } else if h.is_kind(t, KIND_PORT) { h.as_address(t)? } else { return .None }
+    if port_is_there(core, address) { .Some(address) } else { .None }
 }
 /// An answer about a port that is not there. Whoever was linked to it hears of its end first.
 priv fn no_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, answer: u32) -> Option<Term> {
@@ -304,14 +309,14 @@ priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: a
     ask_port(mut core, mut p, mut cx, to, work, data)
 }
 priv fn act_port_control(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let .Some(to) = port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
     let .Some(n) = operation(a.b) else { return .Some(atom(BADARG)) }
     let .Some(bytes) = io_bytes(p.heap, a.c) else { return .Some(atom(BADARG)) }
     let data = p.heap.binary_of(move bytes)
     ask_port(mut core, mut p, mut cx, to, n << 8 | CONTROL, data)
 }
 priv fn act_port_call(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let .Some(to) = port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
     let .Some(n) = operation(a.b) else { return .Some(atom(BADARG)) }
     let out = std.bytes.Bytes.new()
     let _ = encode(world, core, p.heap, a.c, 2, false, mut out)
@@ -335,7 +340,7 @@ priv fn act_port_connect(world: World, mut core: Core, mut p: Process, mut cx: a
 }
 priv fn act_port_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_PORT) && !a.a.is_atom() { return .Some(atom(if is_absent(a.b) { BADARG } else { core.atoms.intern("badtype") })) }
-    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, UNDEFINED) }
+    let .Some(to) = port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, UNDEFINED) }
     let what = if is_absent(a.b) { NIL } else { p.heap.tuple([a.b]) }
     ask_port(mut core, mut p, mut cx, to, INFORM, what)
 }

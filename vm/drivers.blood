@@ -36,6 +36,8 @@ priv struct Front {
     input: u64, output: u64,
     /// For everybody else it has ended, but its driver still has something to write.
     lingers: bool,
+    /// It is closed but still has something to write. Until that is done one can ask about it.
+    writes: bool,
     /// Who hears that it is closed when it is, or 0.
     closer: u64,
 }
@@ -72,16 +74,19 @@ priv const FORCED: u64 = 0x8000_0000_0000_0000
 
 // What the host's half says about a port after each job.
 priv const IS_BUSY: u64 = 1
+priv const IS_CLOSING: u64 = 2
 priv const HAS_ENDED: u64 = 4
 priv const UNLINKS: u64 = 8
 priv const ACKNOWLEDGED: u64 = 16
 priv const NEW_LIMITS: u64 = 32
 
 priv fn port_is_open(core: Core, address: u64) -> bool { if front(core, address) is .Some(d) { !d.lingers } else { false } }
-/// The ports that can be used, in the order of their places in the table.
+/// Whether one can ask something about a port, for that is possible until it has written everything.
+priv fn port_is_there(core: Core, address: u64) -> bool { if front(core, address) is .Some(d) { !d.lingers || d.writes } else { false } }
+/// The ports that there are, in the order of their places in the table.
 priv fn open_ports(core: Core) -> Vec<u64> {
     let all: Vec<u64> = []
-    for a in core.doors.keys_view() { if port_is_open(core, a) { all.push(a.rotate_left(32)) } }
+    for a in core.doors.keys_view() { if port_is_there(core, a) { all.push(a.rotate_left(32)) } }
     all.sort()
     for i in 0..all.len() { all[i] = all[i].rotate_left(32) }
     all
@@ -308,7 +313,7 @@ priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 let _ = drive(world, mut core, mut p, mut cx, LOST, 1)
             }
         }
-        m => if d.lingers { undelivered(mut p.heap.blobs, mut cx, p.me, move m) } else {
+        m => if d.lingers && !(d.writes && asks(m)) { undelivered(mut p.heap.blobs, mut cx, p.me, move m) } else {
             match move m {
                 .Do { from, reference, work, data } => do_for(world, mut core, mut p, mut cx, d, from, reference, work, move data)
                 .Exit { from, link, reason, .. } => {
@@ -323,6 +328,9 @@ priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         }
     }
 }
+
+/// Whether this is a question about the port, or for its driver.
+priv fn asks(m: Message) -> bool { if m is .Do { work, .. } { work & 255 == INFORM || work & 255 == CONTROL || work & 255 == CALL } else { false } }
 
 /// What a process asks of the port by a signal.
 priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, d: Front, from: u64, reference: u64, work: u64, move data: Fragment) needs { Gate } {
@@ -473,6 +481,7 @@ priv fn take_note(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
         if at != 0 { d.state.at = at }
         d.state.input += input
         d.state.busy = flags & IS_BUSY != 0
+        d.state.writes = flags & (IS_CLOSING | HAS_ENDED) == IS_CLOSING
         if flags & NEW_LIMITS != 0 {
             d.state.low = low
             d.state.high = high
@@ -604,7 +613,7 @@ priv fn open_door(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     let (low, high): (u64, u64) = if s.limits is .Some(l) { l } else if can & NO_QUEUE_LIMIT != 0 { (0, std.u64.MAX) } else { (4096, 8192) }
     let state = Front {
         driver: at, can, at: 0, opener: p.me, reference, flags: s.flags, line: s.line, queued: 0, low, high, full: false, busy: false, parallel: s.parallel, input: 0,
-        output: 0, lingers: false, closer: 0,
+        output: 0, lingers: false, writes: false, closer: 0,
     }
     let q = new_port(world, mut core, mut p.heap, p.me, p.leader, name)
     q.links.heard(p.me, p.links.next(true))
@@ -655,7 +664,7 @@ priv fn port_of_driver(world: World, mut core: Core, mut h: Heap, mut cx: actor.
     if !cx.is_alive(pid_of(owner)) { return 0 }
     let q = new_port(world, mut core, mut h, owner, 0, name)
     let version = q.links.set(owner, true) ?? 1
-    let state = Front { at, opener: 0, reference: 0, flags: 0, line: 0, queued: 0, low: 4096, high: 8192, full: false, busy: false, parallel: false, input: 0, output: 0, lingers: false, closer: 0, ..d }
+    let state = Front { at, opener: 0, reference: 0, flags: 0, line: 0, queued: 0, low: 4096, high: 8192, full: false, busy: false, parallel: false, input: 0, output: 0, lingers: false, writes: false, closer: 0, ..d }
     let .Some(address) = place_port(mut core, mut cx, move q, state) else { return 0 }
     signal(mut h.blobs, mut cx, owner, .Tie { from: address, version })
     address

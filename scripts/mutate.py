@@ -119,6 +119,27 @@ OUTSIDE = [
     ("vm", "libraries.blood", "        if !(vm.world.code[p.pc.to_u64()] is .Builtin { .. }) { cx.refund(1) }\n", "", "a call that asks the system is paid twice"),
     ("vm", "maths.blood", "    if x.is_none() && h.is_big(t) { let _ = core.fail(atom(BADARITH)) }\n", "", "an integer that is too large for a float is no number"),
     ("vm", "maths.blood", "return if p.heap.float_value(t).is_finite() { .Some(t) } else { core.fail(atom(BADARITH)) }", "return .Some(t)", "infinity is an answer"),
+    ("vm/nif", "sockets.c", "(n == 1 && size > 0xff) || ", "", "a packet that is too long gets a head that is too small"),
+    ("vm", "natives_process.blood", "SYSTEM, .None)?.as_count() == .Some(1)", "SYSTEM, .None)?.as_count()? == 1", "init cannot ask about processes that have ended"),
+]
+
+# The drivers of sockets. compat/otp/compare.py judges these with the part `sockets`, in half a minute, and only `scripts/mutate.py sockets` does it.
+SOCKETS = [
+    ("vm/nif", "sockets.c", "    if (s->active == ONCE) s->active = PASSIVE;\n    else if (s->active == COUNTED", "    if (s->active == COUNTED", "a socket that is active once stays active"),
+    ("vm/nif", "sockets.c", " && parts[0] != atoms[A_HTTP_ERROR];", ";", "after a line that is wrong come headers"),
+    ("vm/nif", "sockets.c", "    if (s->from && there) memmove(s->in, s->in + s->from, there);\n", "", "what has not been read is lost when room is made"),
+    ("vm/nif", "sockets.c", "    if (s->told_owner) return;\n", "", "an owner hears twice that a connection has been closed"),
+    ("vm/nif", "sockets.c", "        if (left <= s->low) release_sender(s, 0);\n", "        if (!left) release_sender(s, 0);\n", "a sender waits until everything is written"),
+    ("vm/nif", "sockets.c", "        if (s->file >= 0 && !s->before_file) return send_file(s);\n", "", "what is sent during a file comes before it"),
+    ("vm/nif", "sockets.c", "size_t pass = written < n ? 0 : written - n + skip;", "size_t pass = written < n ? 0 : written + skip;", "the head of a packet counts as part of it"),
+    ("vm/nif", "sockets.c", "    if (s->first) return refuse(EALREADY, to);\n", "", "two can wait for the same bytes"),
+    ("vm/nif", "sockets.c", "    if (code == HAS_CLOSED && s->state & IS_CONNECTED) s->tells_sender = true;\n", "", "the first to send after the end does not hear that it was closed"),
+    ("vm/nif", "sockets.c", "        *at = r->next;\n        if (s->last == &r->next) s->last = at;\n", "        *at = r->next;\n", "the last who waits for a connection ends and the next is forgotten"),
+    ("vm/nif", "sockets.c", "if (before && driver_sizeq(s->port) >= s->high)", "if (driver_sizeq(s->port) >= s->high)", "the first to leave something has to wait"),
+    ("vm", "drivers.blood", "        d.state.writes = flags & (IS_CLOSING | HAS_ENDED) == IS_CLOSING\n", "", "one cannot ask about a port that still writes"),
+    ("vm/nif", "sockets.c", "        if (how) s->knows = true;\n", "", "one who could not close their side hears of a reset"),
+    ("vm/nif", "sockets.c", "        tell_owner(s, code);\n        return close_file(s);\n", "        return;\n", "a socket stays open after sending has failed"),
+    ("vm/nif", "sockets.c", "        s->shuts = true;\n", "", "a direction is closed before everything is written"),
 ]
 
 
@@ -126,8 +147,8 @@ WORKERS = 4
 
 
 def named(only):
-    others = {"native": NATIVE, "inside": INSIDE, "outside": OUTSIDE}
-    return others.get(only) or [m for m in MUTANTS if only in m[4] or only == m[0]] or [m for m in NATIVE + INSIDE + OUTSIDE if only in m[4]]
+    others = {"native": NATIVE, "inside": INSIDE, "outside": OUTSIDE, "sockets": SOCKETS}
+    return others.get(only) or [m for m in MUTANTS if only in m[4] or only == m[0]] or [m for m in NATIVE + INSIDE + OUTSIDE + SOCKETS if only in m[4]]
 
 
 def main():
@@ -164,6 +185,7 @@ def attempt(copies, mutant):
         with open(path, "w") as f:
             f.write(source.replace(old, new))
         if mutant in NATIVE: return judge_by(copy, "compat/otp/compare.py", "cases", "mistakes", "ram", "native", "drivers", "programs")
+        if mutant in SOCKETS: return judge_by(copy, "compat/otp/compare.py", "sockets")
         if mutant in OUTSIDE: return judge_by(copy, "compat/regressions/run.py")
         return judge_by(copy, "compat/inside/run.py") if mutant in INSIDE else judge(copy, package)
     finally:

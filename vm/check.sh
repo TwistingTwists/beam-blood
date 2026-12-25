@@ -74,7 +74,16 @@ mkdir "$work/beams"
 for seed in 1 2 3; do run "damage-$seed" "$VM" --damage $seed 1500 "$work"/beams/*.beam; done
 finish
 
-# Apart from the others: here programs wait some milliseconds for each other, and on a busy computer that is too short.
+# Apart from the others, and from each other: here programs wait some milliseconds for each other, and on a busy computer that is too short.
+for bin in "" ${OTHER_OTP:-}; do
+  PATH=${bin:+$bin:}$usual
+  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  run "sockets-$release" "$root/compat/otp/compare.py" sockets
+  run "secure-$release" "$root/compat/otp/secure.py"
+  run "sockets-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" sockets
+  run "sockets-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" sockets
+done
+finish
 for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
   release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')

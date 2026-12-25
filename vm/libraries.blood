@@ -579,6 +579,15 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         47 => lock_driver(mut core, mut h, mut cx, a.word)
         48 => add_driver(mut core, a.word, fetched(b.word, c.word), core.talk[SAID + 3])
         49 => if driver_at(core, a.word) is .Some(i) { let _ = core.drivers.try_remove(i) }
+        50 => {
+            let name = fetched(c.word, core.talk[SAID + 3])
+            let bytes = fetched(a.word, b.word)
+            let name = try std.text.from_utf8_slice(name)
+            let found = socket_packet(mut core, mut h, move bytes, if name is .Ok(name) { name } else { "" }, core.talk[SAID + 4], core.talk[SAID + 5])
+            core.talk[SAID] = found.0
+            core.talk[SAID + 1] = found.1
+            core.talk[SAID + 2] = found.2
+        }
         _ => { }
     }
 }

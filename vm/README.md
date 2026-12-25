@@ -16,13 +16,14 @@ of `erlang` are Erlang code, too, such as `spawn/1` with a fun. For those the di
 
 ### In place of `beam.smp`
 
-`erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. With this VM under that name in a copy
-of the directory, everything above it is OTP's own:
+`erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. [`scripts/otp.sh`](../scripts/otp.sh)
+makes an installation of OTP out of links to an existing one, with this VM under that name. Everything above it is OTP's own, and so is what
+starts `erl`, such as `elixir` and `mix`:
 
 ```sh
-root=$(erl -noshell -eval 'io:put_chars(code:root_dir()), halt().'); mkdir otp-bin
-ln -s "$root"/erts-*/bin/* otp-bin/; rm otp-bin/beam.smp; ln -s "$PWD/vm-cli" otp-bin/beam.smp
-ROOTDIR=$root BINDIR=$PWD/otp-bin EMU=beam PROGNAME=erl otp-bin/erlexec -noshell -eval 'io:format("~p~n", [application:which_applications()]), halt().'
+scripts/otp.sh "$(erl -noshell -eval 'io:put_chars(code:root_dir()), halt().')" vm-cli /tmp/otp
+/tmp/otp/bin/erl -noshell -eval 'io:format("~p~n", [application:which_applications()]), halt().'
+PATH=/tmp/otp/bin:$PATH mix new hello
 ```
 
 Only `-noshell` works so far: the interactive shell wants a terminal that delivers single keys.
@@ -68,7 +69,9 @@ One integer or `ok` per test is a coarse verdict, so more is checked:
 | Random steps of comparing and sorting terms and of working with maps, different from OTP | 0 of 8,000 | 0 of 8,000 |
 | Generated regular expressions with subjects and options, different from OTP | 0 of 100,000 | 0 of 100,000 |
 | Generated calls of native libraries, 120,000 of them of `crypto` and `asn1`, and of drivers, different from OTP | 0 of 235,003 | 0 of 235,003 |
-| Calls that once had another answer than OTP, most of them generated | 0 of 33,736 | 0 of 33,736 |
+| Calls that once had another answer than OTP, most of them generated | 0 of 33,807 | 0 of 33,807 |
+| Generated steps with sockets, and everything that can be done with one in each state, different from OTP | 0 of 50,469 | 0 of 50,469 |
+| What a server and a client say of TLS 1.2 and 1.3, DTLS and HTTP, one here and one on the BEAM, both ways, or both here, different from both on the BEAM | 0 of 616 | 0 of 616 |
 | Questions about processes, answers different from OTP | 0 of 527 | 0 of 527 |
 | Random groups of processes, whose members see something different | 0 of 60 | 0 of 60 |
 | Random work with binaries, answers different from OTP | 0 of 60 | 0 of 60 |
@@ -94,6 +97,12 @@ memory and collections, in six ways of running. With and without the shortcuts t
   `spawn_request`, tables, `on_load` and loading.
 - **A random group** has five processes that link, monitor, send, trap, kill and replace each other in 60 steps. Compared is what each
   step answered and what everybody has seen in the end.
+- **Steps with sockets** go through two connections at once, for IPv4, IPv6 and local sockets, with packets of six kinds. What has been sent and not
+  been received is known at each step, so none of them depends on the time. Before them come 1,423 cases: each option with many values,
+  everything in every state, packets that arrive in pieces, and who hears what when something ends. Up to five of these may be asked again if the computer is
+  busy, for they wait some milliseconds.
+- **TLS** is OTP's `ssl` with its `crypto`, unchanged: [`secure.erl`](../compat/otp/secure.erl) tries certificates that are known, unknown and missing, names,
+  protocols, packets, new keys, an upgrade of an open connection and much data, with elliptic curves and with RSA. Then `httpd` and `httpc` talk with it and without.
 - **Questions and groups also run with turns of 7 reductions** instead of 4000, so that processes take turns at other places. The
   groups and the binaries also run with a collection whenever possible. A tenth of the generated steps and native calls runs in both ways.
 - **Three tests are not run when collecting whenever possible**, because they look at how much memory a process has.
@@ -247,7 +256,12 @@ Known, and not hidden by the tests above:
   native libraries that ask for such a thread run on the only one there is.
 - **`crypto:strong_rand_bytes/1` is built in as long as OTP was not booted**, because AtomVM's tests call it. After booting it is OTP's own.
 - **A crash dump is short.** It has the reason and the version, and nothing about processes.
-- **Of a socket there is only opening and closing.** Stage 0.4 brings the rest, and with it the driver `tcp_inet` that `gen_tcp` uses.
+- **Of the module `socket` there is only opening and closing.** `gen_tcp`, `gen_udp` and `inet` have drivers and do not need it, unless one
+  asks for `inet_backend`. SCTP does not exist, and the settings of a network interface cannot be changed.
+- **Where OTP is wrong about sockets, this VM is not.** With `{packet, 1}` or `{packet, 2}` a packet that is too long for its head is an
+  error, `einval`, where OTP sends the end of the length and all of the packet. `gen_tcp:unrecv(S, "")` changes nothing, where OTP answers `emsgsize` next
+  and closes the connection. `inet:getopts/2` knows the interface for multicast. [`run.py`](../compat/regressions/run.py) has both answers of the first two.
+- **`inet:getifaddrs/0` says `02:00:00:00:00:00` for hardware addresses on macOS**, which shows them only to programs that it trusts.
 - **A long search through a table is not interrupted**, and one through an ordered set with only the first part of a key known looks at
   every row, where the BEAM looks at a range.
 - **Code that was purged leaves its memory behind**, and so does every value that `persistent_term` ever had. To programs a purged module
@@ -289,6 +303,6 @@ Known, and not hidden by the tests above:
 | `compare.blood`, `external.blood`, `show.blood` | Order of terms, the external term format, terms as text |
 | `libraries.blood`, `nif/` | Native libraries: the engine's half, and the half in C that they and drivers are linked to |
 | `drivers.blood`, `driver_table.blood` | What happens between a port and its driver, and `erl_ddll` |
-| `packets.blood` | `erlang:decode_packet/3` |
+| `packets.blood` | `erlang:decode_packet/3`, and the packets of sockets |
 | `*_tests.blood` | Tests of single parts. `link_tests.blood` goes through all orders in which two processes can link and unlink |
 | `cli/` | The host: reads files and clocks, runs programs, prints the result |

@@ -58,6 +58,10 @@ pub fn introduce(mut engine: vm.Vm, version: str, release: str) needs { Library 
     let can_programs = can[0]
     let files = Library.own_driver(2, mut can)
     engine.use_programs((programs, can_programs), (files, can[0]))
+    let streams = Library.own_driver(3, mut can)
+    engine.add_own_driver(streams, "tcp_inet", can[0])
+    let datagrams = Library.own_driver(4, mut can)
+    engine.add_own_driver(datagrams, "udp_inet", can[0])
 }
 
 /// Waits for so many nanoseconds, below 0 forever, or until a thread of a library has a question or `file` something to read.

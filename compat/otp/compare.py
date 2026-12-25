@@ -29,7 +29,7 @@ LIBRARY = ["lists", "maps", "string", "binary", "trees", "small", "rand", "more"
 # Parts that are modules of their own, and print hashes, too.
 STATEFUL = ["tables", "streams", "disk", "cells", "packets", "expressions", "mistakes", "ram", "native", "drivers", "programs"]
 # Those need applications of OTP that have libraries, `crypto` and `asn1`, so they run in a system that has booted.
-BOOTED = ["secrets", "encodings"]
+BOOTED = ["secrets", "encodings", "sockets"]
 PARTS = ["one", "two", "three", "operators", "text", "terms", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED]
 OF_PROCESSES = {"cases", "random", "binaries"}
 # OTP reports there about processes that crash, too.
@@ -137,12 +137,16 @@ def main():
             if part in LIBRARY + STATEFUL + BOOTED:
                 # In portions, for an environment variable has a limit.
                 first = {line.rsplit(" ", 1)[0]: here.rsplit(" ", 1)[-1] for line, here in wrong if line.count(" ") == 2}
+                # Sockets of one computer wait some milliseconds for each other in the cases of the first rounds, but never in the random steps. If
+                # it is busy a few of those cases can go another way, so it counts what both say when they are asked alone. More than a few are wrong.
+                waits = {n for n in first if part == "sockets" and int(n.split(" ")[1]) < 10000}
+                if len(waits) > 5: waits = set()
                 names = list(first)
                 wrong = [w for w in wrong if w[0].count(" ") != 2]
                 # If there are very many, the first ones will do.
                 for i in range(0, min(len(names), 1000), 500):
                     for w in zip(*in_full(names[i:i + 500], part if part in STATEFUL + BOOTED else "library"), names[i:i + 500]):
-                        if w[0].startswith("{" + first[w[2]] + ","): again += 1
+                        if w[0].startswith("{" + first[w[2]] + ",") or w[2] in waits and w[0] == w[1]: again += 1
                         else: wrong.append(w)
                 wrong += [(name, name, name) for name in names[1000:]]
             for line, here, *name in wrong: different[name[0].split(" ")[0] if name else re.match(r"\{(\{[^}]*\}|[^,]*)", line)[1] if line[:1] == "{" else "?"].append((line, here))
