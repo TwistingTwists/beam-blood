@@ -1,0 +1,126 @@
+/// The summary that is compared with OTP's own tools: one fact per line, fields separated by one space.
+///
+/// Nothing depends on the machine, the time or the order of a hash table, so two summaries can be
+/// compared as bytes. `compare.escript` writes the same format; change both together.
+namespace beam
+
+/// Prints `bytes` as one word: a space, a backslash and all that is not printable ASCII become `\xHH`.
+pub fn push_word(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        if b > ' ' && b <= '~' && b != '\\' { out.push_byte(b) } else {
+            out.push_str("\\x")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        }
+    }
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(' ')
+    out.push_u64(n)
+}
+
+priv fn push_atom(mut out: std.bytes.Bytes, m: Module, n: u64) {
+    out.push_byte(' ')
+    push_word(mut out, m.atom(n))
+}
+
+pub fn Module.summary(m: Module, s: Scan, mut out: std.bytes.Bytes) {
+    out.push_str("module")
+    push_atom(mut out, m, 1)
+    out.push_str("\n")
+    for c in m.chunks {
+        let id: [u8; 4] = [(c.id >> 24).to_u8(), (c.id >> 16).to_u8(), (c.id >> 8).to_u8(), c.id.to_u8()]
+        out.push_str("chunk ")
+        push_word(mut out, id)
+        push_field(mut out, c.at)
+        push_field(mut out, c.len)
+        out.push_str("\n")
+    }
+    out.push_str("atoms")
+    push_field(mut out, m.atoms.names.len())
+    out.push_str(if m.atoms.long { " long\n" } else { " classic\n" })
+    for i in 0..m.atoms.names.len() {
+        out.push_str("atom")
+        push_field(mut out, i + 1)
+        push_atom(mut out, m, i + 1)
+        out.push_str("\n")
+    }
+    out.push_str("imports")
+    push_field(mut out, m.imports.len())
+    out.push_str("\n")
+    for i in 0..m.imports.len() {
+        let x = m.imports[i]
+        out.push_str("import")
+        push_field(mut out, i)
+        push_atom(mut out, m, x.module)
+        push_atom(mut out, m, x.function)
+        push_field(mut out, x.arity)
+        out.push_str("\n")
+    }
+    push_entries(mut out, m, "export", m.exports)
+    if m.locals is .Some(xs) { push_entries(mut out, m, "local", xs) } else { out.push_str("locals -\n") }
+    if m.lambdas is .Some(xs) { push_lambdas(mut out, m, xs) } else { out.push_str("lambdas -\n") }
+    out.push_str("strings")
+    push_field(mut out, m.strings.len)
+    out.push_str("\n")
+    if m.literals is .Some(l) {
+        out.push_str("literals")
+        push_field(mut out, l.count)
+        push_field(mut out, l.len)
+        push_field(mut out, l.adler.to_u64())
+        out.push_str(if l.compressed { " zlib\n" } else { " plain\n" })
+    } else { out.push_str("literals -\n") }
+    if m.lines is .Some(l) {
+        out.push_str("lines")
+        for n in [l.version, l.flags, l.instructions, l.items, l.files] { push_field(mut out, n) }
+        out.push_str("\n")
+    } else { out.push_str("lines -\n") }
+    if m.types is .Some(t) {
+        out.push_str("types")
+        push_field(mut out, t.version)
+        push_field(mut out, t.count)
+        out.push_str("\n")
+    } else { out.push_str("types -\n") }
+    out.push_str("code")
+    for n in [m.code.size, m.code.instruction_set, m.code.max_opcode, m.code.labels, m.code.functions] { push_field(mut out, n) }
+    out.push_str("\ninstructions")
+    for n in [s.instructions, s.operands, s.digest] { push_field(mut out, n) }
+    out.push_str("\n")
+    for op in 0..s.histogram.len() {
+        if s.histogram[op] > 0 {
+            out.push_str("op")
+            push_field(mut out, op)
+            out.push_byte(' ')
+            out.push_str(OPCODE_NAMES[op])
+            push_field(mut out, OPCODE_ARITIES[op].to_u64())
+            push_field(mut out, s.histogram[op])
+            out.push_str("\n")
+        }
+    }
+}
+
+priv fn push_entries(mut out: std.bytes.Bytes, m: Module, what: str, xs: Vec<Entry>) {
+    out.push_str(what)
+    out.push_str("s")
+    push_field(mut out, xs.len())
+    out.push_str("\n")
+    for x in xs {
+        out.push_str(what)
+        push_atom(mut out, m, x.function)
+        push_field(mut out, x.arity)
+        push_field(mut out, x.label)
+        out.push_str("\n")
+    }
+}
+
+priv fn push_lambdas(mut out: std.bytes.Bytes, m: Module, xs: Vec<Lambda>) {
+    out.push_str("lambdas")
+    push_field(mut out, xs.len())
+    out.push_str("\n")
+    for x in xs {
+        out.push_str("lambda")
+        push_atom(mut out, m, x.function)
+        for n in [x.arity, x.label, x.index, x.free, x.old_uniq] { push_field(mut out, n) }
+        out.push_str("\n")
+    }
+}

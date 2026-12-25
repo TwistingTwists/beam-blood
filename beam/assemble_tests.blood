@@ -1,0 +1,164 @@
+/// A small assembler for the tests. It writes modules by hand, so that a test can make files no
+/// compiler would, and so that `blood test` needs no Erlang. The files real compilers write are the
+/// business of `check.sh`.
+namespace beam
+
+/// The contents of the chunks of one module. An empty one is left out of the file.
+priv struct Parts {
+    priv atoms: Vec<u8>,
+    priv code: Vec<u8>,
+    priv imports: Vec<u8>,
+    priv exports: Vec<u8>,
+    priv lambdas: Vec<u8>,
+    priv literals: Vec<u8>,
+    priv types: Vec<u8>,
+    priv extra: Vec<u8>,
+}
+
+priv fn put_word(mut b: std.bytes.Bytes, n: u64) { b.push_u32_be(n.to_u32()) }
+
+priv fn words(ns: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for n in ns { put_word(mut b, n) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The shortest form of `n`, as `beam_asm:encode/2` writes it.
+priv fn put_term(mut b: std.bytes.Bytes, tag: u8, n: u64) {
+    if n < 16 { b.push_byte((n << 4).to_u8() | tag) } else if n < 2048 {
+        b.push_byte(((n >> 3) & 0xe0).to_u8() | 8 | tag)
+        b.push_byte(n.to_u8())
+    } else {
+        // Two's complement: a number whose top bit is set needs a zero byte before it.
+        let size: u64 = 2
+        while size < 8 && n >> (size * 8 - 1) != 0 { size += 1 }
+        if n >> 63 != 0 { size = 9 }
+        put_bytes(mut b, tag, n, 0, size)
+    }
+}
+
+/// `size` bytes, from 2 to 24. Those beyond the eighth are `fill`.
+priv fn put_bytes(mut b: std.bytes.Bytes, tag: u8, n: u64, fill: u8, size: u64) {
+    if size <= 8 { b.push_byte(((size - 2) << 5).to_u8() | 0x18 | tag) } else {
+        b.push_byte(0xf8 | tag)
+        b.push_byte(((size - 9) << 4).to_u8())
+    }
+    for i in 0..size {
+        let left = size - 1 - i
+        b.push_byte(if left >= 8 { fill } else { (n >> (left * 8)).to_u8() })
+    }
+}
+
+priv fn put_op(mut b: std.bytes.Bytes, name: str) {
+    let found: u64 = 0
+    for i in 0..OPCODE_NAMES.len() { if OPCODE_NAMES[i] == name { found = i } }
+    assert found > 0
+    b.push_byte(found.to_u8())
+}
+
+/// `label 1; line 0; func_info m f 1; label 2`, then `body`, then `int_code_end`.
+priv fn code_with(body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for n in [16u64, 0, LAST_OPCODE, 3, 1] { put_word(mut b, n) }
+    put_op(mut b, "label")
+    put_term(mut b, TAG_UNSIGNED, 1)
+    put_op(mut b, "line")
+    put_term(mut b, TAG_UNSIGNED, 0)
+    put_op(mut b, "func_info")
+    put_term(mut b, TAG_ATOM, 1)
+    put_term(mut b, TAG_ATOM, 2)
+    put_term(mut b, TAG_UNSIGNED, 1)
+    put_op(mut b, "label")
+    put_term(mut b, TAG_UNSIGNED, 2)
+    b.push_bytes(body)
+    put_op(mut b, "int_code_end")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// One of each: an instruction with a list, one with an allocation, a typed register, a literal.
+priv fn sample_body() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_op(mut b, "test_heap")
+    b.push_bytes([0x37, 0x20, 0x00, 0x30, 0x10, 0x10])
+    put_term(mut b, TAG_UNSIGNED, 1)
+    put_op(mut b, "put_tuple2")
+    put_term(mut b, TAG_X, 0)
+    b.push_bytes([0x17, 0x20, 0x57, 0x03, 0x00, 0x47, 0x00])
+    put_op(mut b, "return")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn atom_table(names: [str], long: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_word(mut b, if long { 0x1_0000_0000 - names.len() } else { names.len() })
+    for name in names {
+        if long { put_term(mut b, TAG_UNSIGNED, name.len()) } else { b.push_byte(name.len().to_u8()) }
+        b.push_str(name)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// One literal, the integer 5.
+priv const LITERAL_TABLE: [u8; 11] = [0, 0, 0, 1, 0, 0, 0, 3, 131, 97, 5]
+
+priv fn literal_chunk(size: u64, table: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_word(mut b, size)
+    b.push_bytes(table)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A module `m` that exports `f/1`.
+priv fn sample() -> Parts {
+    Parts {
+        atoms: atom_table(["m", "f", "erlang", "+"], true),
+        code: code_with(sample_body()),
+        imports: words([1, 3, 4, 2]),
+        exports: words([1, 2, 1, 2]),
+        lambdas: words([1, 2, 1, 2, 0, 0, 77]),
+        literals: literal_chunk(0, LITERAL_TABLE),
+        types: words([3, 1]),
+        extra: [],
+    }
+}
+
+priv fn put_chunk(mut b: std.bytes.Bytes, name: [u8], contents: [u8]) {
+    b.push_bytes(name)
+    put_word(mut b, contents.len())
+    b.push_bytes(contents)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+priv fn build(p: Parts) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"FOR1\0\0\0\0BEAM")
+    if p.atoms.len() > 0 { put_chunk(mut b, b"AtU8", p.atoms) }
+    if p.code.len() > 0 { put_chunk(mut b, b"Code", p.code) }
+    put_chunk(mut b, b"StrT", [])
+    if p.imports.len() > 0 { put_chunk(mut b, b"ImpT", p.imports) }
+    if p.exports.len() > 0 { put_chunk(mut b, b"ExpT", p.exports) }
+    if p.lambdas.len() > 0 { put_chunk(mut b, b"FunT", p.lambdas) }
+    if p.literals.len() > 0 { put_chunk(mut b, b"LitT", p.literals) }
+    if p.types.len() > 0 { put_chunk(mut b, b"Type", p.types) }
+    if p.extra.len() > 0 { put_chunk(mut b, b"Xtra", p.extra) }
+    let size = b.len() - 8
+    std.bytes.Bytes.put_u32_be(mut b, 4, size.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The whole way a file goes, summary included, since that looks up what the parser accepted.
+priv fn read_all(file: [u8]) -> str fails { Malformed } {
+    let out = std.bytes.Bytes.new()
+    let m = Module.parse(file)?
+    let s = m.scan(file)?
+    m.summary(s, mut out)
+    out.to_str() ?? "not text"
+}
+
+/// The fault that reading `file` ends in, if any.
+priv fn fault_of(file: [u8]) -> Option<Fault> {
+    try {
+        let _ = read_all(file)?
+        .None
+    } catch { Malformed { fault, .. } => .Some(fault) }
+}

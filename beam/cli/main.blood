@@ -1,0 +1,89 @@
+/// Prints what is in `.beam` files, or feeds damaged copies of one to the parser.
+///
+///     beam.cli FILE|DIRECTORY...
+///     beam.cli --stress SEED COUNT FILE...
+///
+/// The first form prints `file PATH`, the summary and `end` for each file. A file that cannot be read
+/// gets one `malformed` or `unreadable` line instead of a summary, the rest are still done, and the
+/// exit status is 1.
+namespace beam.cli
+
+const FLUSH_AT: u64 = 1 << 20
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    try {
+        if args.len() == 0 { fail Usage {} }
+        if args[0] == "--stress" {
+            if args.len() < 4 { fail Usage {} }
+            let seed = std.num.parse_u64(args[1])?
+            let count = std.num.parse_u64(args[2])?
+            for i in 3..args.len() { stress(args[i], seed, count)? }
+            0
+        } else { inspect(args)? }
+    } catch {
+        Usage {} | std.Malformed { .. } | std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("usage: beam.cli FILE|DIRECTORY... | beam.cli --stress SEED COUNT FILE...")
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("beam.cli: $path: $kind")
+            2
+        }
+    }
+}
+
+@derive(Copy)
+struct Usage {}
+
+fn inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let status: u8 = 0
+    for arg in args {
+        for path in files_in(arg)? {
+            if !describe(path, mut out) { status = 1 }
+            if out.len() >= FLUSH_AT {
+                std.sys.Stdio.write_out(out)?
+                out.clear()
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    status
+}
+
+/// A directory stands for the `.beam` files directly in it, by name, so that the output does not
+/// depend on the order the file system keeps them in.
+fn files_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .Dir) { return [path.clone()] }
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list(path)? { if e.name.ends_with(".beam") { found.push(std.path.join(path, e.name)) } }
+    found.sort()
+    found
+}
+
+/// Whether the file could be read as a module.
+fn describe(path: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    out.push_str("file ")
+    beam.push_word(mut out, path)
+    out.push_str("\n")
+    let good = try {
+        let file = std.sys.Fs.read(path)?
+        let m = beam.Module.parse(file)?
+        // Scanned before anything is printed: a bad file has no half summary.
+        let s = m.scan(file)?
+        m.summary(s, mut out)
+        true
+    } catch {
+        beam.Malformed { at, fault } => {
+            out.push_str("malformed $fault at $at\n")
+            false
+        }
+        std.sys.IoError { kind, .. } => {
+            out.push_str("unreadable $kind\n")
+            false
+        }
+    }
+    out.push_str("end\n")
+    good
+}

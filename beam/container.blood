@@ -1,0 +1,53 @@
+/// The IFF container: `FOR1`, a size, `BEAM`, then chunks padded to four bytes.
+namespace beam
+
+/// A chunk's place in the file.
+@derive(Copy, Eq)
+pub struct Chunk {
+    /// The four bytes of the name, big-endian.
+    pub id: u32,
+    /// Where the contents start.
+    pub at: u64,
+    pub len: u64,
+}
+
+pub fn Chunk.contents(c: Chunk, file: [u8]) -> [u8] from { file } { file[c.at..c.at + c.len] }
+
+/// Every chunk in the order of the file, known or not. An unknown one is no error: a loader ignores
+/// it, and compilers add their own.
+pub fn chunks(file: [u8]) -> Vec<Chunk> fails { Malformed } {
+    if file.len() >= 2 && file[0] == 0x1f && file[1] == 0x8b { fail Malformed { at: 0, fault: .Gzipped } }
+    if file.len() < 12 || !file[0..4].eq(b"FOR1") || !file[8..12].eq(b"BEAM") {
+        fail Malformed { at: 0, fault: .NotBeam }
+    }
+    let r = reader_over(file, 4, file.len())
+    if read_word(mut r)? != file.len() - 8 { fail Malformed { at: 4, fault: .WrongSize } }
+    let _ = read_span(mut r, 4)?
+    let found: Vec<Chunk> = []
+    while !r.is_empty() {
+        let id = read_word(mut r)?.to_u32()
+        let len = read_word(mut r)?
+        let at = read_span(mut r, len)?
+        let _ = read_span(mut r, (4 - len % 4) % 4)?
+        found.push(Chunk { id, at, len })
+    }
+    found
+}
+
+/// The only chunk called `name`, which must be four bytes long.
+priv fn find_chunk(all: Vec<Chunk>, name: [u8]) -> Option<Chunk> fails { Malformed } {
+    let id = std.bytes.load_u32_be(name, 0)
+    let found: Option<Chunk> = .None
+    for c in all {
+        if c.id == id {
+            if found.is_some() { fail Malformed { at: c.at, fault: .RepeatedChunk } }
+            found = .Some(c)
+        }
+    }
+    found
+}
+
+priv fn need_chunk(all: Vec<Chunk>, name: [u8]) -> Chunk fails { Malformed } {
+    let .Some(c) = find_chunk(all, name)? else { fail Malformed { at: 0, fault: .MissingChunk } }
+    c
+}

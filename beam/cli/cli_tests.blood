@@ -1,0 +1,22 @@
+namespace beam.cli
+
+test "a directory stands for its modules, by name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        for name in ["b.beam", "a.beam", "a.app"] { std.sys.Fs.write("/lib/$name", [])? }
+        assert files_in("/lib")? == ["/lib/a.beam", "/lib/b.beam"]
+        assert files_in("/lib/a.app")? == ["/lib/a.app"]
+    }
+}
+
+test "a file that is no module, or not there, gets one line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a b.beam", b"FOR1")?
+        let out = std.bytes.Bytes.new()
+        assert !describe("/a b.beam", mut out)
+        assert out.to_str()? == "file /a\\x20b.beam\nmalformed Fault.NotBeam at 0\nend\n"
+        out.clear()
+        assert !describe("/none", mut out)
+        assert out.to_str()?.starts_with("file /none\nunreadable ")
+    }
+}

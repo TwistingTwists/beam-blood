@@ -1,0 +1,38 @@
+/// Bounds-checked reads. `std.bytes.Reader` answers `.None` at the end; here that is a failure that
+/// says where.
+///
+/// A reader always starts at byte 0 of the file and stops at the end of its chunk, so its position is
+/// the offset in the file and needs no translation in a failure.
+namespace beam
+
+/// A reader over `file[from..to]`. The caller has checked `from <= to <= file.len()`.
+priv fn reader_over(file: [u8], from: u64, to: u64) -> std.bytes.Reader {
+    let r = std.bytes.Reader.new(file[0..to])
+    let _ = r.skip(from)
+    r
+}
+
+priv fn read_byte(mut r: std.bytes.Reader) -> u8 fails { Malformed } {
+    let at = r.pos()
+    let .Some(b) = r.u8() else { fail Malformed { at, fault: .Truncated } }
+    b
+}
+
+/// A big-endian 32-bit number, widened so that arithmetic on it cannot overflow.
+priv fn read_word(mut r: std.bytes.Reader) -> u64 fails { Malformed } {
+    let at = r.pos()
+    let .Some(w) = r.u32_be() else { fail Malformed { at, fault: .Truncated } }
+    w.to_u64()
+}
+
+/// Passes over `n` bytes and answers where they start.
+priv fn read_span(mut r: std.bytes.Reader, n: u64) -> u64 fails { Malformed } {
+    let at = r.pos()
+    let .Some(_) = r.skip(n) else { fail Malformed { at, fault: .Truncated } }
+    at
+}
+
+/// Every table must fill its chunk exactly.
+priv fn read_end(r: std.bytes.Reader) fails { Malformed } {
+    if !r.is_empty() { fail Malformed { at: r.pos(), fault: .Trailing } }
+}

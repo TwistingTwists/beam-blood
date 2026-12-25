@@ -1,0 +1,102 @@
+/// A whole module, as far as a loader has to understand it before the first instruction can run.
+namespace beam
+
+pub struct Module {
+    /// All of them, in the order of the file.
+    pub chunks: Vec<Chunk>,
+    pub atoms: Atoms,
+    pub imports: Vec<Import>,
+    pub exports: Vec<Entry>,
+    /// `.None` when the chunk was stripped.
+    pub locals: Option<Vec<Entry>>,
+    /// `.None` when the module has no `fun`.
+    pub lambdas: Option<Vec<Lambda>>,
+    pub strings: Chunk,
+    pub literals: Option<Literals>,
+    pub lines: Option<Lines>,
+    pub types: Option<Types>,
+    pub code: CodeHeader,
+}
+
+/// Reads everything but the instructions. For those see [[Module.walk]] and [[Module.scan]].
+pub fn Module.parse(file: [u8]) -> Module fails { Malformed } {
+    let all = chunks(file)?
+    let atoms = read_atoms(file, need_chunk(all, b"AtU8")?)?
+    let code = read_code_header(file, need_chunk(all, b"Code")?)?
+    let limits = Limits { atoms: atoms.names.len(), literals: 0, types: .None, labels: code.labels }
+    let imports = read_imports(file, need_chunk(all, b"ImpT")?, limits.atoms)?
+    let exports = read_entries(file, need_chunk(all, b"ExpT")?, limits)?
+    let strings = need_chunk(all, b"StrT")?
+    let locals: Option<Vec<Entry>> = .None
+    if find_chunk(all, b"LocT")? is .Some(c) { locals = .Some(read_entries(file, c, limits)?) }
+    let lambdas: Option<Vec<Lambda>> = .None
+    if find_chunk(all, b"FunT")? is .Some(c) { lambdas = .Some(read_lambdas(file, c, limits)?) }
+    let literals: Option<Literals> = .None
+    if find_chunk(all, b"LitT")? is .Some(c) { literals = .Some(read_literals(file, c)?) }
+    let lines: Option<Lines> = .None
+    if find_chunk(all, b"Line")? is .Some(c) { lines = .Some(read_lines(file, c)?) }
+    let types: Option<Types> = .None
+    if find_chunk(all, b"Type")? is .Some(c) { types = .Some(read_types(file, c)?) }
+    Module { chunks: all, atoms, imports, exports, locals, lambdas, strings, literals, lines, types, code }
+}
+
+/// The module's own name: always the first atom.
+pub fn Module.name(m: Module) -> view str { m.atoms.names[0] }
+
+/// The atom with the number `n`, which must come from this module.
+pub fn Module.atom(m: Module, n: u64) -> view str { m.atoms.names[n - 1] }
+
+/// Starts at the first instruction. `file` must be the bytes `m` was read from.
+pub fn Module.walk(m: Module, file: [u8]) -> Walk from { file } {
+    let literals: u64 = if m.literals is .Some(l) { l.count } else { 0 }
+    let types: Option<u64> = if m.types is .Some(t) { .Some(t.count) } else { .None }
+    Walk {
+        r: reader_over(file, m.code.from, m.code.to),
+        limits: Limits { atoms: m.atoms.names.len(), literals, types, labels: m.code.labels },
+        max_opcode: m.code.max_opcode,
+        ended: false,
+    }
+}
+
+/// Decodes every instruction and counts.
+pub fn Module.scan(m: Module, file: [u8]) -> Scan fails { Malformed } {
+    let w = m.walk(file)
+    let s = empty_scan()
+    let operands: Vec<Operand> = []
+    while w.next(mut operands)? is .Some(op) {
+        s.instructions += 1
+        s.operands += operands.len()
+        s.histogram[op] += 1
+        s.digest = mix(s.digest, op)
+        for x in operands { s.digest = digest_operand(s.digest, x, file) }
+    }
+    if s.histogram[OP_FUNC_INFO] != m.code.functions { fail Malformed { at: m.code.from, fault: .WrongFunctionCount } }
+    s
+}
+
+/// Each literal in the external term format, in the order the code counts them.
+pub fn Module.literal_bytes(m: Module, file: [u8]) -> Vec<Vec<u8>> fails { Malformed } {
+    let found: Vec<Vec<u8>> = []
+    let .Some(c) = find_chunk(m.chunks, b"LitT")? else { return found }
+    let (table, _) = literal_table(file, c)?
+    let r = reader_over(table, 0, table.len())
+    for _ in 0..read_word(mut r)? {
+        let len = read_word(mut r)?
+        let at = read_span(mut r, len)?
+        found.push(table[at..at + len].to_vec())
+    }
+    found
+}
+
+/// Where the instructions came from. Empty if the module does not say.
+pub fn Module.positions(m: Module, file: [u8]) -> Positions fails { Malformed } {
+    let .Some(head) = m.lines else { return Positions { items: [], files: [""] } }
+    read_positions(file, need_chunk(m.chunks, b"Line")?, head)?
+}
+
+/// The contents of a chunk by its name of four bytes.
+pub fn Module.chunk(m: Module, file: [u8], name: [u8]) -> Option<Vec<u8>> {
+    let id = std.bytes.load_u32_be(name, 0)
+    for c in m.chunks { if c.id == id { return .Some(c.contents(file).to_vec()) } }
+    .None
+}

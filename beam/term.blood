@@ -1,0 +1,175 @@
+/// The compact term encoding: how instructions write their operands, and how OTP 28 writes the
+/// lengths of atoms.
+///
+/// The low three bits of the first byte are a tag. The rest is a number of 4 bits, of 11 bits, or of a
+/// stated number of bytes. Tag 7 means that the number names a further kind instead.
+namespace beam
+
+/// One decoded operand. A list or an allocation is one entry followed by its items, so that a walk
+/// needs a single flat buffer and no recursion.
+@derive(Copy, Eq, Show)
+pub enum Operand {
+    /// A plain number: a size, an arity, an index into the import table.
+    Unsigned(u64),
+    Integer(i64),
+    /// An integer that needs more than 64 bits: `len` bytes of two's complement at `at`, big-endian
+    /// and without redundant leading bytes.
+    WideInteger { at: u64, len: u64 },
+    /// A plain number that needs more than 64 bits, and the lowest of them. The compiler writes it for the size of a segment that no
+    /// binary can have, `<<_:(1 bsl 64)>>`.
+    Huge(u64),
+    Nil,
+    /// Counts from 1.
+    Atom(u64),
+    X(u64),
+    Y(u64),
+    /// 0 stands for "no label": the instruction raises instead of jumping.
+    Label(u64),
+    Character(u64),
+    /// The bits of a double. The compilers of OTP 28 use a literal instead.
+    Float(u64),
+    /// `n` operands follow.
+    List(u64),
+    FloatRegister(u64),
+    /// `n` pairs follow, each a kind (0 words, 1 floats, 2 funs) and an amount.
+    Allocation(u64),
+    /// Counts from 0.
+    Literal(u64),
+    /// An X register with an index into the type table. In a module without one the index says nothing: `erlc +strip_types` takes out
+    /// the table only.
+    TypedX { register: u64, kind: u64 },
+    TypedY { register: u64, kind: u64 },
+}
+
+/// What the operands of one module may refer to.
+@derive(Copy)
+pub struct Limits { pub atoms: u64, pub literals: u64, pub types: Option<u64>, pub labels: u64 }
+
+const TAG_UNSIGNED: u8 = 0
+const TAG_INTEGER: u8 = 1
+const TAG_ATOM: u8 = 2
+const TAG_X: u8 = 3
+const TAG_Y: u8 = 4
+const TAG_LABEL: u8 = 5
+const TAG_CHARACTER: u8 = 6
+
+/// A tag and its number, before anybody asked what the number means.
+@derive(Copy)
+priv struct Raw {
+    tag: u8,
+    /// The number, sign-extended for [[TAG_INTEGER]].
+    bits: u64,
+    /// Bytes at `at`, when there are more than eight. Then `bits` has the last eight.
+    wide: u64,
+    at: u64,
+}
+
+priv fn read_raw(mut r: std.bytes.Reader) -> Raw fails { Malformed } {
+    let start = r.pos()
+    let first = read_byte(mut r)?
+    let tag = first & 7
+    if first & 8 == 0 { return Raw { tag, bits: (first >> 4).to_u64(), wide: 0, at: start } }
+    if first & 16 == 0 {
+        let low = read_byte(mut r)?
+        return Raw { tag, bits: (first & 0xe0).to_u64() << 3 | low.to_u64(), wide: 0, at: start }
+    }
+    let size = (first >> 5).to_u64() + 2
+    if size == 9 { size += read_size(mut r)? }
+    let at = read_span(mut r, size)?
+    read_wide(r.view_of(), tag, at, size)?
+}
+
+/// How many bytes beyond nine a very wide number has. The encoding would allow this number to have
+/// such a length too, and so on, which a hostile file could use to exhaust the stack of a recursive
+/// reader. No number needs that, for its length would have more than 64 bits.
+priv fn read_size(mut r: std.bytes.Reader) -> u64 fails { Malformed } {
+    let at = r.pos()
+    let b = read_byte(mut r)?
+    if b & 7 != TAG_UNSIGNED || b >= 0xf8 { fail Malformed { at, fault: .BadNumber } }
+    if b & 8 == 0 { return (b >> 4).to_u64() }
+    if b & 16 == 0 { return (b & 0xe0).to_u64() << 3 | read_byte(mut r)?.to_u64() }
+    let size = (b >> 5).to_u64() + 2
+    let from = read_span(mut r, size)?
+    let n = read_wide(r.view_of(), TAG_UNSIGNED, from, size)?.bits
+    if n > 0x7fff_ffff { fail Malformed { at, fault: .BadNumber } }
+    n
+}
+
+/// The number in `file[at..at + size]`, for `size` of at least 2.
+priv fn read_wide(file: [u8], tag: u8, at: u64, size: u64) -> Raw fails { Malformed } {
+    let negative = tag == TAG_INTEGER && file[at] >= 0x80
+    let fill: u8 = if negative { 0xff } else { 0 }
+    // Drop bytes that only repeat the sign, so that one number has one reading.
+    let from = at
+    let to = at + size
+    while to - from > 1 && file[from] == fill && (tag != TAG_INTEGER || file[from + 1] >= 0x80 == negative) { from += 1 }
+    if to - from > 8 && tag != TAG_INTEGER && tag != TAG_UNSIGNED { fail Malformed { at, fault: .BadNumber } }
+    let bits: u64 = if negative { std.u64.MAX } else { 0 }
+    for i in from..to { bits = (bits & 0x00ff_ffff_ffff_ffff) << 8 | file[i].to_u64() }
+    Raw { tag, bits, wide: if to - from > 8 { to - from } else { 0 }, at: from }
+}
+
+/// A number that must have the tag `tag`.
+priv fn read_tagged(mut r: std.bytes.Reader, tag: u8) -> u64 fails { Malformed } {
+    let at = r.pos()
+    let raw = read_raw(mut r)?
+    if raw.tag != tag { fail Malformed { at, fault: .BadOperand } }
+    if raw.wide > 0 { fail Malformed { at, fault: .BadNumber } }
+    raw.bits
+}
+
+/// The next operand. The items of a list or an allocation are left for the caller.
+priv fn read_operand(mut r: std.bytes.Reader, limits: Limits) -> Operand fails { Malformed } {
+    let at = r.pos()
+    let raw = read_raw(mut r)?
+    if raw.wide > 0 { return if raw.tag == TAG_UNSIGNED { .Huge(raw.bits) } else { .WideInteger { at: raw.at, len: raw.wide } } }
+    let n = raw.bits
+    match raw.tag {
+        TAG_UNSIGNED => .Unsigned(n),
+        TAG_INTEGER => .Integer(n.to_i64()),
+        TAG_ATOM => {
+            if n > limits.atoms { fail Malformed { at, fault: .NoSuchAtom } }
+            if n == 0 { .Nil } else { .Atom(n) }
+        }
+        TAG_X => .X(n),
+        TAG_Y => .Y(n),
+        TAG_LABEL => {
+            if n > 0 && n >= limits.labels { fail Malformed { at, fault: .NoSuchLabel } }
+            .Label(n)
+        }
+        TAG_CHARACTER => .Character(n),
+        _ => {
+            // The kinds are numbered in four bits. A longer number here is no kind at all.
+            if r.pos() != at + 1 { fail Malformed { at, fault: .BadOperand } }
+            read_extended(mut r, at, n, limits)?
+        }
+    }
+}
+
+priv fn read_extended(mut r: std.bytes.Reader, at: u64, kind: u64, limits: Limits) -> Operand fails { Malformed } {
+    match kind {
+        0 => {
+            let from = read_span(mut r, 8)?
+            .Float(std.bytes.load_u64_be(r.view_of(), from))
+        }
+        1 => .List(read_tagged(mut r, TAG_UNSIGNED)?),
+        2 => .FloatRegister(read_tagged(mut r, TAG_UNSIGNED)?),
+        3 => .Allocation(read_tagged(mut r, TAG_UNSIGNED)?),
+        4 => {
+            let n = read_tagged(mut r, TAG_UNSIGNED)?
+            if n >= limits.literals { fail Malformed { at, fault: .NoSuchLiteral } }
+            .Literal(n)
+        }
+        5 => {
+            let register = read_raw(mut r)?
+            let type_index = read_tagged(mut r, TAG_UNSIGNED)?
+            if limits.types is .Some(count) && type_index >= count { fail Malformed { at, fault: .NoSuchType } }
+            match register.tag {
+                TAG_X => .TypedX { register: register.bits, kind: type_index },
+                TAG_Y => .TypedY { register: register.bits, kind: type_index },
+                _ => fail Malformed { at, fault: .BadOperand },
+            }
+        }
+        _ => fail Malformed { at, fault: .BadOperand },
+    }
+}

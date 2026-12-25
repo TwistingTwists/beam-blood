@@ -1,0 +1,66 @@
+/// Damaged copies of a real file. Each count is printed as `parsed+refused`.
+///
+/// The claim is that the parser answers every one with a module or a [[beam.Malformed]]. A trap would
+/// end this process with status 101, so finishing at all is the evidence.
+namespace beam.cli
+
+@derive(Copy)
+struct Tally { parsed: u64, refused: u64 }
+
+fn stress(path: str, seed: u64, count: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let len = file.len()
+    let cut = Tally { parsed: 0, refused: 0 }
+    for n in 0..len { attempt(file[0..n], mut cut) }
+    // All of those end at the container's own size. With that put right, the cut is met where it is.
+    // A cut that only drops whole chunks at the end can leave a sound module.
+    let resized = Tally { parsed: 0, refused: 0 }
+    if len >= 12 {
+        let was: [u8; 4] = [file[4], file[5], file[6], file[7]]
+        for n in 12..len {
+            for k in 0..4u64 { file[4 + k] = ((n - 8) >> (24 - 8 * k)).to_u8() }
+            attempt(file[0..n], mut resized)
+        }
+        for k in 0..4u64 { file[4 + k] = was[k] }
+    }
+    let flipped = Tally { parsed: 0, refused: 0 }
+    let rng = std.rand.seeded(seed)
+    if len > 0 {
+        for _ in 0..count {
+            let at = rng.below(len)
+            let was = file[at]
+            // Never the byte that was there.
+            file[at] = was ^ (1 + rng.below(255)).to_u8()
+            attempt(file, mut flipped)
+            file[at] = was
+        }
+    }
+    // Sizes and counts sit in aligned words, and random bytes seldom make one of the values that
+    // overflow a careless sum.
+    let words = Tally { parsed: 0, refused: 0 }
+    for i in 0..len / 4 {
+        for value in [[0u8, 0, 0, 0], [0x7f, 0xff, 0xff, 0xff], [0x80, 0, 0, 0], [0xff, 0xff, 0xff, 0xff]] {
+            let was: [u8; 4] = [file[i * 4], file[i * 4 + 1], file[i * 4 + 2], file[i * 4 + 3]]
+            for k in 0..4u64 { file[i * 4 + k] = value[k] }
+            attempt(file, mut words)
+            for k in 0..4u64 { file[i * 4 + k] = was[k] }
+        }
+    }
+    let line = "stress ${std.path.file_name(path) ?? path.clone()} bytes $len"
+    line.push(" truncations ${cut.parsed}+${cut.refused}")
+    line.push(" resized ${resized.parsed}+${resized.refused}")
+    line.push(" corruptions ${flipped.parsed}+${flipped.refused}")
+    line.push(" words ${words.parsed}+${words.refused}\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+/// The summary is printed as well, because it looks up atoms by the numbers that were accepted.
+fn attempt(file: [u8], mut tally: Tally) {
+    let out = std.bytes.Bytes.new()
+    try {
+        let m = beam.Module.parse(file)?
+        let s = m.scan(file)?
+        m.summary(s, mut out)
+        tally.parsed += 1
+    } catch { beam.Malformed { .. } => { tally.refused += 1 } }
+}

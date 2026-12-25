@@ -1,0 +1,7 @@
+// The only part that touches the host. It opens files and hands their bytes to `beam`.
+Package {
+    name: "beam.cli"
+    entry: "beam.cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "beam" }]
+}

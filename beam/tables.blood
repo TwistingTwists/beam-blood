@@ -1,0 +1,232 @@
+/// The tables beside the code: atoms, functions, lambdas, literals.
+///
+/// A count from the file only says how often to try. Memory grows with entries that were really read,
+/// so a count of four billion in a file of a hundred bytes costs nothing.
+namespace beam
+
+/// The longest atom Erlang allows, in characters.
+const MAX_ATOM_CHARACTERS: u64 = 255
+
+/// The most a compressed literal table may inflate to. A chunk can shrink a thousandfold, so without
+/// a bound a small file could ask for a lot of memory.
+const MAX_INFLATED: u64 = 64 << 20
+
+pub struct Atoms {
+    /// Atom 1, the module's name, is at index 0.
+    pub names: Vec<str>,
+    /// Written the way OTP 28 does, with room for atoms of more than 255 bytes.
+    pub long: bool,
+}
+
+/// `module:function/arity`, by atom number. Its place in the table is what the code refers to.
+@derive(Copy)
+pub struct Import { pub module: u64, pub function: u64, pub arity: u64 }
+
+/// A function of this module and the label it starts at.
+@derive(Copy)
+pub struct Entry { pub function: u64, pub arity: u64, pub label: u64 }
+
+/// The code behind one `fun` expression.
+@derive(Copy)
+pub struct Lambda {
+    pub function: u64,
+    /// Including the free variables.
+    pub arity: u64,
+    pub label: u64,
+    pub index: u64,
+    pub free: u64,
+    pub old_uniq: u64,
+}
+
+@derive(Copy)
+pub struct Literals {
+    pub count: u64,
+    /// Size and checksum of the table as it is after inflating, if it was compressed.
+    pub len: u64,
+    pub adler: u32,
+    pub compressed: bool,
+}
+
+/// The five fields before the line table. For the table see [[Module.positions]].
+@derive(Copy)
+pub struct Lines { pub version: u64, pub flags: u64, pub instructions: u64, pub items: u64, pub files: u64 }
+
+/// The two fields before the type table. The types themselves are not read.
+@derive(Copy)
+pub struct Types { pub version: u64, pub count: u64 }
+
+priv fn chunk_reader(file: [u8], c: Chunk) -> std.bytes.Reader { reader_over(file, c.at, c.at + c.len) }
+
+priv fn read_atoms(file: [u8], c: Chunk) -> Atoms fails { Malformed } {
+    let r = chunk_reader(file, c)
+    // A negative count marks the long form.
+    let count = read_word(mut r)?
+    let long = count >= 0x8000_0000
+    if long { count = 0x1_0000_0000 - count }
+    let names: Vec<str> = []
+    for _ in 0..count {
+        let at = r.pos()
+        let len = if long { read_tagged(mut r, TAG_UNSIGNED)? } else { read_byte(mut r)?.to_u64() }
+        let from = read_span(mut r, len)?
+        let bytes = file[from..from + len]
+        let name = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Malformed { at, fault: .BadAtom } }
+        if characters(bytes) > MAX_ATOM_CHARACTERS { fail Malformed { at, fault: .BadAtom } }
+        names.push(name)
+    }
+    read_end(r)?
+    if names.is_empty() { fail Malformed { at: c.at, fault: .NoSuchAtom } }
+    Atoms { names, long }
+}
+
+/// Characters in valid UTF-8: every byte but the continuation bytes.
+priv fn characters(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The number of an atom that has to exist. Here 0, which means `[]` in code, is no atom.
+priv fn read_atom(mut r: std.bytes.Reader, atoms: u64) -> u64 fails { Malformed } {
+    let at = r.pos()
+    let n = read_word(mut r)?
+    if n == 0 || n > atoms { fail Malformed { at, fault: .NoSuchAtom } }
+    n
+}
+
+priv fn read_imports(file: [u8], c: Chunk, atoms: u64) -> Vec<Import> fails { Malformed } {
+    let r = chunk_reader(file, c)
+    let found: Vec<Import> = []
+    for _ in 0..read_word(mut r)? {
+        found.push(Import { module: read_atom(mut r, atoms)?, function: read_atom(mut r, atoms)?, arity: read_word(mut r)? })
+    }
+    read_end(r)?
+    found
+}
+
+/// The export table and the table of local functions have the same form.
+priv fn read_entries(file: [u8], c: Chunk, limits: Limits) -> Vec<Entry> fails { Malformed } {
+    let r = chunk_reader(file, c)
+    let found: Vec<Entry> = []
+    for _ in 0..read_word(mut r)? {
+        found.push(Entry { function: read_atom(mut r, limits.atoms)?, arity: read_word(mut r)?, label: read_label(mut r, limits)? })
+    }
+    read_end(r)?
+    found
+}
+
+priv fn read_label(mut r: std.bytes.Reader, limits: Limits) -> u64 fails { Malformed } {
+    let at = r.pos()
+    let n = read_word(mut r)?
+    if n == 0 || n >= limits.labels { fail Malformed { at, fault: .NoSuchLabel } }
+    n
+}
+
+priv fn read_lambdas(file: [u8], c: Chunk, limits: Limits) -> Vec<Lambda> fails { Malformed } {
+    let r = chunk_reader(file, c)
+    let found: Vec<Lambda> = []
+    for _ in 0..read_word(mut r)? {
+        found.push(Lambda {
+            function: read_atom(mut r, limits.atoms)?,
+            arity: read_word(mut r)?,
+            label: read_label(mut r, limits)?,
+            index: read_word(mut r)?,
+            free: read_word(mut r)?,
+            old_uniq: read_word(mut r)?,
+        })
+    }
+    read_end(r)?
+    found
+}
+
+/// The table of literals as it is before compression, and whether it was compressed.
+///
+/// The first word of the chunk is the size of that, or 0 for a table that is not compressed, which is what
+/// OTP 28 writes.
+priv fn literal_table(file: [u8], c: Chunk) -> (Vec<u8>, bool) fails { Malformed } {
+    let r = chunk_reader(file, c)
+    let size = read_word(mut r)?
+    let packed = file[r.pos()..c.at + c.len]
+    if size == 0 { return (packed.to_vec(), false) }
+    let bad = Malformed { at: c.at, fault: .BadCompression }
+    if size > MAX_INFLATED { fail bad }
+    let table = std.compress.deflate.inflate_zlib(packed, .{ max_out: size }) catch { _ => fail bad }
+    if table.len() != size { fail bad }
+    (move table, true)
+}
+
+priv fn read_literals(file: [u8], c: Chunk) -> Literals fails { Malformed } {
+    let (table, compressed) = literal_table(file, c)?
+    count_literals(table, 0, table.len(), compressed) catch { Malformed { fault, .. } => fail Malformed { at: c.at, fault } }
+}
+
+/// Each literal is a size and that many bytes of external term format. Decoding the terms needs a heap
+/// to put them in and is not done here.
+priv fn count_literals(bytes: [u8], from: u64, to: u64, compressed: bool) -> Literals fails { Malformed } {
+    let r = reader_over(bytes, from, to)
+    let count = read_word(mut r)?
+    for _ in 0..count {
+        let len = read_word(mut r)?
+        let at = read_span(mut r, len)?
+        if len == 0 || bytes[at] != 131 { fail Malformed { at, fault: .BadLiteral } }
+    }
+    read_end(r)?
+    Literals { count, len: to - from, adler: std.compress.deflate.adler32(bytes[from..to]), compressed }
+}
+
+priv fn read_lines(file: [u8], c: Chunk) -> Lines fails { Malformed } {
+    let r = chunk_reader(file, c)
+    Lines {
+        version: read_word(mut r)?,
+        flags: read_word(mut r)?,
+        instructions: read_word(mut r)?,
+        items: read_word(mut r)?,
+        files: read_word(mut r)?,
+    }
+}
+
+priv fn read_types(file: [u8], c: Chunk) -> Types fails { Malformed } {
+    let r = chunk_reader(file, c)
+    Types { version: read_word(mut r)?, count: read_word(mut r)? }
+}
+
+/// Where in the source an instruction came from.
+@derive(Copy, Eq)
+pub struct Position {
+    /// An index into [[Positions.files]].
+    pub file: u64,
+    pub line: u64,
+}
+
+pub struct Positions {
+    /// `line` instructions count from 1 in it. 0 means that there is no position.
+    pub items: Vec<Position>,
+    /// The first is the module's own file, without a name.
+    pub files: Vec<str>,
+}
+
+priv fn read_positions(file: [u8], c: Chunk, head: Lines) -> Positions fails { Malformed } {
+    let r = chunk_reader(file, c)
+    let _ = read_span(mut r, 20)?
+    let items: Vec<Position> = []
+    let current: u64 = 0
+    while items.len() < head.items {
+        let at = r.pos()
+        let raw = read_raw(mut r)?
+        if raw.wide > 0 { fail Malformed { at, fault: .BadNumber } }
+        match raw.tag {
+            // Another file from here on.
+            TAG_ATOM => current = raw.bits
+            TAG_INTEGER => items.push(Position { file: current, line: raw.bits })
+            _ => fail Malformed { at, fault: .BadOperand }
+        }
+        if current > head.files { fail Malformed { at, fault: .BadOperand } }
+    }
+    let files: Vec<str> = [""]
+    for _ in 0..head.files {
+        let high = read_byte(mut r)?.to_u64()
+        let len = high << 8 | read_byte(mut r)?.to_u64()
+        let from = read_span(mut r, len)?
+        files.push(std.text.from_utf8_lossy(file[from..from + len]))
+    }
+    Positions { items, files }
+}

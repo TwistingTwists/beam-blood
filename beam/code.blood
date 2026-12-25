@@ -1,0 +1,143 @@
+/// The `Code` chunk: a header and one stream of instructions.
+///
+/// The stream has no index and no instruction lengths. The only way to find instruction `n + 1` is to
+/// decode every operand of instruction `n`, so one wrong operand size loses the rest of the file. That
+/// is why reaching `int_code_end` at exactly the last byte means something.
+namespace beam
+
+@derive(Copy)
+pub struct CodeHeader {
+    /// Bytes between this field and the first instruction.
+    pub size: u64,
+    pub instruction_set: u64,
+    pub max_opcode: u64,
+    /// One more than the highest label.
+    pub labels: u64,
+    pub functions: u64,
+    /// Where the instructions start in the file, and where they end.
+    pub from: u64,
+    pub to: u64,
+}
+
+priv fn read_code_header(file: [u8], c: Chunk) -> CodeHeader fails { Malformed } {
+    let r = chunk_reader(file, c)
+    let size = read_word(mut r)?
+    if size < 16 || size > c.len - 4 { fail Malformed { at: c.at, fault: .BadCodeHeader } }
+    let h = CodeHeader {
+        size,
+        instruction_set: read_word(mut r)?,
+        max_opcode: read_word(mut r)?,
+        labels: read_word(mut r)?,
+        functions: read_word(mut r)?,
+        // A later format may add fields. Their size is known, so they can be passed over.
+        from: c.at + 4 + size,
+        to: c.at + c.len,
+    }
+    if h.instruction_set != 0 || h.max_opcode > LAST_OPCODE { fail Malformed { at: c.at, fault: .UnknownInstructionSet } }
+    h
+}
+
+/// A walk over the instructions, one at a time.
+pub struct Walk {
+    priv r: std.bytes.Reader,
+    priv limits: Limits,
+    priv max_opcode: u64,
+    priv ended: bool,
+}
+
+/// Decodes the next instruction: answers its opcode and leaves its operands in `operands`, which is
+/// emptied first. `.None` after `int_code_end`.
+pub fn Walk.next(mut w: Walk, mut operands: Vec<Operand>) -> Option<u64> fails { Malformed } {
+    operands.clear()
+    if w.ended {
+        read_end(w.r)?
+        return .None
+    }
+    let at = w.r.pos()
+    if w.r.is_empty() { fail Malformed { at, fault: .NoCodeEnd } }
+    let op = read_byte(mut w.r)?.to_u64()
+    if op == 0 || op > w.max_opcode { fail Malformed { at, fault: .BadOpcode } }
+    for _ in 0..OPCODE_ARITIES[op].to_u64() { Walk.operand(mut w, mut operands)? }
+    if op == OP_LABEL {
+        if !(operands[0] is .Unsigned(n) && n > 0 && n < w.limits.labels) { fail Malformed { at, fault: .NoSuchLabel } }
+    }
+    w.ended = op == OP_INT_CODE_END
+    .Some(op)
+}
+
+/// Offset of the next instruction in the file.
+pub fn Walk.position(w: Walk) -> u64 { w.r.pos() }
+
+priv fn Walk.operand(mut w: Walk, mut into: Vec<Operand>) fails { Malformed } {
+    let x = read_operand(mut w.r, w.limits)?
+    into.push(x)
+    match x {
+        // Each round reads at least one byte, so the end of the chunk bounds the loop, not `n`.
+        .List(n) => {
+            for _ in 0..n {
+                let at = w.r.pos()
+                let item = read_operand(mut w.r, w.limits)?
+                if item is .List(_) | .Allocation(_) { fail Malformed { at, fault: .BadOperand } }
+                into.push(item)
+            }
+        }
+        .Allocation(n) => {
+            for _ in 0..n {
+                let at = w.r.pos()
+                let kind = read_tagged(mut w.r, TAG_UNSIGNED)?
+                if kind > 2 { fail Malformed { at, fault: .BadOperand } }
+                into.push(.Unsigned(kind))
+                into.push(.Unsigned(read_tagged(mut w.r, TAG_UNSIGNED)?))
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What one pass over the instructions of a module found.
+pub struct Scan {
+    pub instructions: u64,
+    /// Operands, counting a list and each of its items.
+    pub operands: u64,
+    /// A checksum over every opcode and operand in order, see [[digest_operand]]. Two decoders that
+    /// agree on it read the same instructions, not only as many.
+    pub digest: u64,
+    /// How often each opcode occurs, by number.
+    pub histogram: Vec<u64>,
+}
+
+priv fn empty_scan() -> Scan {
+    Scan { instructions: 0, operands: 0, digest: 2_166_136_261, histogram: std.Vec.filled(LAST_OPCODE + 1, 0) }
+}
+
+/// FNV-1a over 32-bit words instead of bytes. `h` stays below 2^32, so the product fits in the 60 bits
+/// that the Erlang counterpart can handle without big numbers.
+priv fn mix(h: u64, word: u64) -> u64 { ((h ^ word) * 16_777_619) & 0xffff_ffff }
+
+priv fn mix_value(h: u64, kind: u64, value: u64) -> u64 { mix(mix(mix(h, kind), value & 0xffff_ffff), value >> 32) }
+
+/// `compare.escript` computes the same from the operands the official disassembler returns.
+priv fn digest_operand(h: u64, x: Operand, file: [u8]) -> u64 {
+    match x {
+        .Unsigned(n) | .Huge(n) => mix_value(h, 0, n),
+        .Integer(n) => mix_value(h, 1, n.to_u64()),
+        .Nil => mix_value(h, 2, 0),
+        .Atom(n) => mix_value(h, 3, n),
+        .X(n) => mix_value(h, 4, n),
+        .Y(n) => mix_value(h, 5, n),
+        .Label(n) => mix_value(h, 6, n),
+        .Character(n) => mix_value(h, 7, n),
+        .Float(bits) => mix_value(h, 8, bits),
+        .List(n) => mix_value(h, 9, n),
+        .FloatRegister(n) => mix_value(h, 10, n),
+        .Allocation(n) => mix_value(h, 11, n),
+        .Literal(n) => mix_value(h, 12, n),
+        .TypedX { register, kind } => mix_value(mix_value(h, 13, register), 13, kind),
+        .TypedY { register, kind } => mix_value(mix_value(h, 14, register), 14, kind),
+        .WideInteger { at, len } => {
+            let d = mix_value(h, 15, len)
+            for b in file[at..at + len] { d = mix(d, b.to_u64()) }
+            d
+        }
+    }
+}

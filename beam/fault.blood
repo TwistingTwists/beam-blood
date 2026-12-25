@@ -1,0 +1,60 @@
+/// Why some bytes are not a module this package can read.
+///
+/// Malformed input always ends in one of these. A trap would end the whole process, so none may be
+/// reachable from the bytes of a file.
+namespace beam
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Does not start with `FOR1`, a size and `BEAM`.
+    NotBeam,
+    /// A whole file compressed with gzip. `erlc +compressed` writes these; this package does not
+    /// read them.
+    Gzipped,
+    /// The size in the container is not the size of the file.
+    WrongSize,
+    /// The file, a chunk or a table ends inside something.
+    Truncated,
+    /// A chunk or a table goes on after its last entry.
+    Trailing,
+    /// A chunk the loader cannot do without is not there.
+    MissingChunk,
+    /// A chunk this package reads appears twice, so which one counts is anybody's guess.
+    RepeatedChunk,
+    /// An atom that is not UTF-8, or longer than 255 characters.
+    BadAtom,
+    /// Refers to an atom that is not in the table.
+    NoSuchAtom,
+    /// The literal table does not inflate to the size it promises.
+    BadCompression,
+    /// A literal that does not start as the external term format does.
+    BadLiteral,
+    /// Refers to a literal that is not in the table.
+    NoSuchLiteral,
+    /// Refers to a type that is not in the table.
+    NoSuchType,
+    /// Refers to a label above the number the header promises.
+    NoSuchLabel,
+    /// The code header is shorter than its four fixed fields, or longer than the chunk.
+    BadCodeHeader,
+    /// Another instruction set than number 0, or an opcode above the ones known here.
+    UnknownInstructionSet,
+    /// Opcode 0, or one above the maximum in the code header.
+    BadOpcode,
+    /// An operand of a kind that cannot stand here, or an unassigned kind.
+    BadOperand,
+    /// A number whose length is itself a long number, or one too wide for its kind.
+    BadNumber,
+    /// The code does not end with `int_code_end`.
+    NoCodeEnd,
+    /// The code header promises another number of functions than there are.
+    WrongFunctionCount,
+}
+
+/// The one failure of this package.
+@derive(Copy, Eq, Show)
+pub struct Malformed {
+    /// Where in the file. Inside a compressed literal table, where that chunk starts.
+    pub at: u64,
+    pub fault: Fault,
+}
