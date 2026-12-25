@@ -1,7 +1,8 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0]).
+-export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0]).
+-export([fib/1, sum/2, told/1, works/1]).
 
 say(X) -> io:format("~0p~n", [X]).
 
@@ -32,6 +33,106 @@ memory_for_what() ->
     say([lists:sort([K || K <- Names, V <- [erlang:system_info({Q, K})], [{instance, _, I} | _] <- [V], lists:keymember(mbcs, 1, I)]) || Q <- [allocator, allocator_sizes]]),
     say([try erlang:system_info(X) of _ -> ok catch E:R -> {E, R} end || X <- [{allocator, foo}, {allocator, [foo]}, {allocator_sizes, 1}, {memory_internal, a, []}, {memory_internal, make_ref(), [foo]},
         {memory_internal, make_ref(), a}, {memory_internal, make_ref(), []}, {allocator_sizes, make_ref(), [ets_alloc]}]]).
+
+%% ---- time and funs
+
+%% A time begins with the next millisecond of the clock, so whoever waits for one again and again waits for more than that.
+waits_for_whole_milliseconds() ->
+    Now = fun() -> erlang:monotonic_time(microsecond) end,
+    Took = fun(Do, N) -> B = Now(), Do(N), Now() - B >= N * 1000 end,
+    say([lists:all(fun(_) -> Took(Do, N) end, lists:seq(1, 20)) || N <- [1, 3], Do <- [fun(X) -> receive after X -> ok end end, fun(X) -> erlang:send_after(X, self(), x), receive x -> ok end end, fun(X) -> erlang:start_timer(X, self(), x), receive {timeout, _, x} -> ok end end]]),
+    B = Now(), [receive after 1 -> ok end || _ <- lists:seq(1, 50)], say(Now() - B >= 75000),
+    erlang:send_after(5, self(), first), receive after 5 -> ok end, say([receive first -> first after 20 -> none end, receive after 0 -> ok end]),
+    T = erlang:send_after(1000, self(), x), Left = erlang:read_timer(T), say([Left =< 1000, Left > 990]).
+
+%% One that has caught nothing is the same each time, and nobody knows who made it.
+constant_funs() ->
+    Make = fun() -> fun(X) -> {x, X} end end, F = Make(), Z = self(), G = fun(X) -> {Z, X} end,
+    say([erts_debug:same(Make(), Make()), erts_debug:flat_size(F), erts_debug:flat_size(G), [erlang:fun_info(X, pid) =:= {pid, whereis(init)} || X <- [F, G]], erlang:fun_info(F, env)]),
+    spawn(fun() -> receive {A, H} -> A ! {erts_debug:same(H, F), H(1)} end end) ! {Z, F}, receive M -> say(M) end,
+    Load = fun(V) -> {ok, funs, B} = compile:forms([{attribute, 1, module, funs}, {attribute, 1, export, [{make, 0}]}, {function, 1, make, 0, [{clause, 1, [], [], [{'fun', 1, {clauses, [{clause, 1, [{var, 1, 'X'}], [], [{tuple, 1, [{integer, 1, V}, {var, 1, 'X'}]}]}]}}]}]}]), {module, funs} = code:load_binary(funs, "funs", B) end,
+    Load(1), Old = funs:make(), Load(2), Try = fun() -> try Old(1) catch E:R -> {E, element(1, R)} end end,
+    say([Try(), erlang:fun_info(Old, name), erlang:check_process_code(self(), funs), code:soft_purge(funs), Try(), erlang:fun_info(Old, name), erlang:fun_info(Old, arity), (funs:make())(1)]).
+
+%% ---- tracing. Random steps are in compat/otp/traces.erl.
+
+fib(N) when N < 2 -> N; fib(N) -> sum(fib(N - 1), fib(N - 2)).
+sum(A, B) -> A + B.
+works(N) -> apply(?MODULE, fib, [N]) + lists:sum(lists:map(fun(X) -> X * 2 end, lists:seq(1, N))).
+told(L) -> receive {get, P} -> P ! {told, lists:reverse(L)}, told([]); M -> told([M | L]) end.
+
+%% What a tracer has been told, without what differs from run to run.
+heard(T, Names) ->
+    R = erlang:trace_delivered(all), receive {trace_delivered, all, R} -> ok end, T ! {get, self()}, receive {told, L} -> [without(lists:nthtail(1, tuple_to_list(M)), Names) || M <- L] end.
+without([H | T], N) -> [without(H, N) | without(T, N)];
+without(T, N) when is_tuple(T) -> list_to_tuple(without(tuple_to_list(T), N));
+without(P, N) when is_pid(P) -> proplists:get_value(P, N, other);
+without(X, _) when is_reference(X) -> reference;
+without(X, _) -> X.
+%% A process that does what it is told to.
+worker() -> spawn(fun W() -> receive {From, Do} -> From ! {did, catch Do()}, W(); _ -> W() end end).
+do(P, Do) -> P ! {self(), Do}, receive {did, X} -> X end.
+
+%% The tools of OTP that count and measure calls: the times differ, the counts do not.
+profilers() ->
+    cprof:start(?MODULE), works(8), cprof:pause(), say(cprof:analyse(?MODULE)), cprof:stop(),
+    [begin
+        {_, {Type, L}} = tprof:profile(?MODULE, works, [8], #{type => Type, report => return}),
+        say({Type, lists:sort([{M, F, A, [case X of {_, N, W} when Type =:= call_memory -> {N, W}; {_, N, _} -> N end || X <- Q]} || {M, F, A, Q} <- L, M =:= ?MODULE orelse M =:= lists, F =/= fib])})
+    end || Type <- [call_count, call_time, call_memory]].
+%% `fprof` has a port write the trace to a file.
+traced_files() ->
+    File = "traced." ++ os:getpid(), Result = File ++ ".result", {group_leader, Was} = process_info(self(), group_leader), {ok, Null} = file:open("/dev/null", [write]), group_leader(Null, self()),
+    fprof:apply(fun() -> P = self(), spawn_link(fun() -> P ! {x, works(5)} end), receive {x, X} -> X end end, [], [{file, File}, {procs, [self()]}]),
+    ok = fprof:profile([{file, File}]), ok = fprof:analyse([{dest, Result}]), group_leader(Was, self()), {ok, [_ | L]} = file:consult(Result), [file:delete(X) || X <- [File, Result]],
+    say(lists:sort([{F, N} || {_, {F, N, _, _}, _} <- lists:flatten(L), is_tuple(F), element(1, F) =:= ?MODULE])).
+
+traced_ends() ->
+    [begin
+        T = spawn(?MODULE, told, [[]]), P = spawn(fun() -> receive go -> ok end, case How of returns -> ok; fails -> exit(boom); killed -> receive never -> ok end end end),
+        erlang:trace(P, true, [{tracer, T} | Flags]), M = monitor(process, P), P ! go, timer:sleep(5), How =:= killed andalso exit(P, kill), receive {'DOWN', M, _, _, _} -> ok end,
+        say({How, Flags, [case X of [p, W, {_, _, _}] -> W; [p, W, {_, _, _}, _] -> W; [p | R] -> R end || X <- heard(T, [{P, p}])]})
+    end || How <- [returns, fails, killed], Flags <- [[running], [exiting], [running, exiting, procs]]].
+
+%% Who comes last is told first, and named last.
+traced_sessions() ->
+    T = spawn(?MODULE, told, [[]]), P = worker(), Names = [one, two, three], S = [{N, trace:session_create(N, T, [])} || N <- Names],
+    Rule = fun(N) -> [{'_', [], [{message, N}]}] end, Who = fun(About) -> L = trace:session_info(About), [case X of {N, _} -> N; _ -> X end || X <- L] end, Look = fun() -> do(P, fun() -> ?MODULE:fib(1) end), say({Who({?MODULE, fib, 1}), Who(P), heard(T, [{P, p}])}) end,
+    [begin trace:process(X, P, true, [call]), trace:function(X, {?MODULE, fib, 1}, Rule(N), []), Look() end || {N, X} <- S],
+    erlang:trace(P, true, [call, {tracer, T}]), erlang:trace_pattern({?MODULE, fib, 1}, Rule(old), [local]), Look(),
+    trace:function(element(2, hd(S)), {?MODULE, fib, 1}, false, []), Look(), trace:function(element(2, hd(S)), {?MODULE, fib, 1}, Rule(again), [local]), Look(),
+    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() -> spawn(fun() -> ok end), ok end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
+    [trace:session_destroy(X) || {_, X} <- S], Look().
+
+traced_flags_go_along() ->
+    [begin
+        T = spawn(?MODULE, told, [[]]), O = spawn(?MODULE, told, [[]]), P = worker(), Q = worker(), Names = [{T, t}, {O, o}, {P, p}, {Q, q}],
+        See = fun(X) -> [without(element(2, erlang:trace_info(X, I)), Names) || I <- [flags, tracer]] end,
+        erlang:trace(P, true, [{tracer, T}, procs | Flags]), Other =/= none andalso erlang:trace(Q, true, [{tracer, O} | Other]),
+        do(P, fun() -> link(Q) end), I1 = {See(P), See(Q)}, C = do(P, fun() -> spawn_link(fun() -> receive never -> ok end end) end),
+        say({Flags, Other, I1, See(P), See(C), heard(T, [{C, c} | Names]), heard(O, Names)}), unlink(C), erlang:trace(P, false, [procs, {tracer, O}]), say(See(P))
+    end || Flags <- [[set_on_link], [set_on_first_link], [set_on_spawn], [set_on_first_spawn, set_on_first_link]], Other <- [none, [procs, set_on_first_link]]].
+
+%% A rule can change what is traced, and not every one is for messages.
+traced_rules() ->
+    [begin
+        T = spawn(?MODULE, told, [[]]), P = worker(), F =/= none andalso erlang:trace(P, true, [{tracer, T} | F]),
+        R = try erlang:trace_pattern(E, [{'_', [], [Do]}], O) catch C:X -> {C, X} end, do(P, fun() -> self() ! x, ?MODULE:fib(1) end),
+        say({E, O, F, Do, R, erlang:trace_info(P, flags), [lists:sublist(X, 2) || X <- heard(T, [{P, p}]), O =:= []]}), erlang:trace_pattern(E, E =:= send orelse E =:= 'receive', O)
+    end || {E, O} <- [{{?MODULE, fib, 1}, [local]}, {{?MODULE, fib, 1}, [meta]}, {send, []}, {'receive', []}], F <- [none, [call], [call, send, 'receive', silent]],
+        Do <- [{trace, [], [send]}, {trace, [call], []}, {silent, false}, {silent, true}, {message, {caller}}, {message, 1}]],
+    P = worker(), T = spawn(?MODULE, told, [[]]), do(P, fun() -> ok end), erlang:trace(P, true, [call, {tracer, T}]), erlang:trace_pattern({erlang, '_', '_'}, true, [local]),
+    do(P, fun() -> erlang:yield(), F = fun ?MODULE:fib/1, {apply(?MODULE, fib, tl([2, 1])), apply(F, tl([2, 1])), erlang:crc32("a")} end), say(heard(T, [])),
+    do(P, fun() -> {E, A} = binary_to_term(term_to_binary({erlang, apply})), F = fun ?MODULE:fib/1, {E:A(?MODULE, fib, [1]), E:A(F, [1]), apply(E, A, tl([1, E, A, [?MODULE, fib, [1]]])), (fun erlang:apply/3)(?MODULE, fib, tl([2, 1]))} end), say(heard(T, [])).
+
+%% A new version of a module has no marks, but for those that were asked for before.
+traced_versions() ->
+    Load = fun() -> {ok, marked, B} = compile:forms([{attribute, 1, module, marked}, {attribute, 1, export, [{f, 0}, {g, 0}]} | [{function, 1, N, 0, [{clause, 1, [], [], [{atom, 1, N}]}]} || N <- [f, g]]]), {module, marked} = code:load_binary(marked, "marked", B) end,
+    T = spawn(?MODULE, told, [[]]), P = worker(), erlang:trace(P, true, [call, {tracer, T}]),
+    Look = fun() -> do(P, fun() -> {marked:f(), marked:g()} end), say({[element(2, erlang:trace_info({marked, N, 0}, I)) || N <- [f, g], I <- [traced, call_count]], heard(T, [])}) end,
+    Load(), Look(), say(erlang:trace_pattern({marked, '_', '_'}, true, [local, call_count])), Look(), Load(), Look(),
+    say(erlang:trace_pattern(on_load, true, [local, call_count])), say([erlang:trace_info(on_load, I) || I <- [traced, call_count, all]]), Load(), Look(), code:purge(marked), Look(),
+    erlang:trace_pattern(on_load, false, [local, call_count]), say(erlang:trace_info(on_load, foo)), Load(), Look(), code:purge(marked), code:delete(marked), say(erlang:trace_info({marked, f, 0}, traced)).
 
 %% ---- sockets
 

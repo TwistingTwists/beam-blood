@@ -275,7 +275,9 @@ Known, and not hidden by the tests above:
 - **`zstd` needs an installed `libzstd`**, which OTP brings along inside the emulator. Without one that module cannot be loaded. The same data may be compressed to
   other bytes if the version of the library is another.
 - **There is no port `forker`** in the list of ports. On the BEAM it belongs to the program that starts others.
-- **`dbg` can write trace files, but nothing is traced yet.** That is a part of the test ladder.
+- **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
+  module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
+  those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
 - **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
 - **Maps list their keys in another order**, which Erlang's documentation leaves open. Up to 32 keys it is the order of terms. Larger maps
   are trees as on the BEAM, but by another hash, so their order is this VM's own. Programs that print a map show it.
@@ -298,6 +300,7 @@ Known, and not hidden by the tests above:
 | `load.blood`, `code.blood`, `modules.blood`, `hatch.blood` | From a file to the engine's own instructions, and the functions that load. `on_load` |
 | `exec.blood`, `segments.blood`, `funs.blood`, `trace.blood` | The interpreter, matching of binaries, funs, exceptions |
 | `process.blood`, `signals.blood`, `timers.blood` | What one process consists of, what processes tell each other, and when |
+| `tracing.blood`, `natives_tracing.blood` | What tells others of what a process does, and how one asks for that |
 | `ports.blood`, `sockets.blood`, `persistent.blood`, `counters.blood` | Opening ports and asking about them, sockets, `persistent_term`, `atomics` and `counters` |
 | `tables.blood`, `table_walks.blood`, `specifications.blood` | `ets`: single rows, everything that goes through a table, match specifications |
 | `boot.blood`, `versions.blood`, `system_info.blood`, `memory_info.blood`, `terminal.blood` | What starts first, two versions of a module and purging, what a system says about itself, standard input and output |

@@ -27,6 +27,8 @@ priv const CODEC: u32 = 8
 priv const MEMORY: u32 = 9
 /// A binary for which such memory is needed.
 priv const MEMORY_BYTES: u32 = 10
+/// Somebody who traces: [[Session.number]].
+priv const SESSION: u32 = 11
 
 /// Something that nothing leads to any more.
 pub struct Ended { pub kind: u32, pub bytes: Vec<u8> }
@@ -81,6 +83,7 @@ pub fn Vm.end_resources(mut vm: Vm) {
             }
             EXPRESSION => forget_pattern(mut vm.core.patterns, number)
             MEMORY | MEMORY_BYTES => let_go(mut vm.core, e)
+            SESSION => end_session(mut vm, number)
             _ => { }
         }
     }

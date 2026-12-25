@@ -59,7 +59,9 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     hear(me.world, mut me.core, mut process, mut cx)
     // When everything ends, only ports still do something.
     if me.core.halted is .Some(_) { return false }
-    if process.doom.is_some() { process.pc = PERISH } else if process.is_held() { return false }
+    if process.doom.is_none() && process.is_held() { return false }
+    if me.core.tracing.any & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
+    if process.doom.is_some() { process.pc = PERISH }
     take_saved(mut me.core, mut process)
     true
 }
@@ -90,6 +92,10 @@ priv fn forget_caller(mut core: Core, h: Heap, how: Reached) {
 /// Takes back what belongs to the scheduler, and does what had to wait until the turn was over.
 @inline
 priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>, move outcome: actor.Execution<Fragment>) -> actor.Execution<Fragment> {
+    if me.core.tracing.any != 0 {
+        if me.core.tracing.any & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, false) }
+        send_traces(mut me.core, mut process.heap.blobs, mut cx)
+    }
     note_spent(mut me.core, mut process, cx)
     note_memory(mut me.core, mut process)
     let outcome = move outcome
@@ -155,7 +161,12 @@ priv fn make_room(world: World, mut core: Core, mut p: Process, live: u64) { if 
 priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     // With no room at all, now and then the other kind of collection has its turn as well.
     let whole = if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
+    let told = core.tracing.any & COLLECTIONS != 0
+    if told { traced_collection(mut core, mut p, whole, true) }
+    p.reclaimed += p.heap.used()
     p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[..], mut p.inbox[p.first..], mut p.kept[..])
+    p.reclaimed -= p.heap.used()
+    if told { traced_collection(mut core, mut p, whole, false) }
     p.collections += 1
     core.collections += 1
     // Who asks for a collection wants the memory back.
@@ -215,6 +226,7 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
             .To(RAISE)
         }
         .Act(n) => enter_act(world, mut core, mut p, mut cx, n, e, from)
+        .Traced { block, .. } => .To(block)
         _ => enter_other(world, mut core, mut p, mut cx, e, from)
     }
 }
@@ -351,7 +363,7 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
                 let f = Term { word: core.x[1] }
                 let behind = core.x[3]
                 if m.as_atom() is .Some(module) && f.as_atom() is .Some(function) && spread(world, mut core, mut p, Term { word: core.x[2] }) is .Some(n) {
-                    return match enter_export(world, mut core, mut p, mut cx, world.named(module, function, n.to_u32()), from) {
+                    return match enter_export(world, mut core, mut p, mut cx, world.applied(module, function, n.to_u32()), from) {
                         .Pause => {
                             core.x[2] = relisted(core, mut p.heap, n).word
                             core.x[0] = m.word
@@ -476,6 +488,10 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
 /// Sends a copy to this process.
 @inline
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
+    if core.tracing.any & RECEIVES != 0 {
+        let body = p.heap.export(message)
+        return signal(mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
+    }
     let m = pack(mut core, mut p.heap, mut cx, message)
     signal(mut p.heap.blobs, mut cx, to, move m)
 }
@@ -496,6 +512,7 @@ priv fn post_to(mut core: Core, mut p: Process, mut cx: actor.Context<Process, M
 /// [[Process.pause]] is set, and the call has to start over. Only an alias can make it urgent.
 @inline
 priv fn send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term, urgent: bool) -> bool {
+    if core.tracing.any != 0 { sending(world, mut core, mut p, mut cx, to, message) }
     if p.heap.is_kind(to, KIND_PID) && p.heap.size(to) == 1 {
         post(mut core, mut p, mut cx, p.heap.word(to, 1), message)
         return true
@@ -1339,6 +1356,8 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc += 1
             }
             .TimedOut => {
+                // [[run]] tells who traces that.
+                if core.tracing.any & RECEIVES != 0 { break }
                 p.look = p.first
                 pc += 1
             }
@@ -1382,7 +1401,7 @@ priv fn take_message(mut p: Process) {
 @inline(never)
 priv fn send_here(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
     let to = Term { word: core.x[0] }
-    if p.asking != 0 || !p.heap.is_kind(to, KIND_PID) || p.heap.size(to) != 1 { return false }
+    if core.tracing.any != 0 || p.asking != 0 || !p.heap.is_kind(to, KIND_PID) || p.heap.size(to) != 1 { return false }
     post(mut core, mut p, mut cx, p.heap.word(to, 1), Term { word: core.x[1] })
     core.x[0] = core.x[1]
     true
@@ -1885,6 +1904,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     pc = RAISE
                 }
                 .Raise => {
+                    if core.tracing.framed { failed(world, mut core, mut p) }
                     pc = unwind(world, mut core, mut p)
                     if pc == RAISE { pc = uncaught(world, core, mut p) }
                 }
@@ -1944,7 +1964,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                             let t = get(world, core, p, time)
                             if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff {
                                 if ms > 0 && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
-                                core.clock.monotonic + (ms * 1_000_000).to_i64()
+                                if ms == 0 { core.clock.monotonic } else { core.clock.after(ms.to_i64()) }
                             } else {
                                 core.failure = Failure { reason: atom(TIMEOUT_VALUE), from: pc, ..NO_FAILURE }
                                 pc = RAISE
@@ -1964,6 +1984,25 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, to, 0)
                         return .Waiting
                     }
+                }
+
+                .TimedOut => {
+                    if core.tracing.any & RECEIVES != 0 {
+                        let nothing = atom(core.atoms.intern("timeout"))
+                        received(world, mut core, mut p, nothing)
+                    }
+                    p.look = p.first
+                    pc += 1
+                }
+                .Traced { point, outer } => {
+                    if core.tracing.timed && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
+                    called(world, mut core, mut p, point, outer)
+                    pc += 1
+                }
+                .Returned => {
+                    if core.tracing.timed && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
+                    came_back(world, mut core, mut p)
+                    pc = return_from(mut p)
                 }
 
                 .Finish => {
@@ -2094,7 +2133,7 @@ priv fn enter_named(world: World, mut core: Core, mut p: Process, mut cx: actor.
     let m = Term { word: core.x[arity] }
     let f = Term { word: core.x[arity + 1] }
     if m.as_atom() is .Some(module) && f.as_atom() is .Some(function) {
-        return enter_export(world, mut core, mut p, mut cx, world.named(module, function, arity.to_u32()), from)
+        return enter_export(world, mut core, mut p, mut cx, world.applied(module, function, arity.to_u32()), from)
     }
     let items: Vec<Term> = []
     for i in 0..arity { items.push(Term { word: core.x[i] }) }

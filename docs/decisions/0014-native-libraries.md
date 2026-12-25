@@ -46,7 +46,8 @@ to enter in the middle of something.
   there yet when it was: `send_after` after a long call went off up to 40 milliseconds too early. It was found at the end of stage 4, by a
   question that a benchmark had raised. A name that does not exist now stops the program.
 - **Waiting was too coarse.** `poll` counts milliseconds, and the system may add some of its own. The host now waits with a timer that asks for
-  precision: `receive after 10` takes 10.05 milliseconds here, and 11.01 on the BEAM.
+  precision: `receive after 10` took 10.05 milliseconds here, and 11.01 on the BEAM. That was too precise. A time on the BEAM begins with the next
+  millisecond of its clock, and programs that wait for one millisecond a few times rely on what that adds. Since 0.4 it is 11.00 here, too.
 
 ## How it was checked
 

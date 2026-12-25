@@ -69,6 +69,8 @@ priv const UNLOADED: u64 = 15
 priv const HALTED: u64 = 16
 // To say that its driver cannot be forced. If the port is gone by then, that is what the process hears.
 priv const REFUSE: u64 = 17
+/// What a tracer is told. The driver gets it as `term_to_binary/1` writes it.
+priv const TRACED: u64 = 18
 /// Set in the work of a command that a busy driver has to take, too.
 priv const FORCED: u64 = 0x8000_0000_0000_0000
 
@@ -283,8 +285,8 @@ priv fn offer(world: World, mut core: Core, mut p: Process, mut cx: actor.Contex
     let from = sender_of(m)
     let later = false
     if core.doors.get_view(p.me) is .Some(d) {
-        if from != 0 && !d.state.lingers {
-            if m is .Do { work, .. } { later = d.state.busy && (work & 255 == TOLD_COMMAND || work & 255 == COMMAND && work & FORCED == 0) }
+        if (from != 0 || m is .Do { work: TRACED, .. }) && !d.state.lingers {
+            if m is .Do { work, .. } { later = d.state.busy && (work & 255 == TOLD_COMMAND || work & 255 == TRACED || work & 255 == COMMAND && work & FORCED == 0) }
             for h in d.held { if h.from == from { later = true } }
         }
     }
@@ -382,6 +384,17 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             }
         }
         TOLD => told(world, mut core, mut p, mut cx, t)
+        TRACED => {
+            let out = std.bytes.Bytes.new()
+            let _ = encode(world, core, p.heap, t, 2, false, mut out, mut [])
+            let whole: Vec<u8> = [131]
+            whole.push_bytes(out.view_of())
+            let data = p.heap.binary_of(move whole)
+            let .Some(output) = cut(p.heap, data, d.can & TAKES_PIECES != 0) else { return }
+            let _ = note_command(mut core, p.me, output.size)
+            let output = output_term(mut p.heap, move output, .None)
+            command_port(world, mut core, mut p, mut cx, 0, output, 0)
+        }
         REFUSE => answer_from_port(mut core, mut p, mut cx, from, reference, t)
         HALTED => close_port(world, mut core, mut p, mut cx, atom(KILLED), true, 0)
         UNLOADED => {
@@ -567,6 +580,7 @@ priv fn close_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
 /// Nothing is left of the port but what others wait for.
 priv fn port_ends(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     if core.port_data.remove(p.me) is .Some(f) { p.heap.blobs.drop(move f) }
+    let _ = core.tracing.tracees.remove(p.me)
     let .Some(d) = core.doors.remove(p.me) else { return }
     let Door { state, waiting, held } = move d
     for h in move held {
@@ -666,6 +680,7 @@ priv fn place_port(mut core: Core, mut cx: actor.Context<Process, Message, Fragm
     let address = pid.raw() | PORT
     for i in 0..core.drivers.len() { if core.drivers[i].at == state.driver { core.drivers[i].ports += 1 } }
     let _ = core.doors.insert(address, Door { state, waiting: [], held: [] })
+    for s in core.tracing.sessions { if s.opened.flags != 0 { core.tracing.set_tracee(address, s.opened) } }
     .Some(address)
 }
 

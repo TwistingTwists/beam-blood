@@ -146,7 +146,7 @@ fn Blobs.another(mut b: Blobs, f: Fragment) -> Fragment {
 fn Blobs.drop_message(mut b: Blobs, move m: Message) {
     match move m {
         .Term(f) | .Result(f) => b.drop(move f)
-        .ToAlias { body, .. } => b.drop(move body)
+        .ToAlias { body, .. } | .Signed { body, .. } => b.drop(move body)
         .Exit { reason, .. } | .Down { reason, .. } => b.drop(move reason)
         .Answer { answer, .. } => b.drop(move answer)
         .Do { data, .. } => b.drop(move data)

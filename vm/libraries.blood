@@ -837,6 +837,7 @@ priv fn drop_library(mut core: Core, unit: u32) {
 
 /// Which of [[World.modules]] the instruction at `pc` belongs to.
 priv fn World.unit_at(world: World, pc: u32) -> Option<u32> {
+    let pc = world.home(pc)
     for i in 0..world.modules.len() {
         let m = world.modules[i]
         if m.functions == m.functions_end { continue }

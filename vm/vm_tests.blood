@@ -281,6 +281,12 @@ test "two terms compare the same, however deep the calls go that do it" {
             }
         }
     }
+    // The same at the bottom, and different in what follows.
+    for last in [small(1), small(2)] {
+        let t = NIL
+        for _ in 0..3 * NESTED { t = h.cons(t, NIL) }
+        some.push(h.tuple([t, last]))
+    }
     for exact in [false, true] {
         for a in some {
             for b in some {

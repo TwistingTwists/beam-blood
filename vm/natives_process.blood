@@ -119,6 +119,7 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         let _ = p.links.set(pid, true)
         if urgent { p.links.mark(pid, true) }
     }
+    if core.tracing.any & (PROCS | ON_SPAWN | ON_FIRST_SPAWN | ON_LINK | ON_FIRST_LINK | FOR_NEW) != 0 { traced_birth(mut core, mut p, mut cx, pid, a, link) }
     let t = p.heap.raw(KIND_PID, pid)
     let r = if monitor is .Some(w) { add_watch(mut p, reference, pid, NO_NAME, w) } else if reply.is_some() { p.heap.reference(reference, 0) } else { return .Some(t) }
     let .Some(tag) = reply else { return .Some(p.heap.tuple([t, r])) }
@@ -449,6 +450,7 @@ priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         } else { p.doom = .Some(atom(NOCONNECTION)) }
         return .Some(truth(true))
     }
+    if core.tracing.any & (PROCS | ON_LINK | ON_FIRST_LINK) != 0 { traced_link(mut core, mut p, mut cx, to, true) }
     if to == p.me { return .Some(truth(true)) }
     if !p.traps_exits && !cx.is_alive(pid_of(to)) { return core.fail(atom(NOPROC)) }
     if p.links.set(to, true) is .Some(version) { signal(mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
@@ -457,7 +459,10 @@ priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
 }
 priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
-    if p.heap.as_address(a.a) is .Some(to) { if p.links.set(to, false) is .Some(version) { signal(mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) } }
+    if p.heap.as_address(a.a) is .Some(to) {
+        if core.tracing.any & PROCS != 0 { traced_link(mut core, mut p, mut cx, to, false) }
+        if p.links.set(to, false) is .Some(version) { signal(mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
+    }
     .Some(truth(true))
 }
 
@@ -576,6 +581,7 @@ priv fn take_name(mut core: Core, mut p: Process, name: u32) -> u32 {
     if core.names.contains(name) { return NONE }
     let _ = core.names.insert(name, p.me)
     p.name = name
+    if core.tracing.any & PROCS != 0 { note_event(mut core, mut p.heap, p.me, PROCS, "register", atom(name)) }
     TRUE
 }
 priv fn act_register(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -588,7 +594,8 @@ priv fn act_register(world: World, mut core: Core, mut p: Process, mut cx: actor
     if done.is(TRUE) { .Some(done) } else { core.because(done.as_atom() ?? NONE) }
 }
 priv fn native_unregister(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    core.names.remove(a.a.as_atom()?)?
+    let who = core.names.remove(a.a.as_atom()?)?
+    if core.tracing.any & PROCS != 0 { note_event(mut core, mut p.heap, who, PROCS, "unregister", a.a) }
     .Some(truth(true))
 }
 priv fn native_whereis(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(if core.names.lookup(a.a.as_atom()?) is .Some(address) { p.heap.address(address) } else { atom(UNDEFINED) }) }
@@ -862,7 +869,8 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "stack_size" => count(p.stack.len())
         "memory" => count(8 * (heap + p.stack.cap() + p.saved.cap() + p.inbox.cap()) + std.mem.size_of<Process>())
         "reductions" => count(p.reductions)
-        "garbage_collection" | "garbage_collection_info" => {
+        "garbage_collection_info" => sizes_of(mut core, mut p, .None)
+        "garbage_collection" => {
             let all: Vec<Term> = []
             for name in [MAX_HEAP_SIZE, MIN_BIN_VHEAP_SIZE, MIN_HEAP_SIZE, FULLSWEEP_AFTER] {
                 let value = flag_value(world, core, mut p, name) ?? NIL

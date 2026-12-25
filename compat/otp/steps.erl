@@ -24,7 +24,7 @@ number(Round, I) -> Round * 100 + I.
 %% What a function answers or how it fails, with those calls of the trace that are not of the modules here.
 attempt(Do) ->
     try Do()
-    catch C:R:Trace -> {C, plain(R), [plain(E) || E <- lists:takewhile(fun(E) -> not lists:member(element(1, E), [steps, tables, streams, disk, cells, packets, expressions, ram, native, drivers, programs, mistakes, secrets, encodings]) end, Trace)]}
+    catch C:R:Trace -> {C, plain(R), [plain(E) || E <- lists:takewhile(fun(E) -> not lists:member(element(1, E), [steps, tables, streams, disk, cells, packets, expressions, ram, traces, native, drivers, programs, mistakes, secrets, encodings]) end, Trace)]}
     end.
 in_another(Do) ->
     {_, M} = spawn_monitor(fun() -> exit({said, attempt(Do)}) end),

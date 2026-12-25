@@ -33,6 +33,10 @@ priv enum CodeChange {
     Delete { module: u32 },
     /// Nothing runs the old version any more.
     Purge { module: u32 },
+    /// Some functions have marks now, or have none any more: their numbers in [[Tracing.points]]. The answer is known already.
+    Trace { points: Vec<u32>, answer: u64 },
+    /// Nobody traces anything in this session any more.
+    EndSession { session: u64 },
 }
 
 priv fn install_versions(mut vm: Vm) {
@@ -103,7 +107,16 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
                 }
                 truth(true)
             }
+            .Trace { points, answer } => {
+                for at in points { wire(mut vm, at.to_u64()) }
+                count(answer)
+            }
+            .EndSession { session } => {
+                end_session(mut vm, session)
+                truth(true)
+            }
             .Delete { module } => {
+                forget_points(mut vm, module)
                 unreach(mut vm.world, module)
                 if vm.world.module_index.remove(module) is .Some(unit) { let _ = vm.world.old.insert(module, unit) }
                 truth(true)
@@ -140,10 +153,12 @@ priv fn runs_unit(world: World, p: Process, unit: u32) -> bool {
     if m.functions == m.functions_end { return false }
     let from = world.functions[m.functions].from
     let to = if m.functions_end < world.functions.len() { world.functions[m.functions_end].from } else { world.code.len().to_u32() }
-    if p.pc >= from && p.pc < to || p.cp >= from && p.cp < to { return true }
+    let pc = world.home(p.pc)
+    let cp = world.home(p.cp)
+    if pc >= from && pc < to || cp >= from && cp < to { return true }
     for w in p.stack {
         if w & 15 != TAG_RETURN { continue }
-        let pc = (w >> 4).to_u32()
+        let pc = world.home((w >> 4).to_u32())
         if pc >= from && pc < to { return true }
     }
     false

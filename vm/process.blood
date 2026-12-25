@@ -81,6 +81,8 @@ pub struct Process {
     /// Whether the host gets what the first function returns.
     priv report: bool,
     pub collections: u64,
+    /// Words that collections have found to be of no use.
+    priv reclaimed: u64,
     priv reductions: u64,
 }
 
@@ -135,7 +137,7 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
         inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
         me: 0, name: NO_NAME, parent: 0, leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], aliases: [], holds: [], kept: [], asking: 0,
         traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), waits: false,
-        report: false, collections: 0, reductions: 0, weight: 0,
+        report: false, collections: 0, reclaimed: 0, reductions: 0, weight: 0,
     }
 }
 

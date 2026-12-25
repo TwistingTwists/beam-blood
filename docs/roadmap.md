@@ -228,7 +228,8 @@ failing test in silence: the count is always of all.
 | Distribution | Partial | G12 | 0.6 |
 | Dirty schedulers | Its documentation | G8 | 0.5 |
 | Running the Erlang and Elixir compilers | Not tested by it | G5 | Erlang's: 0.3, stage 2: done. Elixir's: 0.4, stage 1 |
-| Tracing, native records of OTP 29 | Nothing there | G12 | 0.6, rung 2 |
+| Tracing | Partial: processes and calls, not ports | G12 | 0.6, rung 2 |
+| Native records of OTP 29 | Nothing there | G12 | 0.6, rung 2 |
 | Speed | "much slower than BEAM, even with JIT compiler enabled", its documentation | G11 | the gates, 0.5, 0.7 |
 
 ## Notes on the later stages

@@ -10,6 +10,8 @@ pub enum Message {
     /// A copy of a term. `Small` is one without binaries in at most 6 words, which needs no memory of its own.
     Term(Fragment),
     Small { root: u64, n: u64, words: [u64; 6] },
+    /// A `Term` that says who sent it, for as long as somebody wants to know what arrives.
+    Signed { from: u64, body: Fragment },
     /// The same, for the owner of an alias. It is lost if the alias is no longer active.
     ToAlias { urgent: bool, reference: u64, body: Fragment },
     /// Look again: a module arrived.
@@ -111,6 +113,8 @@ fn Links.at(l: Links, peer: u64) -> Result<u64, u64> {
     }
     if low < l.all.len() && l.all[low].peer == peer { .Ok(low) } else { .Err(low) }
 }
+
+fn Links.has(l: Links, peer: u64) -> bool { if l.at(peer) is .Ok(i) { l.all[i].version & 1 == 1 } else { false } }
 
 /// The version that the next change to `on` gets.
 fn Links.next(l: Links, on: bool) -> u64 { if on { l.clock + 1 | 1 } else { l.clock + 2 & ~1 } }
@@ -330,6 +334,7 @@ priv fn undelivered(mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fr
 /// Stops if the process has to end: [[Process.doom]].
 @inline
 priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    if core.tracing.any & (RECEIVES | PROCS) != 0 { return hear_traced(world, mut core, mut p, mut cx) }
     while p.doom.is_none() && cx.receive() is .Some(event) {
         if move event is .Message(m) {
             // Most messages are small ones, which need little more than to be noted.
@@ -353,6 +358,12 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .Term(f) => {
             pay_for(mut cx, f)
             let t = p.heap.import(move f)
+            p.inbox.push(t)
+        }
+        .Signed { from, body } => {
+            pay_for(mut cx, body)
+            core.tracing.sender = from
+            let t = p.heap.import(move body)
             p.inbox.push(t)
         }
         .ToAlias { reference, urgent, body } => {
@@ -519,6 +530,10 @@ priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
     if !core.known_outside.is_empty() && core.known_outside.remove(p.me).is_some() { core.gone_outside.push(p.me) }
     if !p.tables.is_empty() || !core.tables.moving.is_empty() { abandon_tables(world, mut core, mut p, mut cx) }
     if !p.settings.is_empty() && p.setting(USES_DRIVERS, 0) == 1 { leave_drivers(mut core, mut p, mut cx) }
+    if core.tracing.any != 0 {
+        traced_end(mut core, mut p, own_name(core, p))
+        send_traces(mut core, mut p.heap.blobs, mut cx)
+    }
     farewell(mut core, mut p, mut cx, reason)
     if p.me & PORT != 0 { port_ends(mut core, mut p, mut cx) }
     for h in p.holds { signal(mut p.heap.blobs, mut cx, h.other, if h.mine { .Resume { reference: h.reference } } else { .Down { reference: h.reference, reason: Fragment.of(atom(NOPROC)) } }) }

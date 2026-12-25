@@ -21,7 +21,7 @@ finish() {
     code=$(cat "$out/$name.status" 2>/dev/null || echo 1)
     if [ "$code" = 0 ]; then
       if [ "$name" = vm ]; then sed 's/^/ok      vm: /' "$out/$name.log"; else echo "ok      $name: $(tail -1 "$out/$name.log")"; fi
-    else status=1; echo "FAILED  $name"; tail -40 "$out/$name.log"; fi
+    else status=1; echo "FAILED  $name"; grep -A 20 '^FAILED' "$out/$name.log" || tail -40 "$out/$name.log"; fi
   done
 }
 

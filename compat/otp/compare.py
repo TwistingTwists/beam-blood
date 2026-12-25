@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 LIBRARY = ["lists", "maps", "string", "binary", "trees", "small", "rand", "more"]
 # Parts that are modules of their own, and print hashes, too.
-STATEFUL = ["tables", "streams", "disk", "cells", "packets", "expressions", "mistakes", "ram", "native", "drivers", "programs", "frames"]
+STATEFUL = ["tables", "streams", "disk", "cells", "packets", "expressions", "mistakes", "ram", "traces", "native", "drivers", "programs", "frames"]
 # Those need applications of OTP that have libraries, `crypto` and `asn1`, so they run in a system that has booted.
 BOOTED = ["secrets", "encodings", "sockets"]
 PARTS = ["one", "two", "three", "operators", "text", "terms", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED]

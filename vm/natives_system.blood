@@ -149,7 +149,7 @@ priv fn find_export(world: World, core: Core, p: Process, a: Args) -> Option<Tar
     let f = a.b.as_atom()?
     let n = a.c.as_small()?.to_u64()
     if n > 255 { return .Some(.Unknown) }
-    if world.export_index.lookup(export_key(m, f, n.to_u32())) is .Some(i) { .Some(world.exports[i.to_u64()].target) } else { .Some(.Unknown) }
+    if world.export_index.lookup(export_key(m, f, n.to_u32())) is .Some(i) { .Some(world.target_of(world.exports[i.to_u64()])) } else { .Some(.Unknown) }
 }
 priv fn native_is_builtin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(find_export(world, core, p, a)? is .Native(_) | .Act(_) | .Control(_))) }
 priv fn native_function_exported(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(find_export(world, core, p, a)? is .Code(_) | .Native(_) | .Act(_) | .Control(_))) }

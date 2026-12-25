@@ -27,6 +27,8 @@ priv const CONSOLE_CALLED: u32 = 6
 priv const RELAY: u32 = 7
 /// The `on_load` function of a module has returned: [[Hatching]].
 priv const HATCHED: u32 = 8
+/// A function returns to here whose end somebody waits for who traces it.
+priv const RETURNED: u32 = 9
 
 @derive(Copy)
 priv enum Op {
@@ -38,6 +40,9 @@ priv enum Op {
     ConsoleCalled,
     Relay,
     Hatched,
+    Returned,
+    /// A function begins that somebody has marked: a number in [[Tracing.points]]. See [[wire]].
+    Traced { point: u32, outer: bool },
     /// Between functions. Never executed.
     Nothing,
     /// The start of a function. Reached when no clause matched.
@@ -452,6 +457,9 @@ priv enum Target {
     Act(u32),
     /// Not an ordinary function: it changes what the process does next.
     Control(Control),
+    /// A built-in function that somebody has marked, so that calls go through these instructions first. What it is stands in the export
+    /// with the number `real`.
+    Traced { block: u32, real: u32 },
 }
 
 @derive(Copy, Eq)
@@ -460,6 +468,11 @@ priv enum Control { Apply2, Apply3, Hibernate, OnLoad }
 /// `module:function/arity`, called from another module or named by a fun.
 @derive(Copy)
 priv struct Export { module: u32, function: u32, arity: u32, target: Target }
+
+/// Instructions that stand for others: from `from` to `to` for those at `code`. If `whole` is set, the fourth one stands for the first one there,
+/// and the ones behind it for the next ones.
+@derive(Copy)
+priv struct Detour { from: u32, to: u32, code: u32, whole: bool }
 
 @derive(Copy)
 priv struct Function { from: u32, module: u32, function: u32, arity: u32, exported: bool }
@@ -541,9 +554,13 @@ pub struct World {
     /// In the order of their places.
     priv functions: Vec<Function>,
     priv places: Vec<Place>,
+    /// In the order of their places as well.
+    priv detours: Vec<Detour>,
     priv files: Vec<str>,
     priv exports: Vec<Export>,
     priv export_index: Map<u64, u32>,
+    /// Built-in functions that no trace shows where a module calls them: see [[import_at]].
+    priv unseen: Map<u64, u32>,
     priv lambdas: Vec<Lambda>,
     priv modules: Vec<Loaded>,
     priv module_index: Map<u32, u32>,
@@ -664,6 +681,7 @@ pub struct Core {
     pub clock: Clock,
     /// When local time changes, the first change first. The host fills it when it is asked for the [[Want.Zone]].
     pub zone: Vec<Change>,
+    priv tracing: Tracing,
     /// Processes that have not ended.
     priv processes: u64,
     /// Words that their heaps and stacks take: the sum of [[Process.weight]].
@@ -769,12 +787,12 @@ priv const FLOAT_REGISTERS: u64 = 1024
 
 pub fn Vm.new() -> Vm {
     let world = World {
-        code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
-        functions: [], places: [], files: [], exports: [], export_index: Map.new(), lambdas: [], modules: [], module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
+        code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched, .Returned], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
+        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], modules: [], module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
         natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096, ahead: 0xffff_ffff,
     }
     let core = Core {
-        atoms: Atoms.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
+        atoms: Atoms.new(), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
         spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], driving: 0, net_kernel: 0, node_watchers: [],
         console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), sockets: [], environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
@@ -782,6 +800,7 @@ pub fn Vm.new() -> Vm {
     let vm = Vm { world: move world, core: move core }
     install(mut vm)
     let apply = vm.export(ERLANG, APPLY, 3)
+    let apply = vm.unseen(apply)
     vm.world.code[BEGIN.to_u64()] = .CallExternalOnly { export: apply }
     vm
 }
@@ -796,10 +815,31 @@ fn Vm.export(mut vm: Vm, module: u32, function: u32, arity: u32) -> u32 {
     i
 }
 
+/// Another export for the same built-in function, which no mark changes.
+fn Vm.unseen(mut vm: Vm, export: u32) -> u32 {
+    let e = vm.world.exports[export.to_u64()]
+    let key = export_key(e.module, e.function, e.arity)
+    if vm.world.unseen.lookup(key) is .Some(i) { return i }
+    let i = vm.world.exports.len().to_u32()
+    let target = vm.world.target_of(e)
+    vm.world.exports.push(Export { target, ..e })
+    let _ = vm.world.unseen.insert(key, i)
+    i
+}
+
 /// The export by its name, whether anybody has named it before or not.
 fn World.named(world: World, module: u32, function: u32, arity: u32) -> Export {
     if world.export_index.lookup(export_key(module, function, arity)) is .Some(i) { world.exports[i.to_u64()] } else { Export { module, function, arity, target: .Unknown } }
 }
+
+/// The export for a call by names. `apply/3` itself is a part of such a call for the BEAM, so no trace shows it.
+fn World.applied(world: World, module: u32, function: u32, arity: u32) -> Export {
+    let e = world.named(module, function, arity)
+    if arity == 3 && function == APPLY && module == ERLANG { Export { target: world.target_of(e), ..e } } else { e }
+}
+
+/// Where an export leads, whether somebody traces it or not.
+fn World.target_of(world: World, e: Export) -> Target { if e.target is .Traced { real, .. } { world.exports[real.to_u64()].target } else { e.target } }
 
 /// The export that `fun m:f/a` stands for.
 fn World.named_by(world: World, h: Heap, f: Term) -> Export {
@@ -874,8 +914,22 @@ fn Vm.control(mut vm: Vm, module: str, function: str, arity: u32, what: Control)
     vm.world.exports[export.to_u64()].target = .Control(what)
 }
 
+/// The instruction that the one at `pc` stands for. Mostly that is itself.
+fn World.home(world: World, pc: u32) -> u32 {
+    let low: u64 = 0
+    let high = world.detours.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if world.detours[middle].from <= pc { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return pc }
+    let d = world.detours[low - 1]
+    if pc >= d.to { pc } else if d.whole && pc >= d.from + 3 { d.code + (pc - d.from - 3) } else { d.code }
+}
+
 /// The function that the instruction at `pc` belongs to.
 fn World.function_at(world: World, pc: u32) -> Option<Function> {
+    let pc = world.home(pc)
     let low: u64 = 0
     let high = world.functions.len()
     while low < high {
@@ -887,6 +941,7 @@ fn World.function_at(world: World, pc: u32) -> Option<Function> {
 
 /// The line that the instruction at `pc` came from.
 fn World.place_at(world: World, pc: u32) -> Option<Place> {
+    let pc = world.home(pc)
     let low: u64 = 0
     let high = world.places.len()
     while low < high {

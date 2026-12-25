@@ -48,7 +48,7 @@ priv fn note_trace(mut p: Process, f: Failure) -> Term {
         n += 1
     }
     let last = p.cp.to_u64()
-    if p.cp != 0 && p.cp != FINISH {
+    if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED {
         places[n] = count(last - 1)
         n += 1
     }
@@ -56,7 +56,7 @@ priv fn note_trace(mut p: Process, f: Failure) -> Term {
     while i > 0 && n < most {
         i -= 1
         let w = p.stack[i]
-        if w & 15 != TAG_RETURN || w >> 4 == FINISH.to_u64() || w >> 4 == last { continue }
+        if w & 15 != TAG_RETURN || w >> 4 == FINISH.to_u64() || w >> 4 == RETURNED.to_u64() || w >> 4 == last { continue }
         last = w >> 4
         places[n] = count(last - 1)
         n += 1

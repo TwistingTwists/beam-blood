@@ -30,11 +30,9 @@ priv fn install_internal(mut vm: Vm) {
     vm.native("binary", "referenced_byte_size", 1, native_referenced_byte_size)
     vm.native("error_logger", "warning_map", 0, native_warning_map)
     vm.native("code", "coverage_support", 0, internal_never_at_all)
-    // Two processes of OTP that clean up after the BEAM call these.
+    // A process of OTP that cleans up after the BEAM calls these.
     vm.native("erts_literal_area_collector", "release_area_switch", 0, native_nothing_collected)
     vm.native("erts_literal_area_collector", "send_copy_request", 3, native_nothing_collected)
-    vm.native("erts_trace_cleaner", "check", 0, native_nothing_traced)
-    vm.native("erts_trace_cleaner", "send_trace_clean_signal", 1, native_nothing_traced)
     vm.native("code", "get_coverage_mode", 0, native_coverage_mode)
     // Without native coverage the rest is refused, as on the BEAM without JIT. `cover` then instruments the code itself.
     vm.native("code", "get_coverage_mode", 1, native_no_coverage)

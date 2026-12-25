@@ -1,0 +1,810 @@
+/// Tracing: some processes are told what others do.
+///
+/// A [[Session]] is somebody who wants to know. It has flags for each process it is interested in, and marks at functions. The flags
+/// that anybody has set are together in [[Tracing.any]], so an event that nobody asked for costs one look at a number. Calls cost
+/// nothing at all: a function with a mark begins, for as long as it has one, with a jump to a few instructions of its own, and
+/// [[wire]] puts them there.
+///
+/// What tracing adds to the stack is frames that return to [[RETURNED]], above the frame of whoever called. So they need no care when a
+/// function calls another as its last deed, and an exception that passes them says so.
+namespace vm
+
+priv const TIMESTAMP: u32 = 1
+priv const STRICT: u32 = 2
+priv const MONOTONIC_TIMESTAMP: u32 = 4
+priv const SENDS: u32 = 8
+priv const RECEIVES: u32 = 16
+priv const ON_SPAWN: u32 = 32
+priv const CALLS: u32 = 64
+priv const PROCS: u32 = 128
+priv const ON_FIRST_SPAWN: u32 = 256
+priv const ON_LINK: u32 = 512
+priv const ON_FIRST_LINK: u32 = 1024
+priv const RUNS: u32 = 2048
+priv const EXITING: u32 = 4096
+priv const COLLECTIONS: u32 = 8192
+priv const WITH_ARITY: u32 = 0x4000
+priv const RETURNS_TO: u32 = 0x8000
+priv const SILENT: u32 = 0x1_0000
+priv const SCHEDULER_ID: u32 = 0x2_0000
+priv const PORTS_TOO: u32 = 0x4_0000
+priv const RUNNING_PORTS: u32 = 0x8_0000
+priv const RUNNING_PROCS: u32 = 0x10_0000
+/// All that can be asked for at once.
+priv const ALL_FLAGS: u32 = 0x1f_ffff
+// Only in [[Tracing.any]]: new processes get flags, some process is measured, a tracer has yet to be told something.
+priv const FOR_NEW: u32 = 0x20_0000
+priv const MEASURES: u32 = 0x40_0000
+priv const UNSENT: u32 = 0x80_0000
+
+/// Those that a process gets when it starts, and a port when it opens. Each can be given all others later, which do nothing then.
+priv const OF_PROCESSES: u32 = 0x13_ffff
+priv const OF_PORTS: u32 = 0xf_001f
+priv const FLAG_NAMES: [str; 21] = [
+    "timestamp", "strict_monotonic_timestamp", "monotonic_timestamp", "send", "receive", "set_on_spawn", "call", "procs", "set_on_first_spawn", "set_on_link",
+    "set_on_first_link", "running", "exiting", "garbage_collection", "arity", "return_to", "silent", "scheduler_id", "ports", "running_ports", "running_procs",
+]
+
+/// What a session wants to know of a process.
+@derive(Copy)
+struct Tracee { session: u64, flags: u32, tracer: u64 }
+
+/// Which events of a kind, or which calls of a function, are worth a message. A match specification is kept as it was given.
+enum Rule { Always, Never, If(Fragment) }
+
+struct Session {
+    /// 0 is the one that was always there. A program sees one less.
+    number: u64,
+    name: u32,
+    /// 0 for the first one: there every process has a tracer of its own.
+    tracer: u64,
+    /// For processes that are yet to come, and for ports.
+    born: Tracee,
+    opened: Tracee,
+    sends: Rule,
+    receives: Rule,
+    /// What functions get whose module is yet to be loaded.
+    loaded: Marking,
+}
+
+/// How often a function was called.
+@derive(Copy)
+struct Tally { on: bool, runs: bool, n: u64 }
+/// What a process has spent in a function: calls, and nanoseconds or words.
+@derive(Copy)
+priv struct Spent { process: u64, calls: u64, amount: u64 }
+struct Account { on: bool, runs: bool, all: Vec<Spent> }
+fn Account.new() -> Account { Account { on: false, runs: false, all: [] } }
+
+/// What one session wants to know of one function.
+struct Marking {
+    session: u64,
+    /// Which calls to tell of. `outer`: only those that name the module.
+    calls: Rule,
+    outer: bool,
+    /// Tells this process of all calls by anybody.
+    meta: Rule,
+    meta_tracer: u64,
+    count: Tally,
+    time: Account,
+    memory: Account,
+}
+fn Marking.new(session: u64) -> Marking { Marking { session, calls: .Never, outer: false, meta: .Never, meta_tracer: 0, count: Tally { on: false, runs: false, n: 0 }, time: Account.new(), memory: Account.new() } }
+fn Marking.is_traced(m: Marking) -> bool { !(m.calls is .Never) }
+fn Marking.is_outer(m: Marking) -> bool { m.is_traced() && m.outer }
+fn Marking.is_empty(m: Marking) -> bool { m.calls is .Never && m.is_plain() }
+/// Whether nothing is to be done when the function begins but what [[Marking.calls]] says.
+fn Marking.is_plain(m: Marking) -> bool { m.meta is .Never && !m.count.on && !m.time.on && !m.memory.on }
+
+/// A function that somebody has marked, now or earlier.
+struct Point {
+    module: u32, function: u32, arity: u32,
+    /// Where it begins, or 0 if it is built in and no module has it.
+    code: u32,
+    /// Its export, or [[NO_EXPORT]].
+    export: u32,
+    /// What was there before.
+    first: Op,
+    target: Target,
+    /// Its own instructions, or 0 as long as it needed none: see [[wire]].
+    block: u32,
+    /// Whether calls from other modules, and all others, lead there now.
+    outer: bool, inner: bool,
+    /// A newer version of the module has taken its place.
+    gone: bool,
+    marks: Vec<Marking>,
+}
+priv const NO_EXPORT: u32 = 4_294_967_295
+
+/// What a process does right now, for a session that measures it: in which [[Point]] it is, one more than that, and what it had spent when it
+/// got there.
+@derive(Copy)
+priv struct Meter { process: u64, session: u64, memory: bool, point: u64, since: u64 }
+
+struct Tracing {
+    /// The flags that some process has. What is not in here need not be looked for.
+    any: u32,
+    /// Somebody wants to know when.
+    timed: bool,
+    /// There have been frames that return to [[RETURNED]].
+    framed: bool,
+    sessions: Vec<Session>,
+    made: u64,
+    tracees: Map<u64, Vec<Tracee>>,
+    points: Vec<Point>,
+    /// The points of modules that are reached now, by their [[export_key]].
+    by_name: Map<u64, u32>,
+    meters: Vec<Meter>,
+    /// The control word of the first session.
+    word: u64,
+    /// Who sent the message that is being taken in, or 0 if that is not known.
+    sender: u64,
+    /// Messages for tracers that have not been sent yet.
+    waiting: Vec<(u64, Fragment)>,
+}
+
+fn Tracing.new() -> Tracing {
+    Tracing {
+        any: 0, timed: false, framed: false, sessions: [Session.new(0, NONE, 0)].to_vec(), made: 0, tracees: Map.new(), points: [], by_name: Map.new(), meters: [], word: 0, sender: 0, waiting: [],
+    }
+}
+fn Session.new(number: u64, name: u32, tracer: u64) -> Session {
+    Session { number, name, tracer, born: Tracee { session: number, flags: 0, tracer: 0 }, opened: Tracee { session: number, flags: 0, tracer: 0 }, sends: .Always, receives: .Always, loaded: Marking.new(number) }
+}
+
+fn Tracing.session_at(t: Tracing, number: u64) -> Option<u64> {
+    for i in 0..t.sessions.len() { if t.sessions[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// Those who want to know something of this process.
+fn Tracing.all_of(t: Tracing, process: u64) -> Vec<Tracee> { if t.tracees.get_view(process) is .Some(all) { all[..].to_vec() } else { [] } }
+fn Tracing.tracee(t: Tracing, process: u64, session: u64) -> Tracee {
+    if t.tracees.get_view(process) is .Some(all) { for x in all[..] { if x.session == session { return x } } }
+    Tracee { session, flags: 0, tracer: 0 }
+}
+/// Notes what a session wants to know of a process from now on. Without a tracer it is nothing. There can be one without flags, for that is what
+/// is left if the only flag was one for the first link.
+fn Tracing.set_tracee(mut t: Tracing, process: u64, new: Tracee) {
+    let all = t.all_of(process)
+    let known = false
+    for i in 0..all.len() { if all[i].session == new.session {
+        all[i] = new
+        known = true
+    } }
+    if new.tracer != 0 {
+        // Who comes last is told first.
+        if !known { let _ = try all.insert(0, new) }
+        t.any = t.any | new.flags
+        if new.flags & (TIMESTAMP | STRICT | MONOTONIC_TIMESTAMP) != 0 { t.timed = true }
+    }
+    all.retain() { x => x.tracer != 0 }
+    if all.is_empty() { let _ = t.tracees.remove(process) } else { let _ = t.tracees.insert(process, move all) }
+    if t.tracees.is_empty() { t.forget_flags() }
+}
+/// Works out [[Tracing.any]] again. Between two of these it may say too much.
+fn Tracing.forget_flags(mut t: Tracing) {
+    t.any = (if t.meters.is_empty() { 0 } else { MEASURES }) | if t.waiting.is_empty() { 0 } else { UNSENT }
+    for all in t.tracees.values_view() { for x in all { t.any = t.any | x.flags } }
+    for s in t.sessions { if s.born.flags != 0 { t.any = t.any | s.born.flags | FOR_NEW } }
+}
+
+// ---- telling
+
+/// A message to a tracer: `{trace, Who, …}`. It goes out with [[send_traces]].
+priv fn trace_message(mut core: Core, mut h: Heap, who: u64, t: Tracee, what: [Term], said: Term) {
+    // Nobody hears of what they do themselves.
+    if t.tracer == who || t.tracer == 0 { return }
+    let timed = t.flags & (TIMESTAMP | STRICT | MONOTONIC_TIMESTAMP) != 0
+    let items: Vec<Term> = [atom(if timed { core.atoms.intern("trace_ts") } else { TRACE }), h.address(who)]
+    for x in what { items.push(x) }
+    if t.flags & SCHEDULER_ID != 0 { items.push(count(1)) }
+    if said.word != ABSENT.word { items.push(said) }
+    if timed { items.push(stamp(mut core, mut h, t.flags)) }
+    let m = h.tuple(items)
+    core.tracing.waiting.push((t.tracer, h.export(m)))
+    core.tracing.any = core.tracing.any | UNSENT
+}
+
+priv fn stamp(mut core: Core, mut h: Heap, flags: u32) -> Term {
+    if flags & TIMESTAMP != 0 { return h.three_times(((core.clock.monotonic + core.clock.offset) / 1000).to_u64()) }
+    let now = h.integer(core.clock.monotonic)
+    if flags & STRICT == 0 { return now }
+    core.unique += 1
+    h.tuple([now, count(core.unique)])
+}
+
+/// Tells all who want to know of events of this kind.
+priv fn tell_all(mut core: Core, mut h: Heap, who: u64, kind: u32, what: [Term]) {
+    for t in core.tracing.all_of(who) { if t.flags & kind != 0 { trace_message(mut core, mut h, who, t, what, ABSENT) } }
+}
+/// The same for what can be said in two words, which leaves nothing on the heap.
+@cold
+priv fn note_event(mut core: Core, mut h: Heap, who: u64, kind: u32, name: str, about: Term) {
+    let before = h.mark()
+    let tag = atom(core.atoms.intern(name))
+    tell_all(mut core, mut h, who, kind, [tag, about])
+    h.rewind(before)
+}
+
+/// Sends the messages for tracers. Whoever sends anything else calls this first, so that all arrives in the order in which it happened.
+@cold
+priv fn send_traces(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>) {
+    if core.tracing.waiting.is_empty() { return }
+    let all = std.mem.replace(mut core.tracing.waiting, [])
+    core.tracing.any = core.tracing.any & ~UNSENT
+    let dead: Vec<u64> = []
+    for m in move all {
+        let (to, body) = move m
+        if dead.contains(to) || !is_there(core, cx, to) {
+            if !dead.contains(to) { dead.push(to) }
+            blobs.drop(move body)
+        } else if to & PORT != 0 { signal(mut blobs, mut cx, to, .Do { from: 0, reference: 0, work: TRACED, data: body }) } else { signal(mut blobs, mut cx, to, .Term(move body)) }
+    }
+    for tracer in dead { forget_tracer(mut core, tracer) }
+}
+
+/// Whether a tracer still is there.
+priv fn is_there(core: Core, cx: actor.Context<Process, Message, Fragment>, tracer: u64) -> bool { if tracer & PORT != 0 { port_is_open(core, tracer) } else { cx.is_alive(pid_of(tracer)) } }
+
+/// A tracer has ended, so nobody is traced for it any more.
+priv fn forget_tracer(mut core: Core, tracer: u64) {
+    let theirs: Vec<(u64, u64)> = []
+    for who in core.tracing.tracees.keys_view() { if core.tracing.tracees.get_view(who) is .Some(all) { for x in all[..] { if x.tracer == tracer { theirs.push((who, x.session)) } } } }
+    for x in theirs { core.tracing.set_tracee(x.0, Tracee { session: x.1, flags: 0, tracer: 0 }) }
+    for at in 0..core.tracing.points.len() { for i in 0..core.tracing.points[at].marks.len() { if core.tracing.points[at].marks[i].meta_tracer == tracer { core.tracing.points[at].marks[i].meta_tracer = 0 } } }
+}
+
+priv fn module_function_arity(mut h: Heap, module: u32, function: u32, arity: u32) -> Term { h.tuple([atom(module), atom(function), count(arity.to_u64())]) }
+/// The function that the instruction before `pc` belongs to, as programs name it.
+priv fn function_before(world: World, mut h: Heap, pc: u32) -> Term {
+    if pc > HATCHED { if world.function_at(pc - 1) is .Some(f) { return module_function_arity(mut h, f.module, f.function, f.arity) } }
+    atom(UNDEFINED)
+}
+
+/// Where the function that begins now will return to, whatever tracing has put in between. 0 if there is no such place.
+priv fn caller_of(p: Process) -> u32 {
+    if p.cp != RETURNED { return if p.cp == FINISH { 0 } else { p.cp } }
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let w = p.stack[i]
+        if w & 15 != TAG_RETURN || w >> 4 == RETURNED.to_u64() { continue }
+        return if w >> 4 == FINISH.to_u64() { 0 } else { (w >> 4).to_u32() }
+    }
+    0
+}
+
+// ---- match specifications
+
+/// What a rule says about something that has happened.
+priv struct Verdict {
+    fits: bool,
+    /// What `message` said, or [[ABSENT]].
+    said: Term,
+    returns: bool, exceptions: bool,
+}
+
+/// Asks a rule about `row`, the arguments of a call or what there is to say about a message.
+priv fn judge(world: World, mut core: Core, mut p: Process, rule: Fragment, row: Term, session: u64, tracer: u64) -> Verdict {
+    let t = p.heap.import_copy(rule)
+    let r = read_spec(world, core, mut p.heap, t, .Calls)
+    let a = Attempt.new(r.spec)
+    a.session = .Some((session, tracer))
+    let packed = p.heap.export(row)
+    let found = run_spec(world, mut core, mut p, r.spec, packed, mut a)
+    p.heap.blobs.drop(move packed)
+    let said = if a.said.is(TRUE) { ABSENT } else { a.said }
+    Verdict { fits: found.is_some(), said, returns: a.noted.contains(.ReturnTrace) || a.noted.contains(.ExceptionTrace), exceptions: a.noted.contains(.ExceptionTrace) }
+}
+/// The text of a rule that has one, once more.
+priv fn Rule.text(r: Rule, mut blobs: Blobs) -> Option<Fragment> { if r is .If(f) { .Some(blobs.another(f)) } else { .None } }
+
+/// What a function can do that only match specifications for traced calls have.
+@derive(Copy, Eq)
+priv enum Deed { Caller, CallerLine, Stack, Dump, Show, Enable, Disable, Change, Silence, Word, SetWord }
+
+/// Does it for the process that runs. `None` if it does not understand its arguments.
+priv fn do_deed(world: World, mut core: Core, mut p: Process, what: Deed, x: [Term], session: u64, tracer: u64) -> Option<Term> {
+    match what {
+        .Caller => .Some(function_before(world, mut p.heap, caller_of(p)))
+        .CallerLine => {
+            let pc = caller_of(p)
+            if pc <= HATCHED { return .Some(atom(UNDEFINED)) }
+            let f = world.function_at(pc - 1)?
+            let place = if world.place_at(pc - 1) is .Some(at) {
+                let name = p.heap.string(std.bytes.of_str(world.files[at.file.to_u64()]), NIL)
+                p.heap.tuple([name, count(at.line.to_u64())])
+            } else { atom(UNDEFINED) }
+            .Some(p.heap.tuple([atom(f.module), atom(f.function), count(f.arity.to_u64()), place]))
+        }
+        .Stack => {
+            let most = if x.is_empty() { TRACE_DEPTH } else { x[0].as_count()? }
+            let raw = note_trace(mut p, NO_FAILURE)
+            let all = stack_trace(world, core, mut p.heap, raw)
+            let items = p.heap.items(all)?
+            if most < items.len() { items.truncate(most) }
+            .Some(p.heap.list(items, NIL))
+        }
+        .Dump => {
+            let text = backtrace(world, core, p)
+            .Some(p.heap.binary(text))
+        }
+        .Show => {
+            let text = show(world, core, p.heap, x[0], true)
+            core.output.push_bytes(text)
+            core.output.push(10)
+            .Some(truth(true))
+        }
+        .Silence => {
+            let t = core.tracing.tracee(p.me, session)
+            if t.tracer != 0 { if as_truth(x[0]) is .Some(on) { core.tracing.set_tracee(p.me, Tracee { flags: if on { t.flags | SILENT } else { t.flags & ~SILENT }, ..t }) } }
+            .Some(truth(true))
+        }
+        .Word => .Some(count(core.tracing.word))
+        .SetWord => {
+            let old = core.tracing.word
+            core.tracing.word = x[0].as_count()?
+            .Some(count(old))
+        }
+        .Enable | .Disable => {
+            let who = if x.len() == 2 { traced_process(core, p, x[0])? } else { p.me }
+            let list = p.heap.list([x[x.len() - 1]], NIL)
+            let flags = flags_in(core, p.heap, list)?
+            change_tracee(mut core, who, session, tracer, if what == .Enable { 0 } else { flags.flags }, if what == .Enable { flags.flags } else { 0 }, 0)
+            .Some(truth(true))
+        }
+        .Change => {
+            let who = if x.len() == 3 { traced_process(core, p, x[0])? } else { p.me }
+            let off = flags_in(core, p.heap, x[x.len() - 2])?
+            let on = flags_in(core, p.heap, x[x.len() - 1])?
+            change_tracee(mut core, who, session, tracer, off.flags, on.flags, on.tracer)
+            .Some(truth(true))
+        }
+    }
+}
+/// A process that a match specification names, by its address or its name.
+priv fn traced_process(core: Core, p: Process, t: Term) -> Option<u64> { if t.as_atom() is .Some(name) { core.names.lookup(name) } else { p.heap.as_address(t) } }
+priv fn change_tracee(mut core: Core, who: u64, session: u64, tracer: u64, off: u32, on: u32, other: u64) {
+    let t = core.tracing.tracee(who, session)
+    // In a session everybody has a tracer. Without one nobody would hear of it.
+    let by = if session == 0 && other != 0 { other } else if t.tracer != 0 { t.tracer } else if session != 0 { tracer } else { return }
+    let new = t.flags & ~off | on
+    core.tracing.set_tracee(who, Tracee { session, flags: new, tracer: if new == 0 { 0 } else { by } })
+}
+
+/// The flags in a list, and the tracer if it names one.
+@derive(Copy)
+priv struct Flags { flags: u32, tracer: u64 }
+priv fn flags_in(core: Core, h: Heap, list: Term) -> Option<Flags> {
+    let f = Flags { flags: 0, tracer: 0 }
+    for x in h.items(list)? {
+        if x.as_atom() is .Some(a) {
+            let name = core.atoms.name(a)
+            if name == "all" {
+                f.flags = f.flags | ALL_FLAGS
+                continue
+            }
+            let bit: u32 = 0
+            for i in 0u64..21 { if FLAG_NAMES[i] == name { bit = 1 << i.to_u32() } }
+            if bit == 0 { return .None }
+            f.flags = f.flags | bit
+        } else {
+            if !h.is_tuple(x) || h.size(x) != 2 || h.field(x, 0).as_atom() is .None { return .None }
+            if core.atoms.name(h.field(x, 0).as_atom()?) != "tracer" { return .None }
+            f.tracer = h.as_address(h.field(x, 1))?
+        }
+    }
+    .Some(f)
+}
+priv fn flag_list(mut core: Core, mut h: Heap, flags: u32) -> Term {
+    let all: Vec<Term> = []
+    for i in 0u64..21 { if flags & 1 << (20 - i.to_u32()) != 0 { all.push(atom(core.atoms.intern(FLAG_NAMES[20 - i]))) } }
+    h.list(all, NIL)
+}
+
+// ---- calls
+
+// What a frame that returns to [[RETURNED]] is for.
+priv const TELLS_RESULT: u64 = 1
+priv const TELLS_EXCEPTION: u64 = 2
+priv const TELLS_PLACE: u64 = 4
+priv const FOR_META: u64 = 8
+priv const MEASURES_TIME: u64 = 16
+priv const MEASURES_MEMORY: u64 = 32
+/// How many words it keeps: this and the session, the [[Point]], and the tracer in two halves, or for a measurement where the process was
+/// before.
+priv const TRACE_FRAME: u32 = 4
+
+priv fn enter_trace(mut core: Core, mut p: Process, what: u64, session: u64, point: u32, more: u64) {
+    core.tracing.framed = true
+    p.stack.push(p.cp.to_u64() << 4 | TAG_RETURN)
+    p.stack.push(count(more & 0xffff_ffff).word)
+    p.stack.push(count(more >> 32).word)
+    p.stack.push(count(point.to_u64()).word)
+    p.stack.push(count(session << 8 | what).word)
+    p.cp = RETURNED
+}
+
+/// Whether what the function returns to is already going to be told of. `at` is where the frames of tracing begin.
+priv fn place_is_told(p: Process, session: u64) -> bool {
+    if p.cp != RETURNED { return false }
+    let n = p.stack.len()
+    loop {
+        let head = p.stack[n - 1] >> 4
+        if head >> 8 == session && head & TELLS_PLACE != 0 { return true }
+        n -= 1 + TRACE_FRAME.to_u64()
+        if p.stack[n] >> 4 != RETURNED.to_u64() { return false }
+    }
+}
+
+/// A function begins that somebody has marked. `outer` if this is the way of calls that name the module.
+@cold
+priv fn called(world: World, mut core: Core, mut p: Process, point: u32, outer: bool) {
+    let at = point.to_u64()
+    let before = p.heap.mark()
+    let arity = core.tracing.points[at].arity.to_u64()
+    let given: Vec<Term> = []
+    for i in 0..arity { given.push(Term { word: core.x[i] }) }
+    let i: u64 = 0
+    while i < core.tracing.points[at].marks.len() {
+        let m = core.tracing.points[at].marks[i]
+        let session = m.session
+        if m.is_traced() && m.outer == outer {
+            let t = core.tracing.tracee(p.me, session)
+            if t.flags & CALLS != 0 {
+                let verdict = if m.calls.text(mut p.heap.blobs) is .Some(rule) {
+                    let row = p.heap.tuple(given)
+                    let v = judge(world, mut core, mut p, rule, row, session, t.tracer)
+                    p.heap.blobs.drop(move rule)
+                    v
+                } else { Verdict { fits: true, said: ABSENT, returns: false, exceptions: false } }
+                if verdict.fits {
+                    let told = !verdict.said.is(FALSE)
+                    // The rule may have changed this.
+                    if told && core.tracing.tracee(p.me, session).flags & SILENT == 0 { tell_call(mut core, mut p, point, given, t, verdict.said) }
+                    if told && !outer && t.flags & RETURNS_TO != 0 && !place_is_told(p, session) { enter_trace(mut core, mut p, TELLS_PLACE, session, point, 0) }
+                    if verdict.returns { enter_trace(mut core, mut p, if verdict.exceptions { TELLS_RESULT | TELLS_EXCEPTION } else { TELLS_RESULT }, session, point, t.tracer) }
+                }
+            }
+        }
+        if !outer {
+            if !(core.tracing.points[at].marks[i].meta is .Never) {
+                let t = Tracee { session, flags: CALLS | TIMESTAMP, tracer: core.tracing.points[at].marks[i].meta_tracer }
+                let verdict = if core.tracing.points[at].marks[i].meta.text(mut p.heap.blobs) is .Some(rule) {
+                    let row = p.heap.tuple(given)
+                    let v = judge(world, mut core, mut p, rule, row, session, t.tracer)
+                    p.heap.blobs.drop(move rule)
+                    v
+                } else { Verdict { fits: true, said: ABSENT, returns: false, exceptions: false } }
+                if verdict.fits {
+                    if !verdict.said.is(FALSE) { tell_call(mut core, mut p, point, given, t, verdict.said) }
+                    if verdict.returns { enter_trace(mut core, mut p, FOR_META | if verdict.exceptions { TELLS_RESULT | TELLS_EXCEPTION } else { TELLS_RESULT }, session, point, t.tracer) }
+                }
+            }
+            if core.tracing.points[at].marks[i].count.runs { core.tracing.points[at].marks[i].count.n += 1 }
+            let time = core.tracing.points[at].marks[i].time.runs
+            let memory = core.tracing.points[at].marks[i].memory.runs
+            if (time || memory) && core.tracing.tracee(p.me, session).flags & CALLS != 0 {
+                if time { measured(mut core, mut p, session, false, point) }
+                if memory { measured(mut core, mut p, session, true, point) }
+            }
+        }
+        i += 1
+    }
+    p.heap.rewind(before)
+}
+
+priv fn tell_call(mut core: Core, mut p: Process, point: u32, given: [Term], t: Tracee, said: Term) {
+    let q = core.tracing.points[point.to_u64()]
+    let with = if t.flags & WITH_ARITY != 0 { count(given.len()) } else { p.heap.list(given, NIL) }
+    let what = p.heap.tuple([atom(q.module), atom(q.function), with])
+    let tag = atom(core.atoms.intern("call"))
+    trace_message(mut core, mut p.heap, p.me, t, [tag, what], said)
+}
+
+/// A function returns whose end somebody waits for. Takes the frame away that says so.
+@cold
+priv fn came_back(world: World, mut core: Core, mut p: Process) {
+    let n = p.stack.len()
+    let head = p.stack[n - 1] >> 4
+    let point = p.stack[n - 2] >> 4
+    let more = p.stack[n - 3] >> 4 << 32 | p.stack[n - 4] >> 4
+    leave_frame(mut p, TRACE_FRAME)
+    let session = head >> 8
+    let t = if head & FOR_META != 0 { Tracee { session, flags: CALLS | TIMESTAMP, tracer: more } } else { core.tracing.tracee(p.me, session) }
+    if head & (MEASURES_TIME | MEASURES_MEMORY) != 0 { return measured_back(mut core, p, session, head & MEASURES_MEMORY != 0, more) }
+    if t.flags & CALLS == 0 || t.flags & SILENT != 0 { return }
+    let before = p.heap.mark()
+    if head & TELLS_RESULT != 0 {
+        let f = module_function_arity(mut p.heap, core.tracing.points[point].module, core.tracing.points[point].function, core.tracing.points[point].arity)
+        let tag = atom(core.atoms.intern("return_from"))
+        trace_message(mut core, mut p.heap, p.me, t, [tag, f, Term { word: core.x[0] }], ABSENT)
+    }
+    if head & TELLS_PLACE != 0 && t.flags & RETURNS_TO != 0 { tell_place(world, mut core, mut p, t, caller_of(p)) }
+    p.heap.rewind(before)
+}
+priv fn tell_place(world: World, mut core: Core, mut p: Process, t: Tracee, pc: u32) {
+    let f = function_before(world, mut p.heap, pc)
+    let tag = atom(core.atoms.intern("return_to"))
+    trace_message(mut core, mut p.heap, p.me, t, [tag, f], ABSENT)
+}
+
+/// [[Core.failure]] is on its way to a handler: tells of the functions that it ends.
+@cold
+priv fn failed(world: World, mut core: Core, mut p: Process) {
+    let before = p.heap.mark()
+    let f = core.failure
+    let places: Vec<u64> = []
+    let handler: u32 = 0
+    let to = p.cp.to_u64()
+    let i = p.stack.len()
+    while i > 0 {
+        if to == RETURNED.to_u64() {
+            // Its words are right below, the frame's own first.
+            let head = p.stack[i - 1] >> 4
+            let point = p.stack[i - 2] >> 4
+            let more = p.stack[i - 3] >> 4 << 32 | p.stack[i - 4] >> 4
+            let session = head >> 8
+            if head & (MEASURES_TIME | MEASURES_MEMORY) != 0 { measured_back(mut core, p, session, head & MEASURES_MEMORY != 0, more) }
+            let t = if head & FOR_META != 0 { Tracee { session, flags: CALLS | TIMESTAMP, tracer: more } } else { core.tracing.tracee(p.me, session) }
+            if head & TELLS_EXCEPTION != 0 && t.flags & CALLS != 0 && t.flags & SILENT == 0 {
+                let g = module_function_arity(mut p.heap, core.tracing.points[point].module, core.tracing.points[point].function, core.tracing.points[point].arity)
+                let what = p.heap.tuple([atom(f.class), f.reason])
+                let tag = atom(core.atoms.intern("exception_from"))
+                trace_message(mut core, mut p.heap, p.me, t, [tag, g, what], ABSENT)
+            }
+            if head & TELLS_PLACE != 0 && !places.contains(session) { places.push(session) }
+            i -= 1 + TRACE_FRAME.to_u64()
+            to = p.stack[i] >> 4
+            continue
+        }
+        i -= 1
+        let w = p.stack[i]
+        if w & 15 == TAG_CATCH {
+            handler = (w >> 4).to_u32() + 1
+            break
+        }
+        if w & 15 == TAG_RETURN { to = w >> 4 }
+    }
+    if handler != 0 { for session in places {
+        let t = core.tracing.tracee(p.me, session)
+        if t.flags & (CALLS | RETURNS_TO) == CALLS | RETURNS_TO && t.flags & SILENT == 0 { tell_place(world, mut core, mut p, t, handler) }
+    } }
+    p.heap.rewind(before)
+}
+
+// ---- measuring
+
+/// What a process has spent so far of what is measured.
+priv fn spent_so_far(core: Core, p: Process, memory: bool) -> u64 { if memory { p.heap.used() + p.reclaimed } else { core.clock.monotonic.to_u64() } }
+
+priv fn meter_at(mut core: Core, process: u64, session: u64, memory: bool) -> u64 {
+    for i in 0..core.tracing.meters.len() { if core.tracing.meters[i].process == process && core.tracing.meters[i].session == session && core.tracing.meters[i].memory == memory { return i } }
+    core.tracing.meters.push(Meter { process, session, memory, point: 0, since: 0 })
+    core.tracing.any = core.tracing.any | MEASURES
+    core.tracing.meters.len() - 1
+}
+/// Puts what has been spent since the last time on the account of the function that was running, and lets another one pay from now on.
+priv fn turn_meter(mut core: Core, p: Process, session: u64, memory: bool, point: u64, calls: u64) -> u64 {
+    let now = spent_so_far(core, p, memory)
+    let i = meter_at(mut core, p.me, session, memory)
+    let old = core.tracing.meters[i]
+    if old.point != 0 { put_on_account(mut core, old.point - 1, p.me, session, memory, 0, now - std.num.min(old.since, now)) }
+    if point != 0 && calls != 0 { put_on_account(mut core, point - 1, p.me, session, memory, calls, 0) }
+    core.tracing.meters[i].point = point
+    core.tracing.meters[i].since = now
+    old.point
+}
+priv fn put_on_account(mut core: Core, point: u64, process: u64, session: u64, memory: bool, calls: u64, amount: u64) {
+    for i in 0..core.tracing.points[point].marks.len() {
+        if core.tracing.points[point].marks[i].session != session { continue }
+        if memory { core.tracing.points[point].marks[i].memory.add(process, calls, amount) } else { core.tracing.points[point].marks[i].time.add(process, calls, amount) }
+    }
+}
+fn Account.add(mut a: Account, process: u64, calls: u64, amount: u64) {
+    if !a.runs { return }
+    for i in 0..a.all.len() {
+        if a.all[i].process == process {
+            a.all[i].calls += calls
+            a.all[i].amount += amount
+            return
+        }
+    }
+    a.all.push(Spent { process, calls, amount })
+}
+
+/// A function begins that is measured. What it was called from pays again when it returns. In a row of functions that call each other as
+/// their last deed only the first one needs a frame for that.
+priv fn measured(mut core: Core, mut p: Process, session: u64, memory: bool, point: u32) {
+    let old = turn_meter(mut core, p, session, memory, point.to_u64() + 1, 1)
+    let what = if memory { MEASURES_MEMORY } else { MEASURES_TIME }
+    if p.cp == RETURNED && p.stack[p.stack.len() - 1] >> 4 == (session << 8 | what) { return }
+    enter_trace(mut core, mut p, what, session, point, old)
+}
+priv fn measured_back(mut core: Core, p: Process, session: u64, memory: bool, old: u64) { let _ = turn_meter(mut core, p, session, memory, old, 0) }
+
+/// The process gets or gives back the processor: between two turns it spends no time.
+@cold
+priv fn stop_meters(mut core: Core, process: u64) {
+    let now = core.clock.monotonic.to_u64()
+    for i in 0..core.tracing.meters.len() {
+        let m = core.tracing.meters[i]
+        if m.process != process || m.memory || m.point == 0 { continue }
+        put_on_account(mut core, m.point - 1, process, m.session, false, 0, now - std.num.min(m.since, now))
+        core.tracing.meters[i].since = now
+    }
+}
+@cold
+priv fn start_meters(mut core: Core, process: u64) {
+    let now = core.clock.monotonic.to_u64()
+    for i in 0..core.tracing.meters.len() { if core.tracing.meters[i].process == process && !core.tracing.meters[i].memory { core.tracing.meters[i].since = now } }
+}
+
+// ---- what happens to processes
+
+/// Before `message` goes to `to`: whoever wants to hear of that does, and hears first of all that came earlier.
+@cold
+priv fn sending(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term) {
+    if core.tracing.any & SENDS != 0 {
+        let before = p.heap.mark()
+        let there = if p.heap.as_address(to) is .Some(address) { address == p.me || cx.is_alive(pid_of(address)) } else { true }
+        let tag = atom(core.atoms.intern(if there { "send" } else { "send_to_non_existing_process" }))
+        for t in core.tracing.all_of(p.me) {
+            if t.flags & SENDS == 0 { continue }
+            let said = ABSENT
+            let i = core.tracing.session_at(t.session) ?? 0
+            if core.tracing.sessions[i].sends is .Never { continue }
+            if core.tracing.sessions[i].sends.text(mut p.heap.blobs) is .Some(rule) {
+                let row = p.heap.tuple([to, message])
+                let v = judge(world, mut core, mut p, rule, row, t.session, t.tracer)
+                p.heap.blobs.drop(move rule)
+                if !v.fits || v.said.is(FALSE) || keeps_quiet(core, p, t) { continue }
+                said = v.said
+            }
+            trace_message(mut core, mut p.heap, p.me, t, [tag, message, to], said)
+        }
+        p.heap.rewind(before)
+    }
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+}
+
+/// Whether nothing is to be said, which counts for messages, too, but only if there is a rule for them. That one may just have asked for it.
+priv fn keeps_quiet(core: Core, p: Process, t: Tracee) -> bool { core.tracing.tracee(p.me, t.session).flags & SILENT != 0 }
+
+/// `message` has arrived, or it is `timeout` and none did in time.
+@cold
+priv fn received(world: World, mut core: Core, mut p: Process, message: Term) {
+    let before = p.heap.mark()
+    let tag = atom(core.atoms.intern("receive"))
+    for t in core.tracing.all_of(p.me) {
+        if t.flags & RECEIVES == 0 { continue }
+        let said = ABSENT
+        let i = core.tracing.session_at(t.session) ?? 0
+        if core.tracing.sessions[i].receives is .Never { continue }
+        if core.tracing.sessions[i].receives.text(mut p.heap.blobs) is .Some(rule) {
+            let sender = if core.tracing.sender == 0 { atom(UNDEFINED) } else { p.heap.address(core.tracing.sender) }
+            let row = p.heap.tuple([atom(core.atoms.node), sender, message])
+            let v = judge(world, mut core, mut p, rule, row, t.session, t.tracer)
+            p.heap.blobs.drop(move rule)
+            if !v.fits || v.said.is(FALSE) || keeps_quiet(core, p, t) { continue }
+            said = v.said
+        }
+        trace_message(mut core, mut p.heap, p.me, t, [tag, message], said)
+    }
+    p.heap.rewind(before)
+}
+
+/// As [[hear]], if somebody wants to know what arrives here or anywhere.
+@cold
+priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    while p.doom.is_none() && cx.receive() is .Some(event) {
+        if move event is .Message(m) {
+            // What the message is about, if it can change a link.
+            let peer: u64 = match m { .Tie { from, .. } => from, .Exit { from, link, .. } => if link { from } else { 0 }, _ => 0 }
+            let was = peer != 0 && p.links.has(peer)
+            let n = p.dropped + p.inbox.len()
+            let urgent = p.urgent
+            core.tracing.sender = 0
+            arrive(world, mut core, mut p, mut cx, move m)
+            if peer != 0 && was != p.links.has(peer) {
+                let who = p.heap.address(peer)
+                note_event(mut core, mut p.heap, p.me, PROCS, if was { "getting_unlinked" } else { "getting_linked" }, who)
+            }
+            if core.tracing.any & RECEIVES == 0 { continue }
+            if p.urgent > urgent { received(world, mut core, mut p, p.inbox[p.first + p.urgent - 1]) } else if p.dropped + p.inbox.len() > n { received(world, mut core, mut p, p.inbox[p.inbox.len() - 1]) }
+        }
+    }
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+}
+
+/// `p` has started another process. Decides who wants to know of what that one does.
+@cold
+priv fn traced_birth(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, child: u64, a: Args, linked: bool) {
+    let before = p.heap.mark()
+    let what = p.heap.tuple([a.a, a.b, a.c])
+    let me = p.heap.address(p.me)
+    let new = p.heap.address(child)
+    let mine = core.tracing.all_of(p.me)
+    let tag = atom(core.atoms.intern("spawn"))
+    for t in mine { if t.flags & PROCS != 0 { trace_message(mut core, mut p.heap, p.me, t, [tag, new, what], ABSENT) } }
+    if linked { note_event(mut core, mut p.heap, p.me, PROCS, "link", new) }
+    // After the first session, which was always there, the newest ones.
+    let n = core.tracing.sessions.len()
+    for i in 0..n {
+        let born = core.tracing.sessions[if i == 0 { 0 } else { n - i }].born
+        if born.flags != 0 { core.tracing.set_tracee(child, born) }
+    }
+    for t in mine {
+        if t.flags & (ON_SPAWN | ON_FIRST_SPAWN) == 0 && (!linked || t.flags & (ON_LINK | ON_FIRST_LINK) == 0) { continue }
+        // Only the first one gets it, so now neither has this any more.
+        let once = if t.flags & ON_FIRST_SPAWN != 0 { ON_FIRST_SPAWN | ON_SPAWN } else { 0 }
+        if linked && t.flags & ON_FIRST_LINK != 0 { once = once | ON_FIRST_LINK | ON_LINK }
+        core.tracing.set_tracee(child, Tracee { flags: t.flags & ~once, ..t })
+        if once != 0 { core.tracing.set_tracee(p.me, Tracee { flags: t.flags & ~once, ..t }) }
+    }
+    let tag = atom(core.atoms.intern("spawned"))
+    for t in core.tracing.all_of(child) { if t.flags & PROCS != 0 { trace_message(mut core, mut p.heap, child, t, [tag, me, what], ABSENT) } }
+    if linked { note_event(mut core, mut p.heap, child, PROCS, "getting_linked", me) }
+    p.heap.rewind(before)
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+}
+
+/// `p` has linked itself to another process, or taken that back.
+@cold
+priv fn traced_link(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, other: u64, on: bool) {
+    let who = p.heap.address(other)
+    note_event(mut core, mut p.heap, p.me, PROCS, if on { "link" } else { "unlink" }, who)
+    if on { for t in core.tracing.all_of(p.me) {
+        if t.flags & (ON_LINK | ON_FIRST_LINK) == 0 || !cx.is_alive(pid_of(other)) { continue }
+        let once = if t.flags & ON_FIRST_LINK != 0 { ON_FIRST_LINK | ON_LINK } else { 0 }
+        let theirs = core.tracing.tracee(other, t.session)
+        core.tracing.set_tracee(other, Tracee { flags: (theirs.flags | t.flags) & ~once, ..t })
+        if once != 0 { core.tracing.set_tracee(p.me, Tracee { flags: t.flags & ~once, ..t }) }
+    } }
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+}
+
+/// The process ends. Its name is still there.
+@cold
+priv fn traced_end(mut core: Core, mut p: Process, name: u32) {
+    note_event(mut core, mut p.heap, p.me, PROCS, "exit", p.doom ?? atom(NORMAL))
+    if name != NO_NAME { note_event(mut core, mut p.heap, p.me, PROCS, "unregister", atom(name)) }
+    if core.tracing.any & EXITING != 0 { note_event(mut core, mut p.heap, p.me, EXITING, "out_exited", count(0)) }
+    stop_meters(mut core, p.me)
+    core.tracing.meters.retain() { m => m.process != p.me }
+    if core.tracing.tracees.remove(p.me).is_some() && core.tracing.tracees.is_empty() || core.tracing.meters.is_empty() { core.tracing.forget_flags() }
+}
+
+/// The process gets a turn, or the turn is over.
+@cold
+priv fn traced_turn(world: World, mut core: Core, mut p: Process, begins: bool) {
+    if core.tracing.any & MEASURES != 0 { if begins { start_meters(mut core, p.me) } else { stop_meters(mut core, p.me) } }
+    if core.tracing.any & (RUNS | RUNNING_PROCS) == 0 || !begins && p.doom.is_some() { return }
+    let before = p.heap.mark()
+    let f = if world.function_at(p.pc) is .Some(f) { module_function_arity(mut p.heap, f.module, f.function, f.arity) } else if p.pc == BEGIN { mfa_of(mut p.heap, p.initial) } else { count(0) }
+    note_event(mut core, mut p.heap, p.me, RUNS | RUNNING_PROCS, if begins { "in" } else { "out" }, f)
+    p.heap.rewind(before)
+}
+
+/// What a collection finds and leaves, in words.
+priv fn sizes_of(mut core: Core, mut p: Process, wordsize: Option<u64>) -> Term {
+    let all: Vec<Term> = []
+    // The heap is one block here, whose first part has survived an earlier collection.
+    let used = p.heap.own.words.len()
+    let old = std.num.min(p.heap.old.words, used)
+    let sizes: [(str, u64); 11] = [
+        ("old_heap_block_size", old), ("heap_block_size", p.heap.own.words.cap() - old + p.stack.cap()), ("mbuf_size", 0), ("recent_size", old), ("stack_size", p.stack.len()), ("old_heap_size", old), ("heap_size", used - old),
+        ("bin_vheap_size", p.heap.fresh / 8), ("bin_vheap_block_size", 46_422), ("bin_old_vheap_size", p.heap.old.bytes / 8), ("bin_old_vheap_block_size", 46_422),
+    ]
+    if wordsize is .Some(n) { all.push(p.heap.tuple([atom(core.atoms.intern("wordsize")), count(n)])) }
+    for x in sizes { all.push(p.heap.tuple([atom(core.atoms.intern(x.0)), count(x.1)])) }
+    p.heap.list(all, NIL)
+}
+@cold
+priv fn traced_collection(mut core: Core, mut p: Process, whole: bool, begins: bool) {
+    let before = p.heap.mark()
+    let about = sizes_of(mut core, mut p, .Some(0))
+    note_event(mut core, mut p.heap, p.me, COLLECTIONS, if whole { if begins { "gc_major_start" } else { "gc_major_end" } } else if begins { "gc_minor_start" } else { "gc_minor_end" }, about)
+    p.heap.rewind(before)
+}

@@ -133,7 +133,7 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
         let cause = core.atoms.intern("time")
         return core.because(cause)
     }
-    let at = if how[0] { ms * 1_000_000 } else { core.clock.monotonic + ms * 1_000_000 }
+    let at = if how[0] { ms * 1_000_000 } else { core.clock.after(ms) }
     let to: u64 = 0
     let name = NO_NAME
     if a.b.as_atom() is .Some(n) { name = n } else {
@@ -151,13 +151,18 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
 priv fn act_send_after(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { set_timer(mut core, mut p, cx, a, false) }
 priv fn act_start_timer(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { set_timer(mut core, mut p, cx, a, true) }
 
+/// When a time of `ms` milliseconds is over that begins now. As on the BEAM that is when a millisecond of the clock begins, and the one that has begun
+/// already does not count: programs that wait for one millisecond again and again wait for two each time, and some rely on it.
+@inline
+fn Clock.after(c: Clock, ms: i64) -> i64 { (c.monotonic / 1_000_000 + ms + 1) * 1_000_000 }
+
 /// Milliseconds a timer has left, or `false` if it is no more.
 priv fn time_left(core: Core, cx: actor.Context<Process, Message, Fragment>, reference: u64) -> Term {
     let .Some(t) = core.timers.messages.get_view(reference) else { return truth(false) }
     // The BEAM cancels the timers of a process that ends.
     if t.to != 0 && !cx.is_alive(pid_of(t.to)) { return truth(false) }
-    let left = t.at - core.clock.monotonic
-    count(if left <= 0 { 0 } else { (left.to_u64() + 999_999) / 1_000_000 })
+    let left = t.at / 1_000_000 - core.clock.monotonic / 1_000_000 - 1
+    count(if left <= 0 { 0 } else { left.to_u64() })
 }
 
 /// Answers at once, or with a message if the caller wants that.

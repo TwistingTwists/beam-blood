@@ -46,9 +46,9 @@ for bin in "" ${OTHER_OTP:-}; do
   run "functions-$release" "$root/compat/otp/functions.py"
   run "expressions-$release" "$root/compat/otp/regex.py" --vm "$VM" --count 100000 --jobs 2
   run "calls-collecting-$release" env HEAP=0 "$root/compat/otp/compare.py" random binaries
-  run "steps-$release" "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes
-  run "steps-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes
-  run "steps-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes
+  run "steps-$release" "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes traces
+  run "steps-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes traces
+  run "steps-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes traces
 done
 finish
 

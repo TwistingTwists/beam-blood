@@ -23,6 +23,7 @@ priv fn install(mut vm: Vm) {
     install_persistent(mut vm)
     install_sockets(mut vm)
     install_versions(mut vm)
+    install_tracing(mut vm)
     install_disk(mut vm)
     install_codecs(mut vm)
     install_terminal(mut vm)
@@ -607,8 +608,8 @@ priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Ar
             NEW_INDEX => count(l.index.to_u64())
             UNIQ => l.uniq
             NEW_UNIQ => p.heap.binary(l.digest)
-            // Nobody remembers who made it.
-            PID => p.heap.address(HOST)
+            // Nobody remembers who made it. The BEAM names the first process.
+            PID => p.heap.address(0x1_0000_0001)
             _ => return .None
         }
     }

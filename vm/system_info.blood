@@ -153,7 +153,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             if to == 0 { atom(core.atoms.intern("logger")) } else if to == 1 { atom(UNDEFINED) } else { p.heap.address(to) }
         }
         "sequential_tracer" => p.heap.tuple([atom(what), truth(false)])
-        "trace_control_word" => count(core.flag(what, 0))
+        "trace_control_word" => count(core.tracing.word)
         "message_queue_data" => atom(core.atoms.intern("on_heap"))
         "heap_type" => atom(core.atoms.intern("private"))
         "heap_sizes" => {
@@ -175,7 +175,12 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "info" | "loaded" | "procs" => p.heap.binary(std.bytes.of_str("=memory\n"))
         "snifs" => {
             let all: Vec<Term> = []
-            for e in world.exports { if e.target is .Native(_) | .Act(_) | .Control(_) { all.push(p.heap.tuple([atom(e.module), atom(e.function), count(e.arity.to_u64())])) } }
+            for i in 0..world.exports.len() {
+                let e = world.exports[i]
+                // Those that [[wire]] has made have no names.
+                if world.export_index.lookup(export_key(e.module, e.function, e.arity)) != .Some(i.to_u32()) { continue }
+                if world.target_of(e) is .Native(_) | .Act(_) | .Control(_) { all.push(p.heap.tuple([atom(e.module), atom(e.function), count(e.arity.to_u64())])) }
+            }
             p.heap.list(all, NIL)
         }
         _ => return .None
@@ -216,7 +221,6 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         "min_bin_vheap_size" => .Some(MIN_BINARY_HEAP)
         "fullsweep_after" => .Some(FULL_SWEEP)
         "backtrace_depth" => .Some(8)
-        "trace_control_word" => .Some(0)
         "outstanding_system_requests_limit" => .Some(REQUEST_LIMIT)
         _ => .None
     }
@@ -226,11 +230,16 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         if name == "outstanding_system_requests_limit" {
             if new == 0 || new > 0x7ff_ffff { return .None }
         }
-        if name == "fullsweep_after" || name == "trace_control_word" { if new > 0xffff_ffff { return .None } }
+        if name == "fullsweep_after" { if new > 0xffff_ffff { return .None } }
         core.set_flag(what, if name == "min_heap_size" || name == "min_bin_vheap_size" { heap_size_for(new) } else { new })
         return .Some(count(if name == "outstanding_system_requests_limit" { new } else { old }))
     }
     match name {
+        "trace_control_word" => {
+            let new = a.b.as_count()?
+            if new > 0xffff_ffff { return .None }
+            .Some(count(std.mem.replace(mut core.tracing.word, new)))
+        }
         // One scheduler is all there is, so there is nothing to change but the answer has to be right.
         "schedulers_online" => if a.b.as_count() == .Some(1) { .Some(count(1)) } else { .None }
         "dirty_cpu_schedulers_online" => .None
