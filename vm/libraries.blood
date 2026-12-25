@@ -669,8 +669,12 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
                 Called.Returned
             } else { call_foreign(world, mut core, mut p, mut cx, entry) }
         }
-        match std.mem.replace(mut vm.core.outside, .Nothing) {
-            .Nothing => break
+        let asked = std.mem.replace(mut vm.core.outside, .Nothing)
+        if asked is .Nothing { break }
+        // The call that asked comes again and pays again, but it is one call. A built-in that is reached like other code pays nothing itself.
+        if !(vm.world.code[p.pc.to_u64()] is .Builtin { .. }) { cx.refund(1) }
+        match asked {
+            .Nothing => {}
             .Clock { how } => {
                 look_at_clocks(mut vm.core, how)
                 vm.core.clock.fresh = true

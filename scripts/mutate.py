@@ -113,13 +113,19 @@ INSIDE = [
     ("vm", "exec.blood", "                    f = get(world, core, p, fun)\n                }\n                for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }\n                p.cp = pc + 1\n", "                }\n                for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }\n                p.cp = pc + 1\n", "a fun is called where it was before a collection"),
 ]
 
+# Calls for which the engine stops in the middle of a turn and asks the system. compat/regressions/run.py judges this, in half a minute, and
+# only `scripts/mutate.py outside` does it.
+OUTSIDE = [
+    ("vm", "libraries.blood", "        if !(vm.world.code[p.pc.to_u64()] is .Builtin { .. }) { cx.refund(1) }\n", "", "a call that asks the system is paid twice"),
+]
+
 
 WORKERS = 4
 
 
 def named(only):
-    others = {"native": NATIVE, "inside": INSIDE}
-    return others.get(only) or [m for m in MUTANTS if only in m[4] or only == m[0]] or [m for m in NATIVE + INSIDE if only in m[4]]
+    others = {"native": NATIVE, "inside": INSIDE, "outside": OUTSIDE}
+    return others.get(only) or [m for m in MUTANTS if only in m[4] or only == m[0]] or [m for m in NATIVE + INSIDE + OUTSIDE if only in m[4]]
 
 
 def main():
@@ -156,6 +162,7 @@ def attempt(copies, mutant):
         with open(path, "w") as f:
             f.write(source.replace(old, new))
         if mutant in NATIVE: return judge_by(copy, "compat/otp/compare.py", "cases", "mistakes", "ram", "native", "drivers", "programs")
+        if mutant in OUTSIDE: return judge_by(copy, "compat/regressions/run.py")
         return judge_by(copy, "compat/inside/run.py") if mutant in INSIDE else judge(copy, package)
     finally:
         with open(path, "w") as f:

@@ -375,9 +375,9 @@ pub fn Context.charge<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: 
     }
 }
 
-/// Takes back reductions paid for work that turned out not to be there.
+/// Takes back `n` reductions that [[Context.spend]] has paid in this turn, for work that was not there or that comes again.
 @inline
-priv fn refund<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) { cx.left += n }
+pub fn Context.refund<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) { cx.left += n }
 
 /// What the actor that runs has spent in this turn so far.
 pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { (cx.config.budget - cx.left).to_u64() + cx.over.to_u64() }

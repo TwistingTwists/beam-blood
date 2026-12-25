@@ -275,7 +275,11 @@ priv fn enter_act(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     if p.doom.is_some() || p.pause {
         // Whatever it noted on its way here is nobody's failure.
         core.failure = NO_FAILURE
-        if p.doom.is_some() { return .To(PERISH) }
+        if p.doom.is_some() {
+            // Nor is there anything left to ask for: an answer would have it end once more.
+            core.outside = .Nothing
+            return .To(PERISH)
+        }
         p.pause = false
         return .Pause
     }

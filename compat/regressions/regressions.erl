@@ -4,7 +4,7 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), keys(), hashes(), iterators(), sizes(), ok.
+    segments(), characters(), update_element(), angles(), keys(), hashes(), iterators(), sizes(), costs(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
@@ -147,3 +147,22 @@ long(6, <<X:4, Y:(1 bsl 90)/bits>>) -> {X, Y};
 long(7, <<X, _:(1 bsl 200)/binary>>) -> X;
 long(_, <<X:3, Rest/bits>>) -> {short, X, Rest};
 long(_, _) -> none.
+
+%% ---- what a call costs for which this project's VM stops and asks the system, next to a call like it that needs nobody
+
+costs() ->
+    X = hidden(1.0),
+    Pairs = [{atan2, fun() -> math:atan2(X, X) end, fun() -> math:fmod(X, X) end}, {clock, fun() -> erlang:monotonic_time() end, fun() -> erlang:get() end}],
+    %% Once before it counts, since the first call may load a module.
+    [say(costs, {Name, N}, fun() -> cost(F, N), cost(Like, N), cost(F, N) - cost(Like, N) end) || {Name, F, Like} <- Pairs, N <- [1, 2, 10, 1000]],
+    say(costs, started_with, fun() -> {_, M} = spawn_monitor(math, atan2, [X, X]), receive {'DOWN', M, _, _, Why} -> Why end end).
+
+cost(F, N) ->
+    Me = self(),
+    spawn(fun() -> Before = spent(), many(F, N), Me ! {cost, spent() - Before} end),
+    receive {cost, Reductions} -> Reductions end.
+
+many(_, 0) -> ok;
+many(F, N) -> F(), many(F, N - 1).
+
+spent() -> element(2, process_info(self(), reductions)).

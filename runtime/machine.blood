@@ -69,8 +69,10 @@ impl<B: Behavior<M, F> + std.Storable + ?Discard, M: Message + std.Storable + ?D
                 .Continue => .Continue
                 .Receive => match move cx.receive() {
                     .Some(event) => .Got(move event)
-                    .None => { refund(mut cx, 1)
-                        return .Waiting }
+                    .None => {
+                        cx.refund(1)
+                        return .Waiting
+                    }
                 }
             }
             let answer = Behavior.step(mut process.state, move input, mut cx)
