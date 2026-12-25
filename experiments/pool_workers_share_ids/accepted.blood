@@ -1,0 +1,29 @@
+namespace pool_workers_share_ids
+
+/// Ids of ready actors. Each worker claims the next one.
+struct Queue { next: Atomic<u64>, ids: Vec<Atomic<u64>> }
+
+fn worker(q: Queue) -> u64 {
+    let ids = q.ids.view_of()
+    let sum: u64 = 0
+    while true {
+        let i = q.next.fetch_add(1, .AcqRel)
+        if i >= ids.len() { break }
+        sum += ids[i].load(.Acquire)
+    }
+    sum
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let q = Queue { next: Atomic.new(0), ids: std.Vec.zeroed_atomic_u64(1000) }
+    let ids = q.ids.view_of()
+    for i in 0..ids.len() { ids[i].store(i + 1, .Release) }
+    let sum: u64 = 0
+    provide { std.tasks.PoolTasks } { scope {
+        let a = fork { worker(q) }
+        let b = fork { worker(q) }
+        sum = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+    } }
+    std.sys.Stdio.eprintln("two workers saw $sum")
+    0
+}

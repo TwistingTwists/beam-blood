@@ -1,0 +1,10 @@
+namespace address_is_not_a_function
+
+fn twice(n: u64) -> u64 { n * 2 }
+
+/// A behaviour table filled with addresses from outside.
+pub fn main() -> u8 {
+    let raw: u64 = 4096
+    let g: fn(u64) -> u64 = raw
+    g(4).to_u8()
+}

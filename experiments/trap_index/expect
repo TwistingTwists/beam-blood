@@ -1,0 +1,6 @@
+fact an index out of range traps: exit 101, no `defer`
+exit 101
+has before
+has blood trap: bounds_check in
+has index 2 out of bounds for len 2
+not defer ran

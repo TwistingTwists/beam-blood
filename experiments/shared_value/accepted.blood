@@ -1,0 +1,14 @@
+namespace shared_value
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let a: Shared<Vec<u64>> = Shared.new([1, 2, 3])
+    let before = std.perf.heap_allocs()
+    let b = a.share()
+    let made = std.perf.heap_allocs() - before
+    std.sys.Stdio.eprintln("owners ${a.strong_count()}, allocations made by sharing $made")
+    a.release_with() { move v => std.sys.Stdio.eprintln("freed by a, ${v.len()} words") }
+    let n = b.with { v => v.len() }
+    std.sys.Stdio.eprintln("owners ${b.strong_count()}, still reads $n")
+    b.release_with() { move v => std.sys.Stdio.eprintln("freed by b, ${v.len()} words") }
+    0
+}

@@ -1,0 +1,7 @@
+fact an export contains a trap, also from a pool task, but not stack exhaustion
+only Darwin arm64
+exit 0
+> trap: contained with code 2, next call answers 1
+> trap in a pool task: contained with code 2, next call answers 1
+> stack: 1000 frames are fine
+> stack: the host was killed by signal 11

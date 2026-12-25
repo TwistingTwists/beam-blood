@@ -1,0 +1,5 @@
+fact a failed send hands the message back, and that error cannot be ignored
+refused linear_not_consumed 15
+exit 0
+> sent 1
+> refused, got 2 back

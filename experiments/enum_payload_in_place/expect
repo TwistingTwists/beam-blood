@@ -1,0 +1,4 @@
+fact an enum payload cannot be changed in place, only taken out and put back
+refused cannot_mutate_immutable_borrow 11
+exit 0
+> 2

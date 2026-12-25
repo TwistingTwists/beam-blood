@@ -1,0 +1,36 @@
+namespace no_trait_objects
+
+trait Actor { fn step(mut me: Self) -> u64 }
+
+struct Echo { n: u64 }
+
+struct Twice { n: u64 }
+
+impl Actor for Echo { fn step(mut me: Self) -> u64 { me.n } }
+
+impl Actor for Twice { fn step(mut me: Self) -> u64 { me.n * 2 } }
+
+/// What replaces the trait object: a closed set, dispatched by hand.
+enum AnyActor { Echo(Echo), Twice(Twice) }
+
+fn run(move actor: AnyActor) -> (AnyActor, u64) {
+    match move actor {
+        .Echo(a) => { let s = move a
+            let r = Actor.step(mut s)
+            (AnyActor.Echo(move s), r) }
+        .Twice(a) => { let s = move a
+            let r = Actor.step(mut s)
+            (AnyActor.Twice(move s), r) }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let sum: u64 = 0
+    let table: Vec<AnyActor> = [.Echo(Echo { n: 5 }), .Twice(Twice { n: 5 })]
+    for a in move table {
+        let (_, r) = run(move a)
+        sum += r
+    }
+    std.sys.Stdio.eprintln("$sum")
+    0
+}

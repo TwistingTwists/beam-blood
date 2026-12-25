@@ -1,0 +1,3 @@
+fact with `ffi` and `std.Unsafe`, machine code written at run time can be called
+only Darwin arm64
+exit 42

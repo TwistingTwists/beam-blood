@@ -1,0 +1,29 @@
+/// The buffer belongs to a handle the host keeps, not to the frame that traps.
+namespace leak_outside_frame
+
+@export("out_new") pub fn new(bytes: u64) -> u64 {
+    let v: Vec<u8> = Vec.with_capacity(bytes)
+    for i in 0..bytes { v.push((i & 0xff).to_u8()) }
+    std.hot.box_new(move v)
+}
+
+/// Reads the buffer, gives it back, and then goes wrong.
+@export("out_closed") pub fn closed(h: u64, zero: u64) -> u64 {
+    let first = std.hot.try_with_box<Vec<u8>, u64>(h) { v => v[0].to_u64() } ?? 9
+    first + 1 / zero
+}
+
+/// Goes wrong with the buffer open. To open it is to move it into this frame.
+@export("out_open") pub fn open(h: u64, zero: u64) -> u64 {
+    std.hot.try_with_box_mut<Vec<u8>, u64>(h) { mut v => {
+        let q = 1 / zero
+        v[0] = 1
+        q
+    } } ?? 9
+}
+
+/// 1 if the handle still led to a buffer, which is now freed.
+@export("out_free") pub fn free(h: u64) -> u64 { if std.hot.try_box_drop<Vec<u8>>(h) { 1 } else { 0 } }
+
+/// Puts a new, empty buffer in place of one that was taken and never given back.
+@export("out_refill") pub fn refill(h: u64) -> u64 { if std.hot.try_box_put<Vec<u8>>(h, []) is .None { 1 } else { 0 } }

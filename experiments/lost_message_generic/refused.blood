@@ -1,0 +1,18 @@
+namespace lost_message_generic
+
+/// Nothing here is `linear`. `?Discard` alone says that `M` might be, and that is enough.
+fn turn<M: ?Discard>(mut queue: Vec<M>, mut done: Vec<M>, budget: u64) {
+    let left = budget
+    while (try queue.pop_linear()).ok() is .Some(m) {
+        if left == 0 { break }
+        left -= 1
+        done.push_linear(move m)
+    }
+}
+
+pub fn main() -> u8 {
+    let queue: Vec<u64> = [1, 2]
+    let done: Vec<u64> = []
+    turn(mut queue, mut done, 1)
+    done.len().to_u8()
+}

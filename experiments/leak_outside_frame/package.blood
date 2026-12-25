@@ -1,0 +1,1 @@
+Package { name: "leak_outside_frame", ffi: Ffi { symbols: ["out_*"] } }

@@ -1,0 +1,12 @@
+namespace mixed_actor_table
+
+struct Echo { n: u64 }
+
+struct Twice { n: u64 }
+
+pub fn main() -> u8 {
+    let table: Vec<Box<Echo>> = []
+    table.push(Box.new(Echo { n: 1 }))
+    table.push(Box.new(Twice { n: 1 }))
+    table.len().to_u8()
+}

@@ -1,0 +1,18 @@
+namespace dlopen_with_ffi
+
+extern service Dl {
+    fn dlopen(@ptr path: [u8], mode: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, @ptr name: [u8]) -> u64 = "dlsym"
+}
+
+/// Nothing checks that the address is a function, or that it has this signature.
+extern service Call { @indirect priv fn call0(fp: u64) -> i32; }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.Unsafe } { provide { Dl, Call } {
+        let lib = Dl.dlopen(b"/usr/lib/libSystem.B.dylib\x00", 2)
+        let f = Dl.dlsym(lib, b"getpid\x00")
+        std.sys.Stdio.eprintln("called a function found at run time: ${Call.call0(f) > 0}")
+    } }
+    0
+}

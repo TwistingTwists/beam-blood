@@ -1,0 +1,11 @@
+namespace arena_escapes_turn
+
+/// Scratch that ends with the turn.
+fn turn(n: u64) -> u64 {
+    provide { std.mem.Arena } {
+        let s = std.slice.new<u64>(4, n)
+        s[0] + s[3]
+    }
+}
+
+pub fn main() -> u8 { turn(5).to_u8() }

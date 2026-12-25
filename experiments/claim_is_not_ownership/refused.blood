@@ -1,0 +1,16 @@
+namespace claim_is_not_ownership
+
+struct State { seen: Vec<u64> }
+
+struct Table { owner: Atomic<u64>, states: Vec<State> }
+
+/// Winning the claim makes this the only worker here. The type system does not see that.
+fn step(t: Table, me: u64) {
+    if t.owner.compare_exchange(0, me, .AcqRel, .Acquire).1 { t.states[0].seen.push(1) }
+}
+
+pub fn main() -> u8 {
+    let t = Table { owner: Atomic.new(0), states: [State { seen: [] }] }
+    step(t, 1)
+    t.states[0].seen.len().to_u8()
+}

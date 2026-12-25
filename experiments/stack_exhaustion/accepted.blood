@@ -1,0 +1,10 @@
+namespace stack_exhaustion
+
+@inline(never)
+fn down(n: u64) -> u64 { if n == 0 { 0 } else { 1 + down((n - 1).black_box()) } }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    defer std.sys.Stdio.eprintln("defer ran")
+    std.sys.Stdio.eprintln("before")
+    down(1_000_000_000).to_u8()
+}

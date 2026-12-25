@@ -1,0 +1,17 @@
+fact a contained trap loses exactly the heap blocks its frames still own
+only Darwin arm64
+exit 0
+> failure, 8192 B: 0 blocks, 0 B from malloc, 0 B from mmap
+> failure, 65536 B: 0 blocks, 0 B from malloc, 0 B from mmap
+> trap, owns nothing, 0 B: 0 blocks, 0 B from malloc, 0 B from mmap
+> trap, owns, 24 B: 0 blocks, 0 B from malloc, 33 B from mmap
+> trap, owns, 64 B: 1 blocks, 72 B from malloc, 0 B from mmap
+> trap, owns, 1024 B: 1 blocks, 1032 B from malloc, 0 B from mmap
+> trap, owns, 8192 B: 1 blocks, 8200 B from malloc, 0 B from mmap
+> trap, owns, 65536 B: 1 blocks, 65544 B from malloc, 0 B from mmap
+> trap, owns two of, 8192 B: 2 blocks, 16400 B from malloc, 0 B from mmap
+> trap, had finished with, 8192 B: 0 blocks, 0 B from malloc, 0 B from mmap
+> trap, had in the arena, 8192 B: 0 blocks, 0 B from malloc, 0 B from mmap
+> no trap, lost by the host, 1032 B: 1 blocks, 1032 B from malloc, 0 B from mmap
+> no trap, lost by the host, 8200 B: 1 blocks, 8200 B from malloc, 0 B from mmap
+> no trap, lost by the host, 65544 B: 1 blocks, 65544 B from malloc, 0 B from mmap

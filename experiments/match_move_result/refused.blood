@@ -1,0 +1,16 @@
+namespace match_move_result
+
+enum Next { Go, Stop }
+
+struct Msg { body: Vec<u64> }
+
+/// The same as `by_match`, but the first two arms look inside the payload.
+fn nested(move r: Result<Next, Msg>) -> Option<Msg> {
+    match move r {
+        .Ok(.Go) => .None
+        .Ok(.Stop) => .None
+        .Err(m) => .Some(m)
+    }
+}
+
+pub fn main() { let _ = nested(.Err(Msg { body: [1] })) }

@@ -1,0 +1,4 @@
+fact the program is borrowed by all cores at once, and the checker refuses a core that changes it
+refused cannot_mutate_immutable_borrow 14
+exit 0
+> 108 instructions, 2 names, sums 1188 and 1089

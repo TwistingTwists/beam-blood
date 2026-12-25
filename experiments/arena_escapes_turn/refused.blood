@@ -1,0 +1,16 @@
+namespace arena_escapes_turn
+
+struct Actor { scratch: [u64] }
+
+/// An actor that keeps its region from one turn to the next.
+fn turn(mut a: Actor) {
+    provide { std.mem.Arena } {
+        a.scratch = std.slice.new<u64>(4, 0)
+    }
+}
+
+pub fn main() -> u8 {
+    let a = Actor { scratch: [] }
+    turn(mut a)
+    a.scratch.len().to_u8()
+}

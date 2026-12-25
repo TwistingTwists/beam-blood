@@ -1,0 +1,16 @@
+namespace impl_param_in_trait_arg
+
+trait Engine<P> { fn execute(mut me: Self, mut process: P) }
+
+struct Machine {}
+
+/// One engine for every process type. `P` is not part of `Machine`.
+/// This declaration alone compiles. Only the use below is refused.
+impl<P> Engine<P> for Machine { fn execute(mut me: Self, mut process: P) {} }
+
+pub fn main() -> u8 {
+    let engine = Machine {}
+    let process: u64 = 5
+    Engine.execute(mut engine, mut process)
+    process.to_u8()
+}

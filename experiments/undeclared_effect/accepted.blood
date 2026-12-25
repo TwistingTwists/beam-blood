@@ -1,0 +1,8 @@
+namespace undeclared_effect
+
+fn step(state: u64) -> u64 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("declared")
+    state
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { step(0).to_u8() }

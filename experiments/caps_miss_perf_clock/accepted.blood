@@ -1,0 +1,10 @@
+namespace caps_miss_perf_clock
+
+/// No `needs`, no capability, and yet the answer differs on every call.
+fn step() -> u64 { std.perf.now_ns() }
+
+pub fn main() -> u8 {
+    let first = step()
+    while step() == first {}
+    if first > 0 && step() > first { 7 } else { 1 }
+}

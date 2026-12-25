@@ -1,0 +1,9 @@
+namespace trap_index
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    defer std.sys.Stdio.eprintln("defer ran")
+    std.sys.Stdio.eprintln("before")
+    let v: Vec<u64> = [1, 2]
+    let at: u64 = 2u64.black_box()
+    v[at].to_u8()
+}

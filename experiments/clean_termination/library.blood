@@ -1,0 +1,38 @@
+/// An actor that fails by value, again and again, and is then ended.
+namespace clean_termination
+
+struct Rejected { at: u64 }
+
+struct Actor { mailbox: Vec<Vec<u8>>, seen: Vec<u64> }
+
+@export("clean_spawn") pub fn spawn() -> u64 { std.hot.box_new(Actor { mailbox: [], seen: [] }) }
+
+@export("clean_send") pub fn send(h: u64, bytes: u64) -> u64 {
+    std.hot.try_with_box_mut<Actor, u64>(h) { mut a => {
+        let body: Vec<u8> = Vec.with_capacity(bytes)
+        for i in 0..bytes { body.push((i & 0xff).to_u8()) }
+        a.mailbox.push(move body)
+        1
+    } } ?? 0
+}
+
+/// Fails on every other message, with the message and a scratch buffer in hand.
+fn handle(mut a: Actor, move body: Vec<u8>) -> u64 fails { Rejected } {
+    let scratch = body.clone()
+    let at = a.seen.len()
+    a.seen.push(at)
+    if at % 2 == 1 { fail Rejected { at } }
+    scratch.len() + body.len()
+}
+
+/// 1 for a message handled, 2 for a failure, 0 for an empty mailbox.
+@export("clean_step") pub fn step(h: u64) -> u64 {
+    std.hot.try_with_box_mut<Actor, u64>(h) { mut a => {
+        if (try a.mailbox.pop()).ok() is .Some(body) {
+            try { let _ = handle(mut a, move body)?
+                1 } catch { Rejected { .. } => 2 }
+        } else { 0 }
+    } } ?? 9
+}
+
+@export("clean_end") pub fn end(h: u64) -> u64 { if std.hot.try_box_drop<Actor>(h) { 1 } else { 0 } }

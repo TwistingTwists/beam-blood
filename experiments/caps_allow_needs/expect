@@ -1,0 +1,2 @@
+fact `caps: []` still accepts a function that declares `needs { std.sys.Clock }`
+exit 0

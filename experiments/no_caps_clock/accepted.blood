@@ -1,0 +1,6 @@
+namespace no_caps_clock
+
+/// Time is an input.
+fn later(now: u64) -> u64 { now + 1 }
+
+pub fn main() -> u8 { later(41).to_u8() }

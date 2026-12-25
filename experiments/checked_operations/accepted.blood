@@ -1,0 +1,14 @@
+namespace checked_operations
+
+/// The same three defects, seen before they trap.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let big: u64 = 0xffff_ffff_ffff_ffffu64.black_box()
+    let zero: u64 = 0u64.black_box()
+    let v: Vec<u64> = [1, 2]
+    let a: u64 = try { big.checked_add(1)? } catch { std.Overflow { .. } => 7 }
+    let b: u64 = try { big.checked_div(zero)? } catch { std.DivByZero { .. } => 8 }
+    let c: u64 = if v.get_view(2u64.black_box()) is .Some(_) { 0 } else { 9 }
+    let d: u64 = big.wrapping_add(2)
+    std.sys.Stdio.eprintln("overflow $a, division $b, index $c, wrapped $d")
+    0
+}

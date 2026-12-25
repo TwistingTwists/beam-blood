@@ -1,0 +1,1 @@
+Package { name: "no_caps_file", caps: [] }

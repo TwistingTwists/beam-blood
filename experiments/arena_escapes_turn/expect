@@ -1,0 +1,3 @@
+fact memory from an arena cannot outlive the block, so an actor cannot keep a region
+refused region_escape_return 7
+exit 10

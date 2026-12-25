@@ -1,0 +1,24 @@
+namespace arena_not_used_by_vec
+
+/// The vector is made inside the arena block and outlives it, so it is not in the arena.
+fn build() -> Vec<u64> {
+    provide { std.mem.Arena } {
+        let v: Vec<u64> = Vec.with_capacity(100)
+        v.push(7)
+        v
+    }
+}
+
+fn slice() -> u64 {
+    provide { std.mem.Arena } { std.slice.new<u64>(100, 7)[99] }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let a = std.perf.heap_allocs()
+    let v = build()
+    let b = std.perf.heap_allocs()
+    let s = slice()
+    let c = std.perf.heap_allocs()
+    std.sys.Stdio.eprintln("vector: ${b - a} heap allocations, slice: ${c - b}, values ${v[0]} and $s")
+    0
+}

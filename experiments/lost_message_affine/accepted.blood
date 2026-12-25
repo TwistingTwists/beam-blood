@@ -1,0 +1,22 @@
+namespace lost_message_affine
+
+/// The refused program of `lost_message`, without the word `linear`.
+struct Msg { id: u64, body: Vec<u8> }
+
+/// One turn: handle messages until the budget is spent.
+fn turn(mut queue: Vec<Msg>, budget: u64) -> u64 {
+    let handled: u64 = 0
+    while (try queue.pop()).ok() is .Some(m) {
+        if handled == budget { break }
+        let _ = m.id
+        handled += 1
+    }
+    handled
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let queue: Vec<Msg> = [Msg { id: 1, body: [] }, Msg { id: 2, body: [] }]
+    let handled = turn(mut queue, 1)
+    std.sys.Stdio.eprintln("sent 2, handled $handled, still queued ${queue.len()}")
+    0
+}

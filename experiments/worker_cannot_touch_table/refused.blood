@@ -1,0 +1,17 @@
+namespace worker_cannot_touch_table
+
+struct State { seen: Vec<u64> }
+
+/// The scheduler promises that no two workers get the same `i`. The compiler cannot know.
+fn worker(mut table: Vec<State>, i: u64) { table[i].seen.push(1) }
+
+pub fn main() -> u8 {
+    let table: Vec<State> = [State { seen: [] }, State { seen: [] }]
+    provide { std.tasks.PoolTasks } { scope {
+        let a = fork { worker(mut table, 0) }
+        let b = fork { worker(mut table, 1) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    } }
+    table[0].seen.len().to_u8()
+}

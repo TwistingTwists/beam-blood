@@ -1,0 +1,1 @@
+Package { name: "leak_attribution", ffi: Ffi { symbols: ["leak_*"] } }

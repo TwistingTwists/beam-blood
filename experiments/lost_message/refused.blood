@@ -1,0 +1,29 @@
+namespace lost_message
+
+/// A message may not be dropped, only finished.
+linear struct Msg { id: u64 }
+
+fn Msg.finish(move m: Msg) -> u64 {
+    let Msg { id } = move m
+    id
+}
+
+/// One turn: handle messages until the budget is spent.
+fn turn(mut queue: Vec<Msg>, budget: u64) -> u64 {
+    let handled: u64 = 0
+    while (try queue.pop_linear()).ok() is .Some(m) {
+        if handled == budget { break }
+        let _ = Msg.finish(move m)
+        handled += 1
+    }
+    handled
+}
+
+pub fn main() -> u8 {
+    let queue: Vec<Msg> = Vec.new_linear()
+    queue.push_linear(Msg { id: 1 })
+    queue.push_linear(Msg { id: 2 })
+    let handled = turn(mut queue, 1)
+    queue.drain_with() { move m => { let _ = Msg.finish(move m) } }
+    handled.to_u8()
+}

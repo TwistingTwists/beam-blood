@@ -1,0 +1,3 @@
+fact safe code can hand out ids to pool workers with atomics
+exit 0
+> two workers saw 500500

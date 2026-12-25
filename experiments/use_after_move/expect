@@ -1,0 +1,4 @@
+fact a moved value cannot be used again
+refused use_after_move 10
+exit 0
+> 6

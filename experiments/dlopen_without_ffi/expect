@@ -1,0 +1,2 @@
+fact without `ffi` in the manifest a package cannot reach `dlopen`
+refused service_wiring 6

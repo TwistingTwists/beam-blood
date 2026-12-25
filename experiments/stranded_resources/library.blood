@@ -1,0 +1,63 @@
+/// Things a frame can hold that are not its own memory. `zero` is 0 to go wrong and 1 not to.
+namespace stranded_resources
+
+// ---- a share of a value with other owners
+
+@export("held_value") pub fn value(bytes: u64) -> u64 {
+    let v: Vec<u8> = Vec.with_capacity(bytes)
+    v.push(1)
+    match move std.hot.try_box_new<Shared<Vec<u8>>>(Shared.new(move v)) {
+        .Ok(h) => h
+        .Err(s) => { s.release()
+            0 }
+    }
+}
+
+@export("held_share") pub fn share(h: u64, zero: u64) -> u64 {
+    let mine = std.hot.with_box<Shared<Vec<u8>>, Shared<Vec<u8>>>(h) { s => s.share() }
+    let q = 1 / zero
+    let n = mine.with { v => v.len() }
+    mine.release()
+    n * q
+}
+
+@export("held_owners") pub fn owners(h: u64) -> u64 { std.hot.with_box<Shared<Vec<u8>>, u64>(h) { s => s.strong_count() } }
+
+/// The host gives up its own share, which it believes to be the last.
+@export("held_release") pub fn release(h: u64) -> u64 {
+    std.hot.box_into_inner<Shared<Vec<u8>>>(h).release()
+    1
+}
+
+// ---- a lock
+
+@export("held_mutex") pub fn mutex() -> u64 {
+    match move std.hot.try_box_new<Shared<Mutex<u64>>>(Shared.new_mutex<u64>(10)) {
+        .Ok(h) => h
+        .Err(s) => { Shared.release_mutex(move s)
+            0 }
+    }
+}
+
+@export("held_lock") pub fn lock(h: u64, zero: u64) -> u64 {
+    let mine = std.hot.with_box<Shared<Mutex<u64>>, Shared<Mutex<u64>>>(h) { s => s.share() }
+    let n = Shared.with_mutex(mine) { mut v => {
+        v += 1
+        v / zero
+    } }
+    Shared.release_mutex(move mine)
+    n
+}
+
+// ---- a file descriptor, which is `linear`: the checker has proved that every path closes it
+
+@export("held_file") pub fn file(zero: u64) -> u64 {
+    provide { std.sys.Host } {
+        try {
+            let fd = std.sys.Fs.open("/dev/null", .Read)?
+            let q = 1 / zero
+            std.sys.Fs.close(move fd)?
+            q
+        } catch { std.sys.IoError { .. } => 9 }
+    }
+}

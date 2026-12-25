@@ -1,0 +1,6 @@
+namespace no_caps_clock
+
+pub fn main() -> u8 needs { std.sys.Clock } {
+    let _ = std.sys.Clock.now()
+    0
+}

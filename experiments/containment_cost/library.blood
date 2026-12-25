@@ -1,0 +1,16 @@
+/// `zero` is 0 to go wrong and 1 not to.
+namespace containment_cost
+
+struct Rejected { at: u64 }
+
+/// Cannot trap, so the compiler gives it no boundary.
+@export("cost_leaf") pub fn leaf(n: u64, zero: u64) -> u64 { n ^ zero }
+
+/// Can trap, so it gets one.
+@export("cost_guarded") pub fn guarded(n: u64, zero: u64) -> u64 { n / zero }
+
+@inline(never)
+fn checked(n: u64, zero: u64) -> u64 fails { Rejected } { if zero == 0 { fail Rejected { at: n } } else { n / zero } }
+
+/// The same defect as a value, behind the same boundary.
+@export("cost_failure") pub fn failure(n: u64, zero: u64) -> u64 { try { checked(n, zero)? } catch { Rejected { .. } => 0 } }

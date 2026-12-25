@@ -1,0 +1,15 @@
+namespace enum_field_order
+
+struct Reason { data: Vec<u64>, root: u64 }
+
+/// The same four fields, once with each flag in front of a number and once with both flags together.
+enum Apart { Exit { link: bool, from: u64, urgent: bool, alias: u64, reason: Reason }, Nothing }
+enum Together { Exit { link: bool, urgent: bool, from: u64, alias: u64, reason: Reason }, Nothing }
+
+struct ApartToo { link: bool, from: u64, urgent: bool, alias: u64, reason: Reason }
+struct TogetherToo { link: bool, urgent: bool, from: u64, alias: u64, reason: Reason }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("enum ${std.mem.size_of<Apart>()} and ${std.mem.size_of<Together>()}, struct ${std.mem.size_of<ApartToo>()} and ${std.mem.size_of<TogetherToo>()}")
+    0
+}

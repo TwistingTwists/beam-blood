@@ -1,0 +1,17 @@
+namespace trap_in_pool_task
+
+fn work(a: u64, zero: u64) -> u64 { a / zero }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    defer std.sys.Stdio.eprintln("defer ran")
+    std.sys.Stdio.eprintln("before")
+    let zero: u64 = 0u64.black_box()
+    provide { std.tasks.PoolTasks } { scope {
+        let t = fork { work(1, zero) }
+        match std.tasks.Task.join(move t) {
+            .Ok(_) => std.sys.Stdio.eprintln("survived")
+            .Err(_) => std.sys.Stdio.eprintln("contained")
+        }
+    } }
+    0
+}

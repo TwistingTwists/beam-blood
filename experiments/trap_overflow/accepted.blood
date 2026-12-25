@@ -1,0 +1,8 @@
+namespace trap_overflow
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    defer std.sys.Stdio.eprintln("defer ran")
+    std.sys.Stdio.eprintln("before")
+    let big: u64 = 0xffff_ffff_ffff_ffffu64.black_box()
+    (big + 1).to_u8()
+}

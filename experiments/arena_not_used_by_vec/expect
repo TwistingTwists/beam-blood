@@ -1,0 +1,3 @@
+fact a vector made inside an arena block is on the heap, a slice is not
+exit 0
+> vector: 1 heap allocations, slice: 0, values 7 and 7

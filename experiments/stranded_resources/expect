@@ -1,0 +1,6 @@
+fact a trap also strands shares, locks and file descriptors
+only Darwin arm64
+exit 0
+> share: 1 owner after a good call, 4 after 3 traps, 2 blocks and 1064 B live once the host has let go
+> lock: good call answers 11, trap 2, next good call traps with 5
+> file: 0 descriptors left open by a good call, 5 by 5 traps, 0 once the host has closed them by number

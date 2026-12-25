@@ -1,0 +1,3 @@
+fact without `linear` the same scheduler compiles and loses the message
+exit 0
+> sent 2, handled 1, still queued 0

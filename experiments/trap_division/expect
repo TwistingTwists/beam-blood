@@ -1,0 +1,5 @@
+fact division by zero traps: exit 101, no `defer`
+exit 101
+has before
+has blood trap: division_by_zero in
+not defer ran

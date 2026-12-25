@@ -1,0 +1,59 @@
+/// Steps that go wrong with a buffer in hand. `zero` is 0 to go wrong and 1 not to.
+namespace leak_attribution
+
+struct Rejected { at: u64 }
+
+@inline(never)
+fn filled(bytes: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(bytes)
+    for i in 0..bytes { v.push((i & 0xff).to_u8()) }
+    v
+}
+
+@inline(never)
+fn checked(bytes: u64, zero: u64) -> u64 fails { Rejected } {
+    let v = filled(bytes)
+    if zero == 0 { fail Rejected { at: bytes } }
+    let q = 1 / zero
+    v[(bytes - 1) * q].to_u64()
+}
+
+/// The defect is found first and reported as a value.
+@export("leak_failure") pub fn failure(bytes: u64, zero: u64) -> u64 {
+    try { checked(bytes, zero)? } catch { Rejected { .. } => 0 }
+}
+
+/// The buffer is needed after the division, so the frame owns it when the trap comes.
+@export("leak_owned") pub fn owned(bytes: u64, zero: u64) -> u64 {
+    let v = filled(bytes)
+    let q = 1 / zero
+    v[(bytes - 1) * q].to_u64()
+}
+
+@export("leak_two_owned") pub fn two_owned(bytes: u64, zero: u64) -> u64 {
+    let v = filled(bytes)
+    let w = filled(bytes)
+    let q = 1 / zero
+    v[(bytes - 1) * q].to_u64() + w[0].to_u64()
+}
+
+/// The buffer's last use is before the division.
+@export("leak_finished") pub fn finished(bytes: u64, zero: u64) -> u64 {
+    let v = filled(bytes)
+    v.len() / zero
+}
+
+/// The buffer comes from the arena, which the containment boundary resets.
+@export("leak_arena") pub fn arena(bytes: u64, zero: u64) -> u64 {
+    provide { std.mem.Arena } {
+        let s = std.slice.new<u8>(bytes, 7)
+        let q = 1 / zero
+        s[(bytes - 1) * q].to_u64()
+    }
+}
+
+@export("leak_nothing") pub fn nothing(n: u64, zero: u64) -> u64 { n / zero }
+
+@export("leak_heap_allocs") pub fn heap_allocs() -> u64 { std.perf.heap_allocs() }
+
+@export("leak_heap_bytes") pub fn heap_bytes() -> u64 { std.perf.heap_bytes() }

@@ -1,0 +1,10 @@
+namespace linear_dropped
+
+linear struct Msg { id: u64 }
+
+fn make() -> Msg { Msg { id: 1 } }
+
+pub fn main() -> u8 {
+    let m = make()
+    0
+}

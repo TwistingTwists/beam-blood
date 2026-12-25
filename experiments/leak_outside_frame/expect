@@ -1,0 +1,10 @@
+fact a buffer behind a handle survives a trap, unless the handle was open
+only Darwin arm64
+exit 0
+> buffer closed, 100 traps: 100 handles freed, 0 blocks and 0 B lost per trap
+> buffer open, 100 traps: 0 handles freed, 2 blocks and 8296 B lost per trap
+> buffer open, handle refilled, 100 traps: 100 handles freed, 1 blocks and 8200 B lost per trap
+> buffer closed, 1000 traps: 1000 handles freed, 0 blocks and 0 B lost per trap
+> buffer open, 1000 traps: 0 handles freed, 2 blocks and 8296 B lost per trap
+> buffer open, handle refilled, 1000 traps: 1000 handles freed, 1 blocks and 8200 B lost per trap
+> handles that could be made and lost before making one trapped: 65535

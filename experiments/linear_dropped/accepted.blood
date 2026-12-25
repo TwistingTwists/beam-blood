@@ -1,0 +1,16 @@
+namespace linear_dropped
+
+linear struct Msg { id: u64 }
+
+fn make() -> Msg { Msg { id: 1 } }
+
+fn Msg.finish(move m: Msg) -> u64 {
+    let Msg { id } = move m
+    id
+}
+
+pub fn main() -> u8 {
+    let m = make()
+    let _ = Msg.finish(move m)
+    0
+}

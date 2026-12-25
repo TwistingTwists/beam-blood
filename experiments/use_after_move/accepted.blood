@@ -1,0 +1,13 @@
+namespace use_after_move
+
+struct Msg { body: Vec<u64> }
+
+fn take(move m: Msg) -> u64 { m.body.len() }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let m = Msg { body: [1, 2, 3] }
+    let len = m.body.len()
+    let n = take(move m)
+    std.sys.Stdio.eprintln("${n + len}")
+    0
+}

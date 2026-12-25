@@ -1,0 +1,15 @@
+namespace send_moves
+
+struct Msg { body: Vec<u64> }
+
+struct Mailbox { queue: Vec<Msg> }
+
+fn send(mut to: Mailbox, move m: Msg) { to.queue.push(move m) }
+
+pub fn main() -> u8 {
+    let to = Mailbox { queue: [] }
+    let m = Msg { body: [1, 2, 3] }
+    send(mut to, move m)
+    m.body.push(4)
+    0
+}

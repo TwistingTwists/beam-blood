@@ -1,0 +1,3 @@
+fact the compiler sorts the fields of a struct to save space, but not those of an enum
+exit 0
+> enum 72 and 64, struct 56 and 56

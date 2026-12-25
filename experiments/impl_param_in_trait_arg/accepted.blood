@@ -1,0 +1,15 @@
+namespace impl_param_in_trait_arg
+
+trait Engine<P> { fn execute(mut me: Self, mut process: P) }
+
+/// The parameter has to be carried by the type, here in a field that is always empty.
+struct Machine<P> { none: Option<P> }
+
+impl<P> Engine<P> for Machine<P> { fn execute(mut me: Self, mut process: P) {} }
+
+pub fn main() -> u8 {
+    let engine = Machine<u64> { none: .None }
+    let process: u64 = 5
+    Engine.execute(mut engine, mut process)
+    process.to_u8()
+}

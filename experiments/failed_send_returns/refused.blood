@@ -1,0 +1,18 @@
+namespace failed_send_returns
+
+linear struct Msg { id: u64 }
+
+fn send(mut queue: Vec<Msg>, move m: Msg) -> Result<(), Msg> {
+    if queue.len_linear() >= 1 { return .Err(move m) }
+    queue.push_linear(move m)
+    .Ok(())
+}
+
+pub fn close(move queue: Vec<Msg>) { queue.drain_with() { move m => { let Msg { .. } = move m } } }
+
+pub fn main() -> u8 {
+    let queue: Vec<Msg> = Vec.new_linear()
+    let sent = send(mut queue, Msg { id: 1 })
+    close(move queue)
+    0
+}

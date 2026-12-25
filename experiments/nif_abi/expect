@@ -1,0 +1,7 @@
+fact a C library written against OTP's own `erl_nif.h` loads unchanged, and finds its `enif_*` functions in Blood
+only Darwin arm64
+exit 0
+> functions 2
+> add(40, 2) = 42, raised 0
+> pair(1, 2) = a tuple of 2: 2, 1
+> add(1, a tuple) raised 1

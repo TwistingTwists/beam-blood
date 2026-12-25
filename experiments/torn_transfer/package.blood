@@ -1,0 +1,1 @@
+Package { name: "torn_transfer", ffi: Ffi { symbols: ["torn_*"] } }

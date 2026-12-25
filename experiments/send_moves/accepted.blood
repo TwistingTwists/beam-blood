@@ -1,0 +1,18 @@
+namespace send_moves
+
+struct Msg { body: Vec<u64> }
+
+struct Mailbox { queue: Vec<Msg> }
+
+fn send(mut to: Mailbox, move m: Msg) { to.queue.push(move m) }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let to = Mailbox { queue: Vec.with_capacity(4) }
+    let m = Msg { body: [1, 2, 3] }
+    m.body.push(4)
+    let before = std.perf.heap_allocs()
+    send(mut to, move m)
+    let made = std.perf.heap_allocs() - before
+    std.sys.Stdio.eprintln("arrived ${to.queue[0].body.len()}, allocations made by the send $made")
+    0
+}

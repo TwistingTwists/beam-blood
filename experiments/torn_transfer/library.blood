@@ -1,0 +1,71 @@
+/// A trap between taking a message from one mailbox and putting it in another.
+///
+/// `zero` is 0 to go wrong and 1 not to.
+namespace torn_transfer
+
+@export("torn_message") pub fn message(bytes: u64) -> u64 {
+    let body: Vec<u8> = Vec.with_capacity(bytes)
+    for i in 0..bytes { body.push((i & 0xff).to_u8()) }
+    std.hot.box_new(move body)
+}
+
+@export("torn_drop") pub fn drop(message: u64) -> u64 { if std.hot.try_box_drop<Vec<u8>>(message) { 1 } else { 0 } }
+
+// A mailbox here is memory the host owns: word 0 counts the messages, the words after it name them.
+
+@export("torn_transfer") pub fn transfer(mut from: [u64], mut to: [u64], zero: u64) -> u64 {
+    if from[0] == 0 { return 0 }
+    let message = from[from[0]]
+    from[from[0]] = 0
+    from[0] -= 1
+    let one = 1 / zero
+    to[0] += one
+    to[to[0]] = message
+    1
+}
+
+/// The same with a note of the message under way, in memory that outlives the call. A call that finds
+/// a note there refuses to go on.
+@export("torn_noted") pub fn noted(mut from: [u64], mut to: [u64], mut note: [u64], zero: u64) -> u64 {
+    if note[0] != 0 { return 2 }
+    if from[0] == 0 { return 0 }
+    let message = from[from[0]]
+    note[0] = message
+    from[from[0]] = 0
+    from[0] -= 1
+    let one = 1 / zero
+    to[0] += one
+    to[to[0]] = message
+    note[0] = 0
+    1
+}
+
+// The same two mailboxes as one value that Blood owns, behind one handle.
+
+struct Pair { from: Vec<Vec<u8>>, to: Vec<Vec<u8>> }
+
+@export("torn_pair") pub fn pair(messages: u64, bytes: u64) -> u64 {
+    let from: Vec<Vec<u8>> = []
+    for _ in 0..messages {
+        let body: Vec<u8> = Vec.with_capacity(bytes)
+        from.push(move body)
+    }
+    std.hot.box_new(Pair { from: move from, to: [] })
+}
+
+@export("torn_pair_transfer") pub fn pair_transfer(h: u64, zero: u64) -> u64 {
+    std.hot.try_with_box_mut<Pair, u64>(h) { mut p => {
+        if (try p.from.pop()).ok() is .Some(m) {
+            let one = 1 / zero
+            p.to.push(move m)
+            one
+        } else { 0 }
+    } } ?? 99
+}
+
+/// 99 if the handle no longer leads to the mailboxes.
+@export("torn_pair_count") pub fn pair_count(h: u64) -> u64 {
+    std.hot.try_with_box<Pair, u64>(h) { p => p.from.len() + p.to.len() } ?? 99
+}
+
+@export("torn_pair_free") pub fn pair_free(h: u64) -> u64 { if std.hot.try_box_drop<Pair>(h) { 1 } else { 0 } }

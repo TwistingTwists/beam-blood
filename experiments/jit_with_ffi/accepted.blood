@@ -1,0 +1,23 @@
+namespace jit_with_ffi
+
+extern service Os {
+    fn map(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn protect(on: i32) = "pthread_jit_write_protect_np"
+    fn flush(at: u64, len: u64) = "sys_icache_invalidate"
+}
+
+extern service Code { @indirect priv fn call(fp: u64) -> i32; }
+
+/// Writes `mov w0, #42; ret` into a fresh page and calls it.
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Os, Code } {
+        let page = Os.map(0, 16384, 7, 0x1802, -1, 0)
+        Os.protect(0)
+        let code = std.ffi.MutPtr.from_raw<u32>(page)
+        code.write_at(0, 0xd2800540)
+        code.write_at(1, 0xd65f03c0)
+        Os.protect(1)
+        Os.flush(page, 8)
+        Code.call(page).to_u8()
+    } }
+}

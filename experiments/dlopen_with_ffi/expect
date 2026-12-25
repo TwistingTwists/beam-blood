@@ -1,0 +1,4 @@
+fact with `ffi` and `std.Unsafe`, code found at run time can be called
+only Darwin arm64
+exit 0
+> called a function found at run time: true

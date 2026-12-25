@@ -1,0 +1,1 @@
+Package { name: "library_limits", ffi: Ffi { symbols: ["limit_*"] } }

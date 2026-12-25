@@ -1,0 +1,25 @@
+namespace worker_cannot_touch_table
+
+struct State { seen: Vec<u64> }
+
+/// A lock per actor, although the scheduler never lets two workers meet there.
+fn worker(table: Vec<Mutex<State>>, i: u64) {
+    let t = table.view_linear()
+    t[i].with { mut s => s.seen.push(1) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let table: Vec<Mutex<State>> = Vec.new_linear()
+    table.push_linear(Mutex.new(State { seen: [] }))
+    table.push_linear(Mutex.new(State { seen: [] }))
+    provide { std.tasks.PoolTasks } { scope {
+        let a = fork { worker(table, 0) }
+        let b = fork { worker(table, 1) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    } }
+    let sum: u64 = 0
+    table.drain_with() { move m => { sum += m.into_inner().seen.len() } }
+    std.sys.Stdio.eprintln("two workers wrote $sum")
+    0
+}

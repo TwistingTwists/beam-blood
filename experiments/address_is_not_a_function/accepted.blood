@@ -1,0 +1,8 @@
+namespace address_is_not_a_function
+
+fn twice(n: u64) -> u64 { n * 2 }
+
+pub fn main() -> u8 {
+    let g: fn(u64) -> u64 = twice
+    g(4).to_u8()
+}

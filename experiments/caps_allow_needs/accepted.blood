@@ -1,0 +1,7 @@
+namespace caps_allow_needs
+
+/// `caps: []` stops this package from providing a clock. It does not stop a function from asking its
+/// caller for one, so the row must be read as well as the manifest.
+pub fn step(n: u64) -> u64 needs { std.sys.Clock } { n + std.sys.Clock.now() }
+
+pub fn main() -> u8 { 0 }

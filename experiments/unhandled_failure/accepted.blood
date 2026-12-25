@@ -1,0 +1,11 @@
+namespace unhandled_failure
+
+struct Rejected { at: u64 }
+
+fn step(n: u64) -> u64 fails { Rejected } { if n > 1 { fail Rejected { at: n } } else { n } }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let n = try { step(3)? } catch { Rejected { at } => 100 + at }
+    std.sys.Stdio.eprintln("$n")
+    0
+}

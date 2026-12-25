@@ -1,0 +1,6 @@
+fact stack exhaustion is a crash by signal 11, not a trap
+exit 139
+has before
+has blood crash: SIGSEGV (signal 11)
+not blood trap:
+not defer ran

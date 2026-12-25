@@ -1,0 +1,3 @@
+fact an impl parameter found only in the trait's argument is refused where it is used
+refused unbound_impl_param 14
+exit 5

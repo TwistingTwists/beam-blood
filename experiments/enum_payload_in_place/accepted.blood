@@ -1,0 +1,26 @@
+namespace enum_payload_in_place
+
+struct State { seen: Vec<u64> }
+
+enum Slot { Free, Live(State) }
+
+fn step(mut s: State) { s.seen.push(1) }
+
+/// Take the payload out, change it, put it back. Between the two the slot reads `Free`.
+fn turn(mut slot: Slot) {
+    match move std.mem.replace(mut slot, .Free) {
+        .Live(s) => { let state = move s
+            step(mut state)
+            slot = .Live(move state) }
+        .Free => {}
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let slot: Slot = .Live(State { seen: [] })
+    turn(mut slot)
+    turn(mut slot)
+    let n = match slot { .Live(s) => s.seen.len(), .Free => 0 }
+    std.sys.Stdio.eprintln("$n")
+    0
+}

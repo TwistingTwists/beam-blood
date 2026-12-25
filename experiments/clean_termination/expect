@@ -1,0 +1,6 @@
+fact an actor that fails by value and is then ended leaves nothing behind
+only Darwin arm64
+exit 0
+> 100 messages, 45 failures, 10 never read: 0 blocks, 0 B still live
+> 1000 messages, 450 failures, 100 never read: 0 blocks, 0 B still live
+> 10000 messages, 4500 failures, 1000 never read: 0 blocks, 0 B still live

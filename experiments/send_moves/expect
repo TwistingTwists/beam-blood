@@ -1,0 +1,4 @@
+fact a sent message belongs to the receiver, and sending copies nothing
+refused use_after_move 13
+exit 0
+> arrived 4, allocations made by the send 0

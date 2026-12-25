@@ -1,0 +1,21 @@
+namespace trait_generic_fails
+
+trait Actor<E> { fn step(mut me: Self) -> Result<u64, E> }
+
+struct Rejected { at: u64 }
+
+struct Echo { n: u64 }
+
+fn Echo.on(mut me: Echo) -> u64 fails { Rejected } { fail Rejected { at: me.n } }
+
+/// The bridge: a body with a `fails` row, returned as a `Result`.
+impl Actor<Rejected> for Echo { fn step(mut me: Self) -> Result<u64, Rejected> { try Echo.on(mut me) } }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let echo = Echo { n: 9 }
+    match Actor.step(mut echo) {
+        .Ok(_) => std.sys.Stdio.eprintln("ok")
+        .Err(e) => std.sys.Stdio.eprintln("rejected at ${e.at}")
+    }
+    0
+}

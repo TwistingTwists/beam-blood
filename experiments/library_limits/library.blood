@@ -1,0 +1,21 @@
+/// What the boundary around an exported function contains, and what it does not.
+namespace library_limits
+
+fn divide(a: u64, zero: u64) -> u64 { a / zero }
+
+@export("limit_trap") pub fn trap(zero: u64) -> u64 { divide(1, zero) }
+
+/// The trap is on another thread.
+@export("limit_task") pub fn task(zero: u64) -> u64 {
+    let r: u64 = 0
+    provide { std.tasks.PoolTasks } { scope {
+        let t = fork { divide(1, zero) }
+        r = std.tasks.Task.join_ok(move t)
+    } }
+    r
+}
+
+@inline(never)
+fn down(n: u64) -> u64 { if n == 0 { 0 } else { 1 + down((n - 1).black_box()) } }
+
+@export("limit_deep") pub fn deep(n: u64) -> u64 { down(n) }

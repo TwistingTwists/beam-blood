@@ -1,0 +1,4 @@
+fact there are no trait objects, so dispatch goes through an enum
+refused unsupported_type 9
+exit 0
+> 15

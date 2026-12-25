@@ -1,0 +1,4 @@
+fact the same refusal holds in code generic over the message type
+refused linear_not_consumed 7
+exit 0
+> handled 1, still queued 1

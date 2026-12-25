@@ -1,0 +1,4 @@
+fact workers can write to a shared actor table only through a lock per actor
+refused worker_violation 11
+exit 0
+> two workers wrote 2

@@ -1,0 +1,4 @@
+fact one table can hold different functions over the same state type
+exit 0
+> behaviour 0 gives 5
+> behaviour 1 gives 15

@@ -1,0 +1,6 @@
+namespace no_caps_file
+
+/// The bytes are an input.
+fn load(move bytes: Vec<u8>) -> u64 { bytes.len() }
+
+pub fn main() -> u8 { load([1, 2, 3]).to_u8() }

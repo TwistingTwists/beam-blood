@@ -1,0 +1,16 @@
+namespace containment_needs_library
+
+@export("lone_step") pub fn step(zero: u64) -> u64 { 1 / zero }
+
+extern service Boundary {
+    fn step(zero: u64) -> u64 = "lone_step"
+    fn last_trap() -> i32 = "blood_last_trap_code"
+}
+
+/// An executable that hopes to contain its own trap by going through its own export.
+pub fn main() -> u8 {
+    provide { Boundary } {
+        let _ = Boundary.step(0)
+        Boundary.last_trap().to_u8()
+    }
+}

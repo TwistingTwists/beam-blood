@@ -1,0 +1,1 @@
+Package { name: "nif_abi", entry: "nif_abi", ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect", "enif_*", "make_tuple", "call_nif"] } }

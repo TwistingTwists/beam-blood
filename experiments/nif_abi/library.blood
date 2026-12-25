@@ -1,0 +1,76 @@
+namespace nif_abi
+
+extern service Dl {
+    fn dlopen(@ptr path: [u8], mode: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, @ptr name: [u8]) -> u64 = "dlsym"
+}
+
+extern service Call {
+    @indirect priv fn init(fp: u64) -> u64;
+    @indirect priv fn nif(fp: u64, @ptr mut env: [u64], argc: i32, @ptr argv: [u64]) -> u64;
+}
+
+// What the library holds as `ErlNifEnv*` is the address of a Blood array: a flag for a raised exception, the
+// words in use, then a heap. A term is a small integer or the offset of a tuple, never an address.
+const RAISED: u64 = 0
+const USED: u64 = 1
+const HEAP: u64 = 2
+
+priv fn small(n: i64) -> u64 { (n << 4).to_u64() | 0xf }
+priv fn number(term: u64) -> i64 { term.to_i64() >> 4 }
+
+@export("enif_get_long")
+pub fn enif_get_long(env: u64, term: u64, to: std.ffi.MutPtr<i64>) -> i32 {
+    if term & 0xf != 0xf { return 0 }
+    provide { std.Unsafe } { to.write(number(term)) }
+    1
+}
+
+@export("enif_make_long")
+pub fn enif_make_long(env: u64, n: i64) -> u64 { small(n) }
+
+@export("enif_make_badarg")
+pub fn enif_make_badarg(env: std.ffi.MutPtr<u64>) -> u64 {
+    provide { std.Unsafe } { env.write_at(RAISED, 1) }
+    0
+}
+
+/// Called by the C half of `enif_make_tuple`.
+@export("make_tuple")
+pub fn make_tuple(env: std.ffi.MutPtr<u64>, items: [u64]) -> u64 {
+    provide { std.Unsafe } {
+        let at = env.read_at(USED)
+        env.write_at(HEAP + at, items.len())
+        for i in 0..items.len() { env.write_at(HEAP + at + 1 + i, items[i]) }
+        env.write_at(USED, at + 1 + items.len())
+        at << 4 | 2
+    }
+}
+
+/// Loads the library, reads its table and calls both functions. The results go to `out`.
+@export("call_nif")
+pub fn call_nif(mut out: [i64]) -> i32 {
+    provide { std.Unsafe } { provide { Dl, Call } {
+        // RTLD_NOW: every `enif_*` the library asks for must be found, and is found in this program.
+        let lib = Dl.dlopen(b"./nif.so\x00", 2)
+        if lib == 0 { return 1 }
+        // ErlNifEntry: versions, name, number of functions, functions. ErlNifFunc: name, arity, address, flags.
+        let entry = std.ffi.Ptr.from_raw<u64>(Call.init(Dl.dlsym(lib, b"nif_init\x00")))
+        let funcs = std.ffi.Ptr.from_raw<u64>(entry.read_at(3))
+        out[0] = (entry.read_at(2) & 0xffff_ffff).to_i64()
+        let add = funcs.read_at(2)
+        let pair = funcs.read_at(6)
+
+        let env: [u64; 8] = [0; 8]
+        out[1] = number(Call.nif(add, mut env, 2, [small(40), small(2)]))
+        out[2] = env[RAISED].to_i64()
+        let tuple = Call.nif(pair, mut env, 2, [small(1), small(2)])
+        let at = HEAP + (tuple >> 4)
+        out[3] = env[at].to_i64()
+        out[4] = number(env[at + 1])
+        out[5] = number(env[at + 2])
+        Call.nif(add, mut env, 2, [small(1), tuple])
+        out[6] = env[RAISED].to_i64()
+    } }
+    0
+}

@@ -1,0 +1,1 @@
+Package { name: "dlopen_with_ffi", entry: "dlopen_with_ffi.main", ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect"] } }

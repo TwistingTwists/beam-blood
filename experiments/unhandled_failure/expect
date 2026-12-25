@@ -1,0 +1,4 @@
+fact a typed failure must be handled or declared
+refused unhandled_failure 7
+exit 0
+> 103

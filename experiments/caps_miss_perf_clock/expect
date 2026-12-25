@@ -1,0 +1,2 @@
+fact `caps: []` allows `std.perf.now_ns`, a clock with no `needs`, as Blood documents
+exit 7

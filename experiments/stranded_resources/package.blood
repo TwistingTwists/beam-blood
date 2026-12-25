@@ -1,0 +1,1 @@
+Package { name: "stranded_resources", ffi: Ffi { symbols: ["held_*"] } }

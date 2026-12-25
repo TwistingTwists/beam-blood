@@ -1,0 +1,24 @@
+namespace match_move_result
+
+struct Msg { body: Vec<u64> }
+
+fn send(move m: Msg) -> Result<u64, Msg> { .Err(move m) }
+
+/// Takes the refused message out of the result with a pattern.
+fn by_match(move r: Result<u64, Msg>) -> Option<Msg> {
+    match move r {
+        .Ok(_) => .None
+        .Err(m) => .Some(m)
+    }
+}
+
+fn by_method(move r: Result<u64, Msg>) -> Option<Msg> { Result.err(move r) }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let before = std.perf.heap_allocs()
+    let a: u64 = if by_match(send(Msg { body: [1] })) is .Some(m) { m.body.len() } else { 0 }
+    let b: u64 = if by_method(send(Msg { body: [1, 2] })) is .Some(m) { m.body.len() } else { 0 }
+    let made = std.perf.heap_allocs() - before
+    std.sys.Stdio.eprintln("match gives $a, err gives $b, allocations $made for 2 messages")
+    0
+}

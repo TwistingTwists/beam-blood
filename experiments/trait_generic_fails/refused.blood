@@ -1,0 +1,12 @@
+namespace trait_generic_fails
+
+/// Each actor would name its own failure.
+trait Actor<E> { fn step(mut me: Self) -> u64 fails E }
+
+struct Rejected { at: u64 }
+
+struct Echo { n: u64 }
+
+impl Actor<Rejected> for Echo { fn step(mut me: Self) -> u64 fails { Rejected } { fail Rejected { at: me.n } } }
+
+pub fn main() -> u8 { 0 }

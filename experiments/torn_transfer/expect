@@ -1,0 +1,16 @@
+fact a trap between two queues loses the message, and the next call looks healthy
+only Darwin arm64
+exit 0
+> in memory the host owns:
+>   good call: answer 1, trap 0, messages 10
+>   trapped call: answer 0, trap 2, messages 9
+>   next call: answer 1, trap 0, messages 9
+>   both mailboxes emptied: 2 blocks, 1128 B still live
+> with a note:
+>   trapped call: answer 0, trap 2, messages 9
+>   next call: answer 2, trap 0, messages 9
+>   after repair: answer 1, trap 0, messages 10
+>   both mailboxes emptied: 0 blocks, 0 B still live
+> in one value Blood owns:
+>   before: 10 messages in 13 blocks, 10936 B
+>   after trap 2: count 99, freed 0, 13 blocks, 10936 B still live

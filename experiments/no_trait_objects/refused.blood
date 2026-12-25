@@ -1,0 +1,14 @@
+namespace no_trait_objects
+
+trait Actor { fn step(mut me: Self) -> u64 }
+
+struct Echo { n: u64 }
+
+impl Actor for Echo { fn step(mut me: Self) -> u64 { me.n } }
+
+fn run(mut actor: dyn Actor) -> u64 { Actor.step(mut actor) }
+
+pub fn main() -> u8 {
+    let echo = Echo { n: 1 }
+    run(mut echo).to_u8()
+}

@@ -1,0 +1,20 @@
+namespace enum_payload_in_place
+
+struct State { seen: Vec<u64> }
+
+enum Slot { Free, Live(State) }
+
+fn step(mut s: State) { s.seen.push(1) }
+
+fn turn(mut slot: Slot) {
+    match slot {
+        .Live(s) => step(mut s)
+        .Free => {}
+    }
+}
+
+pub fn main() -> u8 {
+    let slot: Slot = .Live(State { seen: [] })
+    turn(mut slot)
+    0
+}

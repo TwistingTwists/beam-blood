@@ -1,0 +1,6 @@
+fact a shared value is read by all owners without a copy, and the last one frees it
+refused cannot_mutate_immutable_borrow 5
+exit 0
+> owners 2, allocations made by sharing 0
+> owners 1, still reads 3
+> freed by b, 3 words

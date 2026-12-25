@@ -1,0 +1,7 @@
+fact a trap in a pool task ends the whole executable
+exit 101
+has before
+has blood trap: division_by_zero in
+not contained
+not survived
+not defer ran

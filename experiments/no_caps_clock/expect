@@ -1,0 +1,3 @@
+fact with `caps: []` the clock cannot be provided
+refused service_wiring 4
+exit 42

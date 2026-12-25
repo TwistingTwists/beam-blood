@@ -1,0 +1,8 @@
+namespace trap_division
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    defer std.sys.Stdio.eprintln("defer ran")
+    std.sys.Stdio.eprintln("before")
+    let zero: u64 = 0u64.black_box()
+    (1 / zero).to_u8()
+}

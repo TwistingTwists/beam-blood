@@ -1,0 +1,6 @@
+fact the boundary costs a few ns per call, a contained trap well over ten calls
+only Darwin arm64
+alone
+exit 0
+> a boundary costs something: yes
+> a contained trap costs more than ten calls: yes

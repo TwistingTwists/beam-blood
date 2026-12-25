@@ -1,0 +1,4 @@
+fact a host service that is not declared in `needs` cannot be used
+refused service_wiring 5
+exit 0
+> declared

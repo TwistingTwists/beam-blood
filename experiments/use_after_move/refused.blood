@@ -1,0 +1,11 @@
+namespace use_after_move
+
+struct Msg { body: Vec<u64> }
+
+fn take(move m: Msg) -> u64 { m.body.len() }
+
+pub fn main() -> u8 {
+    let m = Msg { body: [1, 2, 3] }
+    let n = take(move m)
+    (n + m.body.len()).to_u8()
+}

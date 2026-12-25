@@ -1,0 +1,1 @@
+Package { name: "clean_termination", ffi: Ffi { symbols: ["clean_*"] } }

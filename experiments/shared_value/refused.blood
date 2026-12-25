@@ -1,0 +1,8 @@
+namespace shared_value
+
+pub fn main() -> u8 {
+    let a: Shared<Vec<u64>> = Shared.new([1, 2, 3])
+    a.with { v => v.push(4) }
+    a.release()
+    0
+}

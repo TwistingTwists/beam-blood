@@ -1,0 +1,42 @@
+namespace cores_share_a_program
+
+/// What all cores read. The one part that changes while they run is behind a lock.
+linear struct World { code: Vec<u64>, names: Mutex<Map<u64, u64>> }
+
+/// What one core has to itself.
+struct Core { number: u64, x: Vec<u64>, sum: u64, outbox: Vec<(u64, Vec<u64>)>, inbox: Vec<Vec<u64>> }
+
+/// One slice of work. `world` is borrowed and not `mut`, so nothing here can change the program.
+fn run(world: World, mut core: Core) {
+    while core.inbox.try_pop() is .Some(message) { for w in message { core.sum += w } }
+    for step in 0..100_000u64 {
+        let op = world.code[step % world.code.len()]
+        world.code.push(op)
+        core.x[step % 8] = core.x[(step + 1) % 8].wrapping_add(op)
+    }
+    core.outbox.push((1 - core.number, [core.number + 1, 10]))
+    world.names.with { mut names => { let _ = names.insert(core.number, core.x[0]) } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let world = World { code: [3, 1, 4, 1, 5, 9, 2, 6], names: Mutex.new(Map.new<u64, u64>()) }
+    let cores: Vec<Core> = []
+    for number in 0..2u64 { cores.push(Core { number, x: std.Vec.filled(8, 1), sum: 0, outbox: [], inbox: [] }) }
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..100u64 {
+            std.tasks.par_for_chunks_mut(mut cores[..], 1) { _, mut one => run(world, mut one[0]) }
+            // Between two rounds nobody runs: messages change cores, and here the program could change, too.
+            for from in 0..2u64 {
+                while cores[from].outbox.try_pop() is .Some(m) {
+                    let (to, message) = move m
+                    cores[to].inbox.push(move message)
+                }
+            }
+            world.code.push(7)
+        }
+    }
+    let World { code, names } = move world
+    let found = Mutex.into_inner(move names)
+    std.sys.Stdio.eprintln("${code.len()} instructions, ${found.len()} names, sums ${cores[0].sum} and ${cores[1].sum}")
+    0
+}

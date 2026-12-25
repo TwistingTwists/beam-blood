@@ -1,0 +1,26 @@
+namespace failed_send_returns
+
+linear struct Msg { id: u64 }
+
+fn Msg.finish(move m: Msg) -> u64 {
+    let Msg { id } = move m
+    id
+}
+
+fn send(mut queue: Vec<Msg>, move m: Msg) -> Result<(), Msg> {
+    if queue.len_linear() >= 1 { return .Err(move m) }
+    queue.push_linear(move m)
+    .Ok(())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let queue: Vec<Msg> = Vec.new_linear()
+    for id in 1..=2u64 {
+        match move send(mut queue, Msg { id }) {
+            .Ok(_) => std.sys.Stdio.eprintln("sent $id")
+            .Err(m) => std.sys.Stdio.eprintln("refused, got ${Msg.finish(move m)} back")
+        }
+    }
+    queue.drain_with() { move m => { let _ = Msg.finish(move m) } }
+    0
+}

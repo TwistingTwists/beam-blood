@@ -1,0 +1,27 @@
+namespace behaviour_table
+
+/// Every behaviour in the table works on this one state type.
+struct Ctx { total: u64 }
+
+struct Behaviour { run: fn(mut Ctx, u64) -> u64 }
+
+fn add(mut c: Ctx, n: u64) -> u64 {
+    c.total += n
+    c.total
+}
+
+fn triple(mut c: Ctx, n: u64) -> u64 {
+    c.total += n * 2
+    c.total
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let table: Vec<Behaviour> = [Behaviour { run: add }, Behaviour { run: triple }]
+    let c = Ctx { total: 0 }
+    for i in 0..table.len() {
+        let run = table[i].run
+        let r = run(mut c, 5)
+        std.sys.Stdio.eprintln("behaviour $i gives $r")
+    }
+    0
+}

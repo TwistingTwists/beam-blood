@@ -1,0 +1,7 @@
+namespace dlopen_without_ffi
+
+extern service Dl { fn dlopen(@ptr path: [u8], mode: i32) -> u64 = "dlopen" }
+
+pub fn main() -> u8 {
+    provide { Dl } { if Dl.dlopen(b"/usr/lib/libSystem.B.dylib\x00", 2) == 0 { 1 } else { 0 } }
+}

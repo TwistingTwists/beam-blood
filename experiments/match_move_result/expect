@@ -1,0 +1,5 @@
+fact `match move` moves the payload out, unless an arm looks inside another payload
+refused view_escapes 9
+refused view_escapes 12
+exit 0
+> match gives 1, err gives 2, allocations 2 for 2 messages

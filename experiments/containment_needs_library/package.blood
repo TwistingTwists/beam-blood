@@ -1,0 +1,1 @@
+Package { name: "containment_needs_library", ffi: Ffi { symbols: ["lone_*", "blood_last_trap_code"] } }

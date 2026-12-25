@@ -1,0 +1,7 @@
+namespace continuations_private
+
+/// The primitive the compiler itself uses to park a task.
+pub fn main() -> u8 {
+    std.rt.cont_frame_yield(0)
+    0
+}

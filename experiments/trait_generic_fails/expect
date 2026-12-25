@@ -1,0 +1,4 @@
+fact a trait method cannot be generic over what it `fails` with
+refused syntax_error 4
+exit 0
+> rejected at 9

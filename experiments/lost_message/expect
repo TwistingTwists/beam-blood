@@ -1,0 +1,4 @@
+fact a scheduler that takes a message and then stops is refused
+refused linear_not_consumed 15
+exit 0
+> sent 2, handled 1, still queued 1
