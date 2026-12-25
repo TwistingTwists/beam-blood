@@ -1,0 +1,514 @@
+/// Built-in functions between text and other terms.
+namespace vm
+
+priv fn install_text(mut vm: Vm) {
+    let m = "erlang"
+    vm.native(m, "atom_to_list", 1, native_atom_to_list)
+    vm.native(m, "atom_to_binary", 2, native_atom_to_binary)
+    vm.native(m, "list_to_atom", 1, native_list_to_atom)
+    vm.native(m, "list_to_existing_atom", 1, native_list_to_existing_atom)
+    vm.native(m, "binary_to_atom", 2, native_binary_to_atom)
+    vm.native(m, "binary_to_existing_atom", 2, native_binary_to_existing_atom)
+    vm.native(m, "integer_to_list", 1, native_integer_to_list)
+    vm.native(m, "integer_to_list", 2, native_integer_to_list)
+    vm.native(m, "integer_to_binary", 1, native_integer_to_binary)
+    vm.native(m, "integer_to_binary", 2, native_integer_to_binary)
+    vm.native("erts_internal", "list_to_integer", 2, native_list_to_integer)
+    vm.native("erts_internal", "binary_to_integer", 2, native_binary_to_integer)
+    vm.native(m, "float_to_list", 1, native_float_to_list)
+    vm.native(m, "float_to_list", 2, native_float_to_list)
+    vm.native(m, "float_to_binary", 1, native_float_to_binary)
+    vm.native(m, "float_to_binary", 2, native_float_to_binary)
+    vm.native(m, "list_to_float", 1, native_list_to_float)
+    vm.native("string", "list_to_float", 1, native_leading_float)
+    vm.native(m, "binary_to_float", 1, native_binary_to_float)
+    vm.native(m, "pid_to_list", 1, native_pid_to_list)
+    vm.native(m, "list_to_pid", 1, native_list_to_pid)
+    vm.native(m, "list_to_port", 1, native_list_to_port)
+    vm.native(m, "list_to_ref", 1, native_list_to_ref)
+    vm.native(m, "ref_to_list", 1, native_ref_to_list)
+    vm.native(m, "fun_to_list", 1, native_fun_to_list)
+    vm.native("unicode", "characters_to_binary", 2, native_characters_to_binary)
+    vm.native("unicode", "characters_to_list", 2, native_characters_to_list)
+    vm.native("unicode", "bin_is_7bit", 1, native_bin_is_7bit)
+    vm.native("io", "printable_range", 0, native_printable_range)
+    vm.native(m, "display", 1, native_display)
+    vm.native(m, "display_string", 2, native_display_string)
+}
+
+/// The characters of a list as UTF-8. `None` if some item is no character up to `last`.
+priv fn list_text(h: Heap, list: Term, last: u64) -> Option<Vec<u8>> {
+    let text: Vec<u8> = []
+    let t = list
+    while t.is_cons() {
+        let c = h.head(t).as_count()?
+        if c > last || !is_character(c) { return .None }
+        push_character(mut text, c)
+        t = h.tail(t)
+    }
+    if t.is_nil() { .Some(move text) } else { .None }
+}
+
+priv fn push_character(mut text: Vec<u8>, c: u64) {
+    let code = character_code(c, .Utf8)
+    let i = character_bits(c, .Utf8)
+    while i > 0 {
+        i -= 8
+        text.push((code >> i).to_u8())
+    }
+}
+
+/// The characters of valid UTF-8 as a list.
+priv fn character_list(mut h: Heap, text: [u8], tail: Term) -> Term {
+    let done = tail
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        let end = i
+        while i > 0 && text[i] & 0xc0 == 0x80 { i -= 1 }
+        let c = text[i].to_u64()
+        if c >= 0x80 {
+            c &= 0x3f >> (end - i)
+            for k in i + 1..end + 1 { c = c << 6 | text[k].to_u64() & 0x3f }
+        }
+        done = h.cons(count(c), done)
+    }
+    done
+}
+
+/// Latin-1 as UTF-8.
+priv fn from_latin1(bytes: [u8]) -> Vec<u8> {
+    let text: Vec<u8> = []
+    for b in bytes { push_character(mut text, b.to_u64()) }
+    text
+}
+
+/// UTF-8 as Latin-1, if every character has a place there.
+priv fn to_latin1(text: [u8]) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c < 0x80 { bytes.push(c) } else {
+            if c > 0xc3 { return .None }
+            i += 1
+            bytes.push(c << 6 | text[i] & 0x3f)
+        }
+        i += 1
+    }
+    .Some(move bytes)
+}
+
+// ---- atoms
+
+priv fn native_atom_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(character_list(mut p.heap, std.bytes.of_str(core.atoms.name(a.a.as_atom()?)), NIL)) }
+
+priv fn native_atom_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let text = std.bytes.of_str(core.atoms.name(a.a.as_atom()?))
+    if a.b.is(LATIN1) { return .Some(p.heap.binary(to_latin1(text)?)) }
+    if !a.b.is(UTF8) && !a.b.is(UNICODE) { return .None }
+    .Some(p.heap.binary(text))
+}
+
+priv fn make_atom(world: World, mut core: Core, mut p: Process, text: [u8], existing: bool) -> Option<Term> {
+    if characters(text) > MAX_ATOM { return if existing { .None } else { core.fail(atom(SYSTEM_LIMIT)) } }
+    let name = (try std.text.from_utf8_slice(text)).ok()?
+    .Some(atom(if existing { core.atoms.find(name)? } else { core.atoms.intern(name) }))
+}
+
+priv fn native_list_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, list_text(p.heap, a.a, 0x10ffff)?, false) }
+priv fn native_list_to_existing_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, list_text(p.heap, a.a, 0x10ffff)?, true) }
+
+priv fn encoded_text(p: Process, a: Args) -> Option<Vec<u8>> {
+    let bytes = p.heap.binary_bytes(a.a)?
+    if a.b.is(LATIN1) { return .Some(from_latin1(bytes)) }
+    if a.b.is(UTF8) || a.b.is(UNICODE) { .Some(move bytes) } else { .None }
+}
+priv fn native_binary_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(p, a)?, false) }
+priv fn native_binary_to_existing_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(p, a)?, true) }
+
+// ---- integers
+
+/// Digits of an integer, in base 10 if none is given.
+priv fn integer_text(p: Process, t: Term, base: Term) -> Option<Vec<u8>> {
+    if !p.heap.is_integer(t) { return .None }
+    .Some(p.heap.big_value(t).to_digits(as_base(base)?))
+}
+priv fn as_base(t: Term) -> Option<u64> {
+    if is_absent(t) { return .Some(10) }
+    let n = t.as_count()?
+    if n >= 2 && n <= 36 { .Some(n) } else { .None }
+}
+priv fn native_integer_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.string(integer_text(p, a.a, a.b)?, NIL)) }
+priv fn native_integer_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(integer_text(p, a.a, a.b)?)) }
+
+/// For `erlang:binary_to_integer`, which is Erlang around this: the integer, or `badarg` as an answer.
+priv fn native_binary_to_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if p.heap.binary_bytes(a.a) is .Some(bytes) && as_base(a.b) is .Some(base) {
+        if Big.parse(bytes, base) is .Some(n) { return .Some(p.heap.big(n)) }
+        // Too many digits: the Erlang part finds out what is wrong with them.
+        if bytes.len() > MAX_BIG_WORDS * 8 { return .Some(atom(BIG)) }
+    }
+    .Some(atom(BADARG))
+}
+
+/// For `erlang:list_to_integer` and `string:to_integer`: the integer a list starts with and what follows it,
+/// or an atom that says why there is none.
+priv fn native_list_to_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !a.a.is_cons() && !a.a.is_nil() { return .Some(atom(core.atoms.intern("not_a_list"))) }
+    let .Some(base) = as_base(a.b) else { return .Some(atom(BADARG)) }
+    let text: Vec<u8> = []
+    let t = a.a
+    while t.is_cons() {
+        let .Some(c) = p.heap.head(t).as_count() else { break }
+        if c > 127 || !(digit_value(c.to_u8()) < base || text.is_empty() && (c == 43 || c == 45)) { break }
+        text.push(c.to_u8())
+        t = p.heap.tail(t)
+    }
+    if Big.parse(text, base) is .Some(n) {
+        let value = p.heap.big(n)
+        return .Some(p.heap.tuple([value, t]))
+    }
+    .Some(atom(if text.len() > MAX_BIG_WORDS * 8 { BIG } else { core.atoms.intern("no_integer") }))
+}
+
+// ---- floats
+
+/// The text of a float as the options ask for it.
+/// What fits into the buffer the BEAM uses.
+priv const LONGEST_FLOAT: u64 = 255
+
+priv fn float_text(world: World, mut core: Core, mut p: Process, t: Term, options: Term) -> Option<Vec<u8>> {
+    if !p.heap.is_float(t) { return .None }
+    let x = p.heap.float_value(t)
+    let decimals: Option<u64> = .None
+    let digits: u64 = 20
+    let compact = false
+    let short = false
+    for o in p.heap.items(or_nil(options))? {
+        if o.is(COMPACT) { compact = true } else if o.is(SHORT) { short = true } else {
+            if !p.heap.is_tuple(o) || p.heap.size(o) != 2 { return .None }
+            let n = p.heap.field(o, 1).as_count()?
+            if p.heap.field(o, 0).is(DECIMALS) {
+                if n > 253 { return .None }
+                decimals = .Some(n)
+                short = false
+            } else if p.heap.field(o, 0).is(SCIENTIFIC) {
+                if n > 249 { return .None }
+                digits = n
+                decimals = .None
+                short = false
+            } else { return .None }
+        }
+    }
+    if short { return .Some(shortest(x)) }
+    if decimals is .Some(n) {
+        let text = fixed(x, n)
+        if text.len() > LONGEST_FLOAT { return .None }
+        return .Some(if compact { compacted(move text) } else { move text })
+    }
+    let text = scientific(x, digits)
+    if text.len() > LONGEST_FLOAT { .None } else { .Some(move text) }
+}
+priv fn native_float_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.string(float_text(world, mut core, mut p, a.a, a.b)?, NIL)) }
+priv fn native_float_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(float_text(world, mut core, mut p, a.a, a.b)?)) }
+
+/// For `string:to_float`: the float a list starts with, with a dot or a comma in it, and what follows it.
+priv fn native_leading_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !a.a.is_cons() && !a.a.is_nil() {
+        let why = atom(core.atoms.intern("not_a_list"))
+        return .Some(p.heap.tuple([atom(ERROR), why]))
+    }
+    let text: Vec<u8> = []
+    let t = a.a
+    if next_character(p.heap, t) == 43 || next_character(p.heap, t) == 45 { t = take_character(p.heap, t, mut text) }
+    t = take_digits(p.heap, t, mut text)
+    if next_character(p.heap, t) == 44 || next_character(p.heap, t) == 46 {
+        t = p.heap.tail(t)
+        text.push(46)
+        t = take_digits(p.heap, t, mut text)
+        // What looks like an exponent is none without digits.
+        if next_character(p.heap, t) == 69 || next_character(p.heap, t) == 101 {
+            let have = text.len()
+            let e = take_character(p.heap, t, mut text)
+            if next_character(p.heap, e) == 43 || next_character(p.heap, e) == 45 { e = take_character(p.heap, e, mut text) }
+            let digits = text.len()
+            e = take_digits(p.heap, e, mut text)
+            if text.len() > digits { t = e } else { text.truncate(have) }
+        }
+    }
+    let .Some(x) = parse_float(text) else {
+        let why = atom(core.atoms.intern("no_float"))
+        return .Some(p.heap.tuple([atom(ERROR), why]))
+    }
+    let value = p.heap.float(x)
+    .Some(p.heap.tuple([value, t]))
+}
+
+/// The first number of a list. 0 if there is none.
+priv fn next_character(h: Heap, t: Term) -> u64 { if t.is_cons() { h.head(t).as_count() ?? 0 } else { 0 } }
+
+priv fn take_character(h: Heap, t: Term, mut text: Vec<u8>) -> Term {
+    text.push(next_character(h, t).to_u8())
+    h.tail(t)
+}
+
+priv fn take_digits(h: Heap, t: Term, mut text: Vec<u8>) -> Term {
+    let rest = t
+    while next_character(h, rest) >= 48 && next_character(h, rest) <= 57 { rest = take_character(h, rest, mut text) }
+    rest
+}
+
+priv fn native_list_to_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(parse_float(list_text(p.heap, a.a, 127)?)?)) }
+priv fn native_binary_to_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(parse_float(p.heap.binary_bytes(a.a)?)?)) }
+
+// ---- names of things
+
+priv fn native_pid_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_PID) { return .None }
+    .Some(p.heap.string(address_text(core, p.heap, a.a), NIL))
+}
+
+/// The numbers in a text such as `<0.80.0>`, between `start` and `>`. The first has to be 0, for this node.
+priv fn numbers_in(h: Heap, t: Term, start: str) -> Option<Vec<u64>> {
+    let text = list_text(h, t, 127)?
+    let n = start.len()
+    if text.len() < n + 2 || text[0..n].to_vec() != std.bytes.of_str(start) || text[text.len() - 1] != 62 { return .None }
+    let all: Vec<u64> = []
+    let current: u64 = 0
+    let digits: u64 = 0
+    for c in text[n..] {
+        if c >= 48 && c <= 57 && digits < 19 {
+            current = current * 10 + (c - 48).to_u64()
+            digits += 1
+        } else if (c == 46 || c == 62) && digits > 0 {
+            all.push(current)
+            current = 0
+            digits = 0
+        } else { return .None }
+    }
+    if all[0] != 0 { return .None }
+    let _ = all.try_remove(0)
+    .Some(move all)
+}
+priv fn native_list_to_pid(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = numbers_in(p.heap, a.a, "<")?
+    if n.len() != 2 || n[0] > 0xffff_ffff || n[1] > 0xffff_ffff { return .None }
+    .Some(addressed(core, mut p.heap, KIND_PID, n[1] << 32 | n[0], core.atoms.node, core.atoms.creation))
+}
+priv fn native_list_to_port(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = numbers_in(p.heap, a.a, "#Port<")?
+    if n.len() != 1 { return .None }
+    .Some(addressed(core, mut p.heap, KIND_PORT, n[0], core.atoms.node, core.atoms.creation))
+}
+priv fn native_list_to_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = numbers_in(p.heap, a.a, "#Ref<")?
+    if n.is_empty() || n.len() > 5 { return .None }
+    for x in n { if x > 0xffff_ffff { return .None } }
+    n.reverse()
+    referenced(core, mut p.heap, move n, core.atoms.node, core.atoms.creation)
+}
+priv fn native_ref_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
+    .Some(p.heap.string(reference_text(core, p.heap, a.a), NIL))
+}
+priv fn native_fun_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_fun(a.a) { return .None }
+    .Some(p.heap.string(fun_text(world, core, p.heap, a.a), NIL))
+}
+
+// ---- Unicode
+
+/// How reading characters ended.
+priv enum CharactersRead { All, Bad(Term), Partial(Term), NotData }
+
+/// Reads nested lists of characters and binaries into `out`, as UTF-8.
+///
+/// A character may be cut in two at the end of a binary and go on in the next. What could not be read comes
+/// back as the BEAM gives it: the rest of the binary or list where it stopped, inside what was left of the
+/// lists around it. If there was the start of a character before that, a list of the start and this rest.
+/// The bytes of a start are only looked at once there are as many as the first one announces, or no more to come.
+priv fn read_characters(mut h: Heap, data: Term, latin1: bool, mut out: Vec<u8>) -> CharactersRead {
+    let todo: Vec<Term> = []
+    let t = data
+    // The start of a character.
+    let cut: Vec<u8> = []
+    loop {
+        if t.is_cons() {
+            let x = h.head(t)
+            if x.is_small() || h.is_big(x) {
+                if !cut.is_empty() { return bad_rest(mut h, cut, t, todo) }
+                let c = x.as_count() ?? 0x110000
+                if !is_character(c) || latin1 && c > 255 { return bad_rest(mut h, cut, t, todo) }
+                push_character(mut out, c)
+                t = h.tail(t)
+            } else {
+                if !x.is_cons() && !x.is_nil() && !h.is_binary(x) { return .NotData }
+                todo.push(h.tail(t))
+                t = x
+            }
+            continue
+        }
+        if h.is_binary(t) {
+            let bytes = h.span_bytes(h.span(t))
+            if latin1 { out.push_bytes(from_latin1(bytes)) } else {
+                let from: u64 = 0
+                if !cut.is_empty() {
+                    let missing = announced(cut[0]) - cut.len()
+                    from = std.num.min(missing, bytes.len())
+                    let whole = cut.clone()
+                    whole.push_bytes(bytes[0..from])
+                    if from == missing {
+                        if valid_prefix(whole).0 != whole.len() { return bad_rest(mut h, cut, t, todo) }
+                        out.push_bytes(whole)
+                        whole.clear()
+                    }
+                    cut = move whole
+                }
+                let (n, partial) = valid_prefix(bytes[from..])
+                let good = from + n
+                out.push_bytes(bytes[from..good])
+                if partial { cut = bytes[good..].to_vec() } else if good < bytes.len() {
+                    let s = h.span(t)
+                    let rest = h.view_bits(Span { chunk: s.chunk, first: s.first + 8 * good, bits: s.bits - 8 * good })
+                    return bad_rest(mut h, cut, rest, todo)
+                }
+            }
+        } else if !t.is_nil() { return .NotData }
+        let .Some(next) = todo.try_pop() else {
+            if cut.is_empty() { return .All }
+            let start = h.binary(cut)
+            return if could_go_on(cut) { .Partial(start) } else { .Bad(start) }
+        }
+        t = next
+        if !t.is_cons() && !t.is_nil() && !h.is_binary(t) { return .NotData }
+    }
+}
+
+/// Reading stops at `t`. What is behind it has to be data all the same, up to a number that is far too large.
+priv fn bad_rest(mut h: Heap, cut: Vec<u8>, t: Term, tails: Vec<Term>) -> CharactersRead {
+    if !is_data(h, t, tails.clone()) { return .NotData }
+    let rest = around(mut h, t, tails)
+    if cut.is_empty() { return .Bad(rest) }
+    let start = h.binary(cut)
+    .Bad(h.list([start, rest], NIL))
+}
+
+priv fn is_data(h: Heap, term: Term, move tails: Vec<Term>) -> bool {
+    let t = term
+    loop {
+        if t.is_cons() {
+            let x = h.head(t)
+            if h.is_big(x) { return true }
+            if !x.is_small() {
+                tails.push(h.tail(t))
+                t = x
+                continue
+            }
+            t = h.tail(t)
+            continue
+        }
+        if !t.is_nil() && !h.is_binary(t) { return false }
+        let .Some(next) = tails.try_pop() else { return true }
+        t = next
+    }
+}
+
+/// `t` and the tails of the lists it was in.
+priv fn around(mut h: Heap, t: Term, tails: Vec<Term>) -> Term {
+    let whole = t
+    let i = tails.len()
+    while i > 0 {
+        i -= 1
+        whole = h.cons(whole, tails[i])
+    }
+    whole
+}
+
+/// How many bytes a character has that begins with this one.
+priv fn announced(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 } }
+
+/// Whether the start of a character is one as far as its bytes go. As on the BEAM, that is only about which byte may follow which.
+priv fn could_go_on(start: [u8]) -> bool {
+    for i in 1..start.len() { if start[i] & 0xc0 != 0x80 { return false } }
+    true
+}
+
+/// How many bytes are valid UTF-8, and whether after them comes a character that has too few bytes, whatever they are.
+priv fn valid_prefix(bytes: [u8]) -> (u64, bool) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i].to_u64()
+        if c < 0x80 {
+            i += 1
+            continue
+        }
+        if c < 0xc0 || c >= 0xf8 { return (i, false) }
+        if i + announced(bytes[i]) > bytes.len() { return (i, true) }
+        let more: u64 = if c >= 0xc2 && c <= 0xdf { 1 } else if c & 0xf0 == 0xe0 { 2 } else if c >= 0xf0 && c <= 0xf4 { 3 } else { return (i, false) }
+        let code = c & (0x3f >> more)
+        for k in 1..more + 1 {
+            let b = bytes[i + k].to_u64()
+            if b & 0xc0 != 0x80 { return (i, false) }
+            code = code << 6 | b & 0x3f
+            // The second byte already tells whether the number can be a character.
+            if k == 1 && (more == 2 && (code < 0x20 || code >= 0x360 && code < 0x380) || more == 3 && (code < 0x10 || code > 0x10f)) { return (i, false) }
+        }
+        i += more + 1
+    }
+    (i, false)
+}
+
+/// What the BEAM answers unless it is started with `+pc unicode`.
+priv fn native_printable_range(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(LATIN1)) }
+
+/// Encodings other than Latin-1 and UTF-8 are left to the Erlang part of the module, as on the BEAM.
+priv fn characters_of(world: World, mut core: Core, mut p: Process, a: Args, as_list: bool) -> Option<Term> {
+    let latin1 = a.b.is(LATIN1)
+    if !latin1 && !a.b.is(UNICODE) && !a.b.is(UTF8) {
+        let module = core.atoms.intern("unicode")
+        let function = core.atoms.intern(if as_list { "characters_to_list_int" } else { "characters_to_binary_int" })
+        core.failure.go = .Some(world.named(module, function, 2))
+        return .None
+    }
+    let text: Vec<u8> = []
+    let end = read_characters(mut p.heap, a.a, latin1, mut text)
+    let done = if as_list { character_list(mut p.heap, text, NIL) } else { p.heap.binary(text) }
+    .Some(match end {
+        .All => done
+        .Bad(rest) => p.heap.tuple([atom(ERROR), done, rest])
+        .Partial(rest) => p.heap.tuple([atom(INCOMPLETE), done, rest])
+        .NotData => return .None
+    })
+}
+priv fn native_characters_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    // A list of one binary is taken for the binary.
+    if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { a.a = p.heap.head(a.a) }
+    if !a.a.is_cons() && !a.a.is_nil() && !p.heap.is_binary(a.a) { return .None }
+    characters_of(world, mut core, mut p, a, false)
+}
+priv fn native_characters_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !a.a.is_cons() && !a.a.is_nil() && !p.heap.is_binary(a.a) { return .None }
+    characters_of(world, mut core, mut p, a, true)
+}
+priv fn native_bin_is_7bit(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(bytes) = p.heap.binary_bytes(a.a) else { return .Some(truth(false)) }
+    for b in bytes { if b >= 128 { return .Some(truth(false)) } }
+    .Some(truth(true))
+}
+
+// ---- output
+
+priv fn native_display(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let text = show(world, core, p.heap, a.a, true)
+    core.output.push_bytes(text)
+    core.output.push(10)
+    .Some(truth(true))
+}
+priv fn native_display_string(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let stream = core.atoms.name(a.a.as_atom()?)
+    if stream != "stdin" && stream != "stdout" && stream != "stderr" { return .None }
+    let text = if p.heap.binary_bytes(a.b) is .Some(bytes) { move bytes } else { list_text(p.heap, a.b, 0x10ffff)? }
+    if stream == "stderr" { core.log.push_bytes(text) } else { core.output.push_bytes(text) }
+    .Some(truth(true))
+}

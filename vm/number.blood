@@ -1,0 +1,177 @@
+/// Arithmetic on terms. Small integers become large ones and back without the program noticing.
+namespace vm
+
+/// A number out of a term, for the operations that have no fast path.
+priv enum Number { Whole(Big), Float(f64) }
+
+/// The value of a large integer.
+fn Heap.big_value(h: Heap, t: Term) -> Big {
+    if t.is_small() { return Big.from_i64(t.small_value()) }
+    let words: Vec<u64> = Vec.with_capacity(h.size(t))
+    for i in 0..h.size(t) { words.push(h.word(t, i + 1)) }
+    Big { negative: h.kind(t) == KIND_NEGATIVE, words: move words }
+}
+
+/// The integer, as a small one if it fits.
+fn Heap.big(mut h: Heap, b: Big) -> Term {
+    if b.as_i64() is .Some(n) && fits(n) { return small(n) }
+    let t = h.begin(if b.negative { KIND_NEGATIVE } else { KIND_POSITIVE }, b.words.len())
+    for w in b.words { h.own.words.push(w) }
+    t
+}
+
+fn Heap.number(h: Heap, t: Term) -> Option<Number> {
+    if h.is_integer(t) { .Some(.Whole(h.big_value(t))) } else if h.is_float(t) { .Some(.Float(h.float_value(t))) } else { .None }
+}
+
+/// An integer that fits in 64 bits.
+fn Heap.as_i64(h: Heap, t: Term) -> Option<i64> {
+    if t.is_small() { .Some(t.small_value()) } else if h.is_big(t) { h.big_value(t).as_i64() } else { .None }
+}
+
+/// A number as a double. `None` if it is none or too large.
+fn Heap.as_float(h: Heap, t: Term) -> Option<f64> {
+    if t.is_small() { return .Some(t.small_value().to_f64()) }
+    if h.is_float(t) { return .Some(h.float_value(t)) }
+    if h.is_big(t) { h.big_value(t).to_float() } else { .None }
+}
+
+/// Why an operation on numbers has no answer.
+@derive(Copy, Eq)
+priv enum Trouble { Badarith, SystemLimit }
+
+@derive(Copy)
+priv enum Arithmetic { Add, Subtract, Multiply }
+
+priv fn arithmetic(mut h: Heap, op: Arithmetic, a: Term, b: Term) -> Result<Term, Trouble> {
+    if a.is_small() && b.is_small() {
+        let x = a.small_value()
+        let y = b.small_value()
+        // The sum of two 60-bit numbers always fits in 64 bits.
+        match op {
+            .Add => return .Ok(h.integer(x + y))
+            .Subtract => return .Ok(h.integer(x - y))
+            .Multiply => if (try x.checked_mul(y)) is .Ok(n) { return .Ok(h.integer(n)) }
+        }
+    }
+    let .Some(x) = h.number(a) else { return .Err(.Badarith) }
+    let .Some(y) = h.number(b) else { return .Err(.Badarith) }
+    if x is .Whole(m) && y is .Whole(n) {
+        let r = match op { .Add => m.add(n), .Subtract => m.add(n.clone().negate()), .Multiply => m.multiply(n) }
+        return whole(mut h, r)
+    }
+    let .Some(p) = h.as_float(a) else { return .Err(.Badarith) }
+    let .Some(q) = h.as_float(b) else { return .Err(.Badarith) }
+    finite(mut h, match op { .Add => p + q, .Subtract => p - q, .Multiply => p * q })
+}
+
+priv fn whole(mut h: Heap, b: Big) -> Result<Term, Trouble> { if b.words.len() > MAX_BIG_WORDS { .Err(.SystemLimit) } else { .Ok(h.big(b)) } }
+
+/// Erlang has no infinities: a result out of range is an error.
+priv fn finite(mut h: Heap, x: f64) -> Result<Term, Trouble> { if x.is_finite() { .Ok(h.float(x)) } else { .Err(.Badarith) } }
+
+/// `a / b`, always a float.
+priv fn quotient(mut h: Heap, a: Term, b: Term) -> Result<Term, Trouble> {
+    let .Some(p) = h.as_float(a) else { return .Err(.Badarith) }
+    let .Some(q) = h.as_float(b) else { return .Err(.Badarith) }
+    if q == 0.0 { return .Err(.Badarith) }
+    finite(mut h, p / q)
+}
+
+/// What an operation on two small numbers gives, if that is small as well. All of them are the words of terms, which are
+/// the numbers times 16.
+@inline
+priv fn on_small(what: WholeOp, a: u64, b: u64) -> Option<u64> {
+    let x = a.to_i64()
+    let y = b.to_i64()
+    match what {
+        .Rest => if y == 0 { .None } else { .Some((x % y).to_u64()) }
+        .Quotient => {
+            if y == 0 { return .None }
+            let q = x / y
+            if fits(q) { .Some(q.to_u64() << 4) } else { .None }
+        }
+        .And => .Some(a & b)
+        .Or => .Some(a | b)
+        .Xor => .Some(a ^ b)
+        .Right => if b < 60 << 4 { .Some((x >> (b >> 4).to_i64()).to_u64() & ~15) } else { .None }
+        .Left => {
+            if b >= 60 << 4 { return .None }
+            let z = a << (b >> 4)
+            if z.to_i64() >> (b >> 4).to_i64() == x { .Some(z) } else { .None }
+        }
+        .Multiply => if (try (x >> 4).checked_mul(y)) is .Ok(z) { .Some(z.to_u64()) } else { .None }
+    }
+}
+
+/// `a div b`, or `a rem b`.
+priv fn division(mut h: Heap, a: Term, b: Term, rest: bool) -> Result<Term, Trouble> {
+    if a.is_small() && b.is_small() {
+        let y = b.small_value()
+        if y == 0 { return .Err(.Badarith) }
+        return .Ok(h.integer(if rest { a.small_value() % y } else { a.small_value() / y }))
+    }
+    if !h.is_integer(a) || !h.is_integer(b) || b.word == small(0).word { return .Err(.Badarith) }
+    let (q, r) = h.big_value(a).divide(h.big_value(b))
+    .Ok(h.big(if rest { r } else { q }))
+}
+
+priv fn bitwise(mut h: Heap, a: Term, b: Term, op: Bitwise) -> Result<Term, Trouble> {
+    if a.is_small() && b.is_small() {
+        let x = a.small_value()
+        let y = b.small_value()
+        return .Ok(small(match op { .And => x & y, .Or => x | y, .Xor => x ^ y }))
+    }
+    if !h.is_integer(a) || !h.is_integer(b) { return .Err(.Badarith) }
+    .Ok(h.big(h.big_value(a).bitwise(h.big_value(b), op)))
+}
+
+/// `a bsl by`; a negative distance shifts right.
+priv fn shift(mut h: Heap, a: Term, by: Term, right: bool) -> Result<Term, Trouble> {
+    if !h.is_integer(a) || !h.is_integer(by) { return .Err(.Badarith) }
+    let zero = a.word == small(0).word
+    let negative = if a.is_small() { a.small_value() < 0 } else { h.kind(a) == KIND_NEGATIVE }
+    if by.is_small() {
+        let n = if right { -by.small_value() } else { by.small_value() }
+        if n <= 0 {
+            let distance = n.unsigned_abs()
+            if a.is_small() { return .Ok(small(a.small_value() >> std.num.min(distance, 63).to_i64())) }
+            return .Ok(h.big(h.big_value(a).shift_right(distance)))
+        }
+        if zero { return .Ok(a) }
+        if n.to_u64() > MAX_BIG_WORDS * 64 { return .Err(.SystemLimit) }
+        return whole(mut h, h.big_value(a).shift_left(n.to_u64()))
+    }
+    // A distance beyond 60 bits.
+    let leftwards = (h.kind(by) == KIND_NEGATIVE) == right
+    if zero || leftwards { if zero { .Ok(a) } else { .Err(.SystemLimit) } } else { .Ok(small(if negative { -1 } else { 0 })) }
+}
+
+priv fn negated(mut h: Heap, a: Term) -> Result<Term, Trouble> {
+    if a.is_small() { return .Ok(h.integer(-a.small_value())) }
+    if h.is_float(a) { return .Ok(h.float(-h.float_value(a))) }
+    if !h.is_big(a) { return .Err(.Badarith) }
+    .Ok(h.big(h.big_value(a).negate()))
+}
+
+/// Integer against float without rounding the integer: `9007199254740993` is not `9007199254740992.0`.
+priv fn compare_whole_float(b: Big, x: f64) -> std.Ordering {
+    let order = b.compare(Big.from_float(x))
+    if !(order is .Equal) { return order }
+    // The same integer part: what is behind the point decides.
+    let rest = x - x.trunc()
+    if rest > 0.0 { .Less } else if rest < 0.0 { .Greater } else { .Equal }
+}
+
+priv fn compare_floats(x: f64, y: f64) -> std.Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+
+/// Order of two numbers by value.
+fn Heap.compare_numbers(h: Heap, a: Term, b: Term) -> std.Ordering {
+    if a.is_small() && b.is_small() { return a.small_value().cmp(b.small_value()) }
+    let fa = h.is_float(a)
+    let fb = h.is_float(b)
+    if fa && fb { return compare_floats(h.float_value(a), h.float_value(b)) }
+    if fb { return compare_whole_float(h.big_value(a), h.float_value(b)) }
+    if fa { return compare_whole_float(h.big_value(b), h.float_value(a)).reverse() }
+    h.big_value(a).compare(h.big_value(b))
+}

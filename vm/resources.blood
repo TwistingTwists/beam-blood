@@ -1,0 +1,94 @@
+/// Things that live as long as a reference to them: open files, counters, prepared modules, what a native library made.
+///
+/// A program sees a reference. It leads to an entry of [[Blobs]], as a chunk of a long binary does, so it is counted wherever it
+/// goes: in heaps, in messages, in tables. When the last one is gone the entry is put aside in [[Owned.ended]], and whoever owns
+/// that kind of thing ends it there.
+namespace vm
+
+/// What an entry of [[Blobs]] is for. An ordinary binary is none of them.
+priv const ORDINARY: u32 = 0
+/// Counters of 64 bits.
+priv const COUNTERS: u32 = 1
+/// Bytes to add at one end and take from the other.
+priv const BUFFER: u32 = 2
+/// The number of a file the host has open.
+pub const OPEN_FILE: u32 = 3
+/// The number of a module that waits in [[Core.prepared]].
+priv const PREPARED: u32 = 4
+/// The terminal.
+priv const TERMINAL: u32 = 5
+/// A match specification that has been read.
+priv const SPECIFICATION: u32 = 6
+/// A regular expression.
+priv const EXPRESSION: u32 = 7
+/// A stream of compressed data: its number in [[Core.codecs]].
+priv const CODEC: u32 = 8
+/// Memory of a native library: its address.
+priv const MEMORY: u32 = 9
+/// A binary for which such memory is needed.
+priv const MEMORY_BYTES: u32 = 10
+
+/// Something that nothing leads to any more.
+pub struct Ended { pub kind: u32, pub bytes: Vec<u8> }
+
+/// A reference to something new.
+fn Heap.resource(mut h: Heap, number: u64, kind: u32, move bytes: Vec<u8>) -> Term {
+    let i = h.blobs.add(move bytes)
+    h.blobs.all[i.to_u64()].kind = kind
+    h.blobs.all[i.to_u64()].owner = number
+    h.blobs.expect()
+    let _ = h.blobs.more[0].numbers.insert(number, i)
+    h.to_resource(number, i)
+}
+/// Another reference to it.
+fn Heap.to_resource(mut h: Heap, number: u64, i: u32) -> Term {
+    let t = h.begin(KIND_REFERENCE, 2)
+    h.own.words.push(number)
+    h.own.words.push(OUTSIDE | i.to_u64())
+    h.hold(i)
+    t
+}
+
+/// Whether a reference leads to an entry of [[Blobs]], from its header and its last word.
+@inline
+priv fn leads_out(header_word: u64, last: u64) -> bool { header_word == header(KIND_REFERENCE, 2) && last & OUTSIDE != 0 }
+
+/// Where in [[Blobs]] the thing is, if the term leads to one of this kind.
+fn Heap.as_resource(h: Heap, t: Term, kind: u32) -> Option<u64> {
+    if !h.is_kind(t, KIND_REFERENCE) || h.size(t) != 2 || h.word(t, 2) & OUTSIDE == 0 { return .None }
+    let i = h.word(t, 2) & ~OUTSIDE
+    if h.blobs.all[i].kind == kind { .Some(i) } else { .None }
+}
+
+/// The number that a resource consists of.
+fn Heap.resource_number(h: Heap, t: Term, kind: u32) -> Option<u64> { .Some(std.bytes.load_u64_le(h.blobs.all[h.as_resource(t, kind)?].bytes, 0)) }
+
+/// Ends what nothing leads to any more. The host calls this after each round.
+pub fn Vm.end_resources(mut vm: Vm) {
+    if !vm.core.blobs.has_ended() { return }
+    let all = std.mem.replace(mut vm.core.blobs.more[0].ended, [])
+    for e in move all {
+        let number = if e.bytes.len() >= 8 { std.bytes.load_u64_le(e.bytes, 0) } else { 0 }
+        match e.kind {
+            OPEN_FILE => {
+                for f in vm.core.files { if f.number == number { vm.core.requests.push(Request { from: pid_of(f.owner), what: .Disk { number: 0, work: .Close { file: f.file } } }) } }
+                vm.core.files.retain() { f => f.number != number }
+            }
+            CODEC => {
+                let blobs = std.mem.replace(mut vm.core.blobs, Blobs.new())
+                end_codec(mut vm.core, mut blobs, number)
+                vm.core.blobs = move blobs
+            }
+            EXPRESSION => forget_pattern(mut vm.core.patterns, number)
+            MEMORY | MEMORY_BYTES => let_go(mut vm.core, e)
+            _ => { }
+        }
+    }
+}
+
+/// A resource that is only a number.
+fn Heap.numbered(mut h: Heap, number: u64, kind: u32, value: u64) -> Term {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(value)
+    h.resource(number, kind, move bytes)
+}

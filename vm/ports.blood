@@ -1,0 +1,500 @@
+/// The two kinds of process that run no code of a program: ports and the console.
+///
+/// They are processes like any other, so signals, links and monitors need to know nothing of them. All that differs
+/// is the instruction they execute. What a port does is in `drivers.blood`, for each has a driver: one that somebody has loaded, or one of
+/// the two that are always there, for programs of the operating system and for files that are open already.
+namespace vm
+
+priv fn install_ports(mut vm: Vm) {
+    let m = "erts_internal"
+    vm.act(m, "open_port", 2, act_open_port)
+    vm.act(m, "port_command", 3, act_port_command)
+    vm.act(m, "port_control", 3, act_port_control)
+    vm.act(m, "port_call", 3, act_port_call)
+    vm.act(m, "port_close", 1, act_port_close)
+    vm.act(m, "port_connect", 2, act_port_connect)
+    vm.act(m, "port_info", 1, act_port_info)
+    vm.act(m, "port_info", 2, act_port_info)
+    vm.native("erlang", "port_set_data", 2, native_port_set_data)
+    vm.native("erlang", "port_get_data", 1, native_port_get_data)
+    vm.native("erlang", "port_to_list", 1, native_port_to_list)
+}
+
+// ---- opening ports
+
+/// What the second argument of `open_port/2` says.
+priv struct PortSettings {
+    /// The sum of those of the next ones that are wanted, and how long a line can be.
+    flags: u64, line: u64,
+    /// The same of what only programs and open files need, and how many bytes the length of a packet has.
+    way: u64, packet: u64,
+    arguments: Option<Vec<Vec<u8>>>, first_argument: Option<Vec<u8>>, directory: Option<Term>,
+    /// Environment variables that are different for the program, or that it does not have.
+    variables: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    parallel: bool,
+    /// How many bytes may be on their way to it, see [[Front]]. The other is for what a program has not read yet.
+    limits: Option<(u64, u64)>, own_limits: Option<(u64, u64)>,
+}
+priv const AS_BINARY: u64 = 1
+priv const IN_LINES: u64 = 2
+priv const WITH_END: u64 = 4
+// The same numbers are in vm/nif/programs.c.
+priv const READS: u64 = 1
+priv const WRITES: u64 = 2
+priv const ERRORS_TOO: u64 = 4
+priv const OTHER_FILES: u64 = 8
+priv const ASKS_STATUS: u64 = 16
+priv const BY_SHELL: u64 = 32
+
+/// What a port knows about itself, in [[Process.kept]]: its name, and until it starts what [[port_options]] made.
+priv const PORT_NAME: u64 = 1
+priv const PORT_OPTIONS: u64 = 2
+
+/// `None` if there is anything wrong with them.
+priv fn port_settings(core: Core, h: Heap, list: Term) -> Option<PortSettings> {
+    let s = PortSettings { flags: 0, line: 0, way: 0, packet: 0, arguments: .None, first_argument: .None, directory: .None, variables: [], parallel: false, limits: .None, own_limits: .None }
+    for o in h.items(list)? {
+        if o.as_atom() is .Some(x) {
+            match core.atoms.name(x) {
+                "use_stdio" => s.way = s.way & ~OTHER_FILES
+                "nouse_stdio" => s.way = s.way | OTHER_FILES
+                "stderr_to_stdout" => s.way = s.way | ERRORS_TOO
+                "stream" => s.packet = 0
+                "line" => s.line = 512
+                "binary" => s.flags = s.flags | AS_BINARY
+                "eof" => s.flags = s.flags | WITH_END
+                "exit_status" => s.way = s.way | ASKS_STATUS
+                "in" => s.way = s.way | READS
+                "out" => s.way = s.way | WRITES
+                "hide" | "overlapped_io" => {}
+                _ => return .None
+            }
+            continue
+        }
+        if !h.is_tuple(o) || h.size(o) != 2 { return .None }
+        let value = h.field(o, 1)
+        match core.atoms.name(h.field(o, 0).as_atom()?) {
+            "packet" => {
+                s.packet = value.as_count()?
+                if s.packet != 1 && s.packet != 2 && s.packet != 4 { return .None }
+            }
+            "line" => {
+                s.line = value.as_count()?
+                if s.line == 0 { return .None }
+            }
+            // The last one counts.
+            "env" => {
+                s.variables = []
+                for v in h.items(value)? {
+                    if !h.is_tuple(v) || h.size(v) != 2 { return .None }
+                    let name = variable_part(h, h.field(v, 0))?
+                    if name.contains(61) { return .None }
+                    let to = h.field(v, 1)
+                    let new: Option<Vec<u8>> = if to.is(FALSE) || to.is_nil() { .None } else { .Some(variable_part(h, to)?) }
+                    s.variables.push((move name, move new))
+                }
+            }
+            "args" => {
+                let all: Vec<Vec<u8>> = []
+                for i in h.items(value)? { all.push(argument(core, h, i)?) }
+                s.arguments = .Some(move all)
+            }
+            "arg0" => s.first_argument = .Some(argument(core, h, value)?)
+            "cd" => s.directory = .Some(value)
+            "parallelism" => s.parallel = as_truth(value)?
+            "busy_limits_port" => s.own_limits = .Some(limits_of(core, h, value)?)
+            "busy_limits_msgq" => s.limits = .Some(limits_of(core, h, value)?)
+            _ => return .None
+        }
+    }
+    if s.line > 0 { s.flags = s.flags | IN_LINES }
+    if s.way & (READS | WRITES) == 0 { s.way = s.way | READS | WRITES }
+    if s.packet > 0 && s.line > 0 || s.way & ERRORS_TOO != 0 && s.way & OTHER_FILES != 0 { return .None }
+    // Whoever gives the first argument gives them all.
+    if s.first_argument is .Some(_) && s.arguments is .None { s.arguments = .Some([]) }
+    .Some(move s)
+}
+/// `{Low, High}`, or no limits at all.
+priv fn limits_of(core: Core, h: Heap, t: Term) -> Option<(u64, u64)> {
+    if core.atoms.name(t.as_atom() ?? UNDEFINED) == "disabled" { return .Some((0, std.u64.MAX)) }
+    if !h.is_tuple(t) || h.size(t) != 2 { return .None }
+    let low = h.field(t, 0).as_count()?
+    let high = h.field(t, 1).as_count()?
+    if low == 0 || high == 0 { .None } else { .Some((std.num.min(low, high), high)) }
+}
+
+/// A name for the operating system: a string, a binary or an atom, without zeros and not empty.
+priv fn file_text(core: Core, h: Heap, t: Term) -> Option<Vec<u8>> {
+    let bytes = if t.as_atom() is .Some(a) { std.bytes.of_str(core.atoms.name(a)) } else { bytes_in(h, t)? }
+    if bytes.is_empty() || bytes.contains(0) { .None } else { .Some(move bytes) }
+}
+/// The name or the value of a variable: characters in lists.
+priv fn variable_part(h: Heap, t: Term) -> Option<Vec<u8>> {
+    if !t.is_cons() && !t.is_nil() { return .None }
+    let text: Vec<u8> = []
+    let todo: Vec<Term> = [t]
+    while todo.try_pop() is .Some(t) {
+        if t.is_cons() {
+            let rest = h.tail(t)
+            if !rest.is_cons() && !rest.is_nil() { return .None }
+            todo.push(rest)
+            todo.push(h.head(t))
+        } else if !t.is_nil() {
+            let c = t.as_count()?
+            if c == 0 || !is_character(c) { return .None }
+            push_character(mut text, c)
+        }
+    }
+    .Some(move text)
+}
+/// An argument of a program: a string, a binary or an atom, which may be empty.
+priv fn argument(core: Core, h: Heap, t: Term) -> Option<Vec<u8>> {
+    let bytes = if t.as_atom() is .Some(a) { std.bytes.of_str(core.atoms.name(a)) } else { bytes_in(h, t)? }
+    if bytes.contains(0) { .None } else { .Some(move bytes) }
+}
+priv fn bytes_in(h: Heap, t: Term) -> Option<Vec<u8>> { if h.is_binary(t) { h.binary_bytes(t) } else { list_text(h, t, 0x10_ffff) } }
+/// A string or a binary as text.
+priv fn text_of(h: Heap, t: Term) -> Option<str> { (try std.text.from_utf8_slice(bytes_in(h, t)?)).ok() }
+
+/// Opens a port. The answer is a reference with which the port or what is wrong comes as a message, or an atom that says what is wrong.
+priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(s) = port_settings(core, p.heap, a.b) else { return .Some(atom(BADOPT)) }
+    if !p.heap.is_tuple(a.a) || p.heap.size(a.a) == 0 { return .Some(atom(BADARG)) }
+    let kind = core.atoms.name(p.heap.field(a.a, 0).as_atom() ?? UNDEFINED).clone()
+    let direct = kind == "spawn_executable"
+    let of_files = kind == "fd"
+    let (from, to): (i64, i64) = (0, 0)
+    let name: Vec<u8> = []
+    if of_files {
+        if p.heap.size(a.a) != 3 || !p.heap.field(a.a, 1).is_small() || !p.heap.field(a.a, 2).is_small() || s.way & ASKS_STATUS != 0 { return .Some(atom(BADARG)) }
+        from = p.heap.field(a.a, 1).small_value()
+        to = p.heap.field(a.a, 2).small_value()
+        name = std.bytes.of_str("$from/$to")
+    } else {
+        if !(direct || kind == "spawn" || kind == "spawn_driver") || p.heap.size(a.a) != 2 { return .Some(atom(BADARG)) }
+        let .Some(given) = file_text(core, p.heap, p.heap.field(a.a, 1)) else { return .Some(atom(BADARG)) }
+        name = move given
+    }
+    if !direct && s.arguments is .Some(_) { return .Some(atom(BADARG)) }
+    let directory: Vec<u8> = []
+    if s.directory is .Some(t) {
+        let .Some(given) = file_text(core, p.heap, t) else { return .Some(atom(BADARG)) }
+        directory = move given
+    }
+    if !direct && !of_files {
+        // The first word may name a driver.
+        if driver_named(core, name[0..std.bytes.find_byte_opt(name, 32) ?? name.len()]) is .Some(i) {
+            let d = (core.drivers[i].at, core.drivers[i].can)
+            let unlimited = d.1 & NO_QUEUE_LIMIT != 0
+            if s.way & ASKS_STATUS != 0 || s.own_limits is .Some(_) || unlimited && s.limits is .Some(l) && l.1 != std.u64.MAX { return .Some(atom(BADARG)) }
+            return open_door(world, mut core, mut p, mut cx, d, name, s, .None)
+        }
+        if kind == "spawn_driver" { return .Some(atom(BADARG)) }
+    }
+    if !world.has_gate { return .Some(atom(ENOTSUP)) }
+    let arguments: Vec<Vec<u8>> = []
+    let program = name.clone()
+    if direct {
+        arguments.push(if s.first_argument is .Some(first) { first.clone() } else { name.clone() })
+        if s.arguments is .Some(all) { for one in all { arguments.push(one.clone()) } }
+    } else if !of_files {
+        let command = text_bytes("exec ")
+        command.push_bytes(name)
+        arguments.push(text_bytes("sh"))
+        arguments.push(text_bytes("-c"))
+        arguments.push(move command)
+        program = text_bytes("/bin/sh")
+        s.way = s.way | BY_SHELL
+    }
+    let (low, high) = s.own_limits ?? (4096, 8192)
+    let numbers: [i64; 6] = [s.way.to_i64(), from, to, s.packet.to_i64(), low.to_i64(), if high == std.u64.MAX { 0 } else { high.to_i64() }]
+    let texts = [move program, joined(arguments), if of_files { [] } else { variables_for(core, s.variables) }, move directory].to_vec()
+    open_door(world, mut core, mut p, mut cx, if of_files { core.open_files } else { core.programs }, name, s, .Some(PortOptions { numbers, texts: move texts }))
+}
+/// What a port for a program or for open files is told at its start, in the order of vm/nif/programs.c.
+priv struct PortOptions { numbers: [i64; 6], texts: Vec<Vec<u8>> }
+priv fn port_options(mut h: Heap, o: PortOptions) -> Term {
+    let all: Vec<Term> = []
+    for n in o.numbers { all.push(h.integer(n)) }
+    for t in o.texts { all.push(h.binary(t)) }
+    h.tuple(all)
+}
+/// All of them, with a zero after each.
+priv fn joined(all: Vec<Vec<u8>>) -> Vec<u8> {
+    let to: Vec<u8> = []
+    for one in all {
+        to.push_bytes(one)
+        to.push(0)
+    }
+    move to
+}
+/// The environment of a program: what programs of ours have set, and these changes.
+priv fn variables_for(core: Core, changes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for v in core.environment {
+        let changed = false
+        for c in changes { if std.bytes.eq(c.0, v.0) { changed = true } }
+        if !changed { all.push(assignment(v.0, v.1)) }
+    }
+    for i in 0..changes.len() {
+        // The last change of a variable counts.
+        let again = false
+        for k in i + 1..changes.len() { if std.bytes.eq(changes[k].0, changes[i].0) { again = true } }
+        if !again && changes[i].1 is .Some(value) { all.push(assignment(changes[i].0, value)) }
+    }
+    joined(all)
+}
+priv fn assignment(name: [u8], value: [u8]) -> Vec<u8> {
+    let one = name.to_vec()
+    one.push(61)
+    one.push_bytes(value)
+    move one
+}
+
+// ---- asking something of a port
+
+/// The port that `t` means, by its name or itself, if it is open.
+priv fn open_port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
+    let address = if t.as_atom() is .Some(name) { core.names.lookup(name)? } else if h.is_kind(t, KIND_PORT) { h.as_address(t)? } else { return .None }
+    if port_is_open(core, address) { .Some(address) } else { .None }
+}
+/// An answer about a port that is not there. Whoever was linked to it hears of its end first.
+priv fn no_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, answer: u32) -> Option<Term> {
+    hear(world, mut core, mut p, mut cx)
+    .Some(atom(answer))
+}
+/// Asks something of a port. What the port says comes as a message with the reference that this answers. The caller looks for it next, and
+/// not among the messages that are there already.
+priv fn ask_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, work: u64, data: Term) -> Option<Term> {
+    core.unique += 1
+    let reference = core.unique
+    let data = p.heap.export(data)
+    pay_for(mut cx, data)
+    signal(mut p.heap.blobs, mut cx, to, .Do { from: p.me, reference, work, data })
+    p.look = p.inbox.len()
+    .Some(p.heap.reference(reference, 0))
+}
+
+priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if !port_has_answered(mut p) { return .None }
+    let force = false
+    let nosuspend = false
+    let t = a.c
+    while t.is_cons() {
+        let o = p.heap.head(t)
+        if o.is(NOSUSPEND) { nosuspend = true } else if core.atoms.name(o.as_atom() ?? UNDEFINED) == "force" { force = true } else { return .Some(atom(BADOPT)) }
+        t = p.heap.tail(t)
+    }
+    if !t.is_nil() { return .Some(atom(BADOPT)) }
+    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let door = front(core, to)
+    let can: u64 = if door is .Some(d) { d.can } else { 0 }
+    if force && can & SOFT_BUSY == 0 {
+        let refused = atom(core.atoms.intern("notsup"))
+        return ask_port(mut core, mut p, mut cx, to, REFUSE, refused)
+    }
+    if !force {
+        if nosuspend && door is .Some(d) && (d.busy || d.full) { return .Some(truth(false)) }
+        if !port_takes(mut core, mut p, to, 3) { return .None }
+    }
+    let .Some(output) = cut(p.heap, a.b, can & TAKES_PIECES != 0) else { return .Some(atom(BADARG)) }
+    let (bytes, sizes) = move output
+    let work = note_command(mut core, to, bytes.len()) << 8 | COMMAND | if force { FORCED } else { 0 }
+    let data = output_term(mut p.heap, move bytes, sizes, .None)
+    ask_port(mut core, mut p, mut cx, to, work, data)
+}
+priv fn act_port_control(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let .Some(n) = operation(a.b) else { return .Some(atom(BADARG)) }
+    let .Some(bytes) = io_bytes(p.heap, a.c) else { return .Some(atom(BADARG)) }
+    let data = p.heap.binary_of(move bytes)
+    ask_port(mut core, mut p, mut cx, to, n << 8 | CONTROL, data)
+}
+priv fn act_port_call(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let .Some(n) = operation(a.b) else { return .Some(atom(BADARG)) }
+    let out = std.bytes.Bytes.new()
+    let _ = encode(world, core, p.heap, a.c, 2, false, mut out)
+    let whole: Vec<u8> = [131]
+    whole.push_bytes(out.view_of())
+    let data = p.heap.binary_of(move whole)
+    ask_port(mut core, mut p, mut cx, to, n << 8 | CALL, data)
+}
+/// The number of an operation, which has 32 bits.
+priv fn operation(t: Term) -> Option<u64> {
+    let n = t.as_count()?
+    if n > 0xffff_ffff { .None } else { .Some(n) }
+}
+priv fn act_port_close(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    ask_port(mut core, mut p, mut cx, to, CLOSE, NIL)
+}
+priv fn act_port_connect(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    ask_port(mut core, mut p, mut cx, to, CONNECT, a.b)
+}
+priv fn act_port_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_PORT) && !a.a.is_atom() { return .Some(atom(if is_absent(a.b) { BADARG } else { core.atoms.intern("badtype") })) }
+    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, UNDEFINED) }
+    let what = if is_absent(a.b) { NIL } else { p.heap.tuple([a.b]) }
+    ask_port(mut core, mut p, mut cx, to, INFORM, what)
+}
+
+/// The answer to `port_info/1`, or to `port_info/2` for `{Item}`. `more` is what only a driver can tell, or `[]`.
+priv fn port_information(world: World, mut core: Core, mut p: Process, what: Term, more: Term) -> Term {
+    if !what.is_nil() {
+        let item = p.heap.field(what, 0)
+        let .Some(value) = port_item(world, mut core, mut p, item, more) else { return atom(BADARG) }
+        return if item.is(REGISTERED_NAME) && value.is_nil() { NIL } else { p.heap.tuple([item, value]) }
+    }
+    let all: Vec<Term> = []
+    for name in ["registered_name", "name", "links", "id", "connected", "input", "output", "os_pid"] {
+        let item = atom(core.atoms.intern(name))
+        let value = port_item(world, mut core, mut p, item, more) ?? NIL
+        if !(item.is(REGISTERED_NAME) && value.is_nil()) { all.push(p.heap.tuple([item, value])) }
+    }
+    p.heap.list(all, NIL)
+}
+priv fn port_item(world: World, mut core: Core, mut p: Process, item: Term, more: Term) -> Option<Term> {
+    let d = front(core, p.me)
+    let of_driver = !more.is_nil()
+    .Some(match core.atoms.name(item.as_atom()?) {
+        "registered_name" | "links" | "monitored_by" => item_value(world, mut core, mut p, item, false)
+        "name" => {
+            let name = p.heap.binary_bytes(port_name(p)) ?? []
+            p.heap.string(name, NIL)
+        }
+        "id" => p.heap.unsigned(port_number(p.me))
+        "connected" => p.heap.address(p.parent)
+        "input" => p.heap.unsigned(if d is .Some(f) { f.input } else { 0 })
+        "output" => p.heap.unsigned(if d is .Some(f) { f.output } else { 0 })
+        "os_pid" => if of_driver && p.heap.field(more, 1).as_count().is_some() { p.heap.field(more, 1) } else { atom(UNDEFINED) }
+        "monitors" => {
+            let all: Vec<Term> = []
+            if of_driver { for who in p.heap.items(p.heap.field(more, 2)) ?? [] { all.push(p.heap.tuple([atom(PROCESS), who])) } }
+            p.heap.list(all, NIL)
+        }
+        "memory" => count(8 * p.heap.used() + std.mem.size_of<Process>() + if of_driver { p.heap.field(more, 3).as_count() ?? 0 } else { 0 })
+        "queue_size" => if of_driver { p.heap.field(more, 0) } else { count(0) }
+        "parallelism" => truth(if d is .Some(f) { f.parallel } else { false })
+        "locking" => atom(core.atoms.intern(if d is .Some(f) && f.can & LOCKS_PORTS == 0 { "driver_level" } else { "port_level" }))
+        _ => return .None
+    })
+}
+priv fn port_name(p: Process) -> Term { p.recall(PORT_NAME) ?? NIL }
+
+/// Something that anybody can leave with a port. Neither asks the port itself.
+priv fn native_port_set_data(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let to = open_port_at(core, p.heap, a.a)?
+    let data = p.heap.export(a.b)
+    if core.port_data.remove(to) is .Some(old) { p.heap.blobs.drop(move old) }
+    let _ = core.port_data.insert(to, move data)
+    .Some(truth(true))
+}
+priv fn native_port_get_data(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let to = open_port_at(core, p.heap, a.a)?
+    .Some(if core.port_data.get_view(to) is .Some(f) { p.heap.import_copy(f) } else { atom(UNDEFINED) })
+}
+
+// ---- what every port does
+
+/// Sends `{Port, What}`.
+priv fn tell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, what: Term) {
+    let me = p.heap.address(p.me)
+    let m = p.heap.tuple([me, what])
+    let packed = pack(mut core, mut p.heap, mut cx, m)
+    signal(mut p.heap.blobs, mut cx, to, move packed)
+}
+
+/// The number a port has in its text and in the external format.
+priv fn port_number(address: u64) -> u64 { ((address >> 32).wrapping_sub(1) & 0xffff_ffff) << 31 | address.wrapping_sub(1) & 0x7fff_ffff }
+
+priv fn native_port_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PORT) { .Some(p.heap.string(address_text(core, p.heap, a.a), NIL)) } else { .None } }
+
+// ---- the console
+
+priv const CONSOLE_FROM: u64 = 1
+priv const CONSOLE_AS: u64 = 2
+
+/// The process that writes what programs print. The host starts it first: it is the group leader of the others and
+/// has the name `user`.
+pub fn Vm.console(mut vm: Vm) -> Process {
+    let p = process_new(vm.world, mut vm.core, CONSOLE_LOOP)
+    p.initial = export_key(vm.core.atoms.intern("user"), vm.core.atoms.intern("server"), 2)
+    move p
+}
+
+/// Tells the engine where its console is.
+pub fn Vm.use_console(mut vm: Vm, pid: actor.Pid) { vm.core.console = pid.raw() }
+
+/// Serves requests of the Erlang I/O protocol until there are no more, and answers where to go on. For some of them
+/// it has to call a function of the program, which is what the next instruction does then.
+priv fn console(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> u32 {
+    if p.name == NO_NAME {
+        p.leader = p.me
+        let _ = take_name(mut core, mut p, core.atoms.intern("user"))
+    }
+    while p.waiting() > 0 {
+        make_room(world, mut core, mut p, 0)
+        let m = p.inbox[p.first]
+        p.take()
+        if !(p.heap.is_tuple(m) && p.heap.size(m) == 4 && p.heap.field(m, 0).is(IO_REQUEST) && p.heap.as_address(p.heap.field(m, 1)) is .Some(_)) { continue }
+        p.keep(CONSOLE_FROM, p.heap.field(m, 1))
+        p.keep(CONSOLE_AS, p.heap.field(m, 2))
+        let what = p.heap.field(m, 3)
+        let n = if p.heap.is_tuple(what) { p.heap.size(what) } else { 0 }
+        let answer = p.heap.tuple([atom(ERROR), atom(ENOTSUP)])
+        if n >= 2 && p.heap.field(what, 0).is(PUT_CHARS) {
+            let latin1 = n % 2 == 1 && p.heap.field(what, 1).is(LATIN1)
+            // `{put_chars, Encoding, ...}` or the older `{put_chars, ...}`, and then the text or what makes it.
+            let from: u64 = if n == 3 || n == 5 { 2 } else { 1 }
+            if n >= 4 {
+                core.x[0] = p.heap.field(what, from).word
+                core.x[1] = p.heap.field(what, from + 1).word
+                core.x[2] = p.heap.field(what, from + 2).word
+                // A frame that catches whatever the function does.
+                p.stack.push(FINISH.to_u64() << 4 | TAG_RETURN)
+                p.stack.push(CONSOLE_CALLED.to_u64() << 4 | TAG_CATCH)
+                p.cp = CONSOLE_CALLED
+                return BEGIN
+            }
+            answer = print(mut core, mut p, p.heap.field(what, from), latin1)
+        } else if what.is(GETOPTS) {
+            let encoding = p.heap.tuple([atom(core.atoms.intern("encoding")), atom(UNICODE)])
+            let plain = p.heap.tuple([atom(BINARY), truth(false)])
+            answer = p.heap.list([plain, encoding], NIL)
+        } else if n == 2 && p.heap.field(what, 0).is(REQUESTS) {
+            answer = atom(OK)
+            for one in p.heap.items(p.heap.field(what, 1)) ?? [] {
+                if p.heap.is_tuple(one) && (p.heap.size(one) == 2 || p.heap.size(one) == 3) && p.heap.field(one, 0).is(PUT_CHARS) { answer = print(mut core, mut p, p.heap.field(one, p.heap.size(one) - 1), p.heap.size(one) == 3 && p.heap.field(one, 1).is(LATIN1)) } else { answer = p.heap.tuple([atom(ERROR), atom(ENOTSUP)]) }
+            }
+        }
+        console_reply(mut core, mut p, mut cx, answer)
+    }
+    CONSOLE_LOOP
+}
+
+/// The function a request named has answered in x0, or failed.
+priv fn console_called(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    p.stack.clear()
+    p.cp = FINISH
+    let answer = if core.x[0] == TAG_MOVED { p.heap.tuple([atom(ERROR), atom(PUT_CHARS)]) } else { print(mut core, mut p, Term { word: core.x[0] }, false) }
+    console_reply(mut core, mut p, mut cx, answer)
+}
+
+priv fn console_reply(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, answer: Term) {
+    let to = p.forget(CONSOLE_FROM) ?? NIL
+    let as_what = p.forget(CONSOLE_AS) ?? NIL
+    let m = p.heap.tuple([atom(IO_REPLY), as_what, answer])
+    if p.heap.as_address(to) is .Some(address) {
+        let packed = pack(mut core, mut p.heap, mut cx, m)
+        signal(mut p.heap.blobs, mut cx, address, move packed)
+    }
+}
+
+priv fn print(mut core: Core, mut p: Process, characters: Term, latin1: bool) -> Term {
+    let text: Vec<u8> = []
+    let r = read_characters(mut p.heap, characters, latin1, mut text)
+    core.output.push_bytes(text)
+    if r is .All { atom(OK) } else { p.heap.tuple([atom(ERROR), atom(PUT_CHARS)]) }
+}

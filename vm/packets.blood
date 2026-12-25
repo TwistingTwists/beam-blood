@@ -1,0 +1,444 @@
+/// `erlang:decode_packet/3`: takes a stream of bytes apart into packets, by one of the ways that sockets know as well.
+///
+/// Everything here works on places in the bytes, and only the end makes terms of them. What HTTP calls a name or a value
+/// becomes a part of the binary it stands in, or a list of characters if the caller wants one.
+namespace vm
+
+@derive(Copy, Eq)
+priv enum Cut { Raw, Size1, Size2, Size4, Record, Asn1, Cdr, Fcgi, Line, Tpkt, Start, Headers, Tls }
+
+/// How long the first packet is.
+@derive(Copy)
+priv enum Extent { Invalid, More, Whole(u64) }
+
+@derive(Copy)
+priv struct Extract { from: u64, n: u64 }
+
+priv enum Resource {
+    Star,
+    Path(Extract),
+    Text(Extract),
+    Scheme { name: Extract, rest: Extract },
+    /// Without `path` it is `/`.
+    Absolute { secure: bool, host: Extract, port: i32, path: Option<Extract> },
+}
+
+priv enum HttpLine {
+    End,
+    Problem,
+    Response { major: i32, minor: i32, status: i32, phrase: Extract },
+    Request { method: Extract, target: Resource, major: i32, minor: i32 },
+    /// `name` is the name as headers are usually written, or empty for one that is too long.
+    Header { name: Vec<u8>, original: Extract, value: Extract },
+}
+
+priv const METHODS: [str; 7] = ["OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE"]
+/// The headers that have an atom. Their number is their place, from 1.
+priv const HEADERS: [str; 52] = [
+    "Cache-Control", "Connection", "Date", "Pragma", "Transfer-Encoding", "Upgrade", "Via", "Accept", "Accept-Charset",
+    "Accept-Encoding", "Accept-Language", "Authorization", "From", "Host", "If-Modified-Since", "If-Match", "If-None-Match",
+    "If-Range", "If-Unmodified-Since", "Max-Forwards", "Proxy-Authorization", "Range", "Referer", "User-Agent", "Age",
+    "Location", "Proxy-Authenticate", "Public", "Retry-After", "Server", "Vary", "Warning", "Www-Authenticate", "Allow",
+    "Content-Base", "Content-Encoding", "Content-Language", "Content-Length", "Content-Location", "Content-Md5",
+    "Content-Range", "Content-Type", "Etag", "Expires", "Last-Modified", "Accept-Ranges", "Set-Cookie", "Set-Cookie2",
+    "X-Forwarded-For", "Cookie", "Keep-Alive", "Proxy-Connection",
+]
+/// The longest name of a header that is written in the usual way.
+priv const LONGEST_NAME: u64 = 50
+
+priv fn install_packets(mut vm: Vm) { vm.native("erlang", "decode_packet", 3, native_decode_packet) }
+
+priv fn native_decode_packet(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let as_binaries = false
+    let cut = Cut.Raw
+    if a.a.as_atom() is .Some(name) {
+        cut = match core.atoms.name(name) {
+            "raw" => .Raw
+            "asn1" => .Asn1
+            "sunrm" => .Record
+            "cdr" => .Cdr
+            "fcgi" => .Fcgi
+            "line" => .Line
+            "tpkt" => .Tpkt
+            "http" => .Start
+            "httph" => .Headers
+            "http_bin" => {
+                as_binaries = true
+                .Start
+            }
+            "httph_bin" => {
+                as_binaries = true
+                .Headers
+            }
+            "ssl_tls" => .Tls
+            _ => return core.told("badopt")
+        }
+    } else {
+        cut = match a.a.as_count() {
+            .Some(0) => .Raw
+            .Some(1) => .Size1
+            .Some(2) => .Size2
+            .Some(4) => .Size4
+            _ => return core.told("badopt")
+        }
+    }
+    if !p.heap.is_bits(a.b) || !(a.c.is_cons() || a.c.is_nil()) { return .None }
+    let most: u64 = 0
+    let longest_line: u64 = 0
+    let end_of_line: u8 = 10
+    let options = a.c
+    while options.is_cons() {
+        let o = p.heap.head(options)
+        if !p.heap.is_tuple(o) || p.heap.size(o) != 2 { return .None }
+        let n = p.heap.field(o, 1).as_count()?
+        if n > 0xffff_ffff { return .None }
+        match core.atoms.name(p.heap.field(o, 0).as_atom()?) {
+            "packet_size" => most = n
+            "line_length" => longest_line = n
+            "line_delimiter" => {
+                if cut != .Line || n > 255 { return .None }
+                end_of_line = n.to_u8()
+            }
+            _ => return .None
+        }
+        options = p.heap.tail(options)
+    }
+    if !options.is_nil() { return .None }
+    let s = p.heap.span(a.b)
+    if s.bits % 8 != 0 { return .None }
+    let all = s.bits / 8
+    let extent = p.heap.look(s) { bytes => packet_extent(bytes, cut, most, longest_line, end_of_line) }
+    let size = match extent {
+        .Invalid => return .Some(invalid_packet(mut core, mut p.heap))
+        .More => return .Some(p.heap.tuple([atom(core.atoms.intern("more")), atom(UNDEFINED)]))
+        .Whole(n) => n
+    }
+    if size == 0 || size > all { return .Some(p.heap.tuple([atom(core.atoms.intern("more")), if size == 0 { atom(UNDEFINED) } else { count(size) }])) }
+    let t = match cut {
+        .Start | .Headers => http_term(mut core, mut p.heap, s, size, cut == .Headers, as_binaries)
+        .Tls => tls_term(mut core, mut p.heap, s, size)
+        .Size1 => p.heap.view_bits(piece_of(s, Extract { from: 1, n: size - 1 }))
+        .Size2 => p.heap.view_bits(piece_of(s, Extract { from: 2, n: size - 2 }))
+        .Size4 => p.heap.view_bits(piece_of(s, Extract { from: 4, n: size - 4 }))
+        .Fcgi => {
+            let filling = p.heap.look(s) { bytes => bytes[6].to_u64() }
+            p.heap.view_bits(piece_of(s, Extract { from: 0, n: size - filling }))
+        }
+        _ => p.heap.view_bits(piece_of(s, Extract { from: 0, n: size }))
+    }
+    let rest = p.heap.view_bits(piece_of(s, Extract { from: size, n: all - size }))
+    .Some(p.heap.tuple([atom(OK), t, rest]))
+}
+priv fn invalid_packet(mut core: Core, mut h: Heap) -> Term { h.tuple([atom(ERROR), atom(core.atoms.intern("invalid"))]) }
+priv fn piece_of(s: Span, part: Extract) -> Span { Span { chunk: s.chunk, first: s.first + 8 * part.from, bits: 8 * part.n } }
+
+/// The size at the start of a packet, with the highest byte first.
+priv fn number_at(bytes: [u8], at: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    for i in at..at + n { x = x << 8 | bytes[i].to_u64() }
+    x
+}
+
+/// `head` bytes and `n` more. One that is longer than allowed is wrong, and so is one too long for a socket.
+priv fn with_head(head: u64, n: u64, most: u64) -> Extent { if most != 0 && n > most || head + n > 0x7fff_ffff { .Invalid } else { .Whole(head + n) } }
+
+priv fn packet_extent(bytes: [u8], cut: Cut, most: u64, longest_line: u64, end_of_line: u8) -> Extent {
+    let n = bytes.len()
+    match cut {
+        .Raw => if n == 0 { .More } else { .Whole(n) }
+        .Size1 => if n < 1 { .More } else { with_head(1, number_at(bytes, 0, 1), most) }
+        .Size2 => if n < 2 { .More } else { with_head(2, number_at(bytes, 0, 2), most) }
+        .Size4 => if n < 4 { .More } else { with_head(4, number_at(bytes, 0, 4), most) }
+        .Record => if n < 4 { .More } else { with_head(4, number_at(bytes, 0, 4) & 0x7fff_ffff, most) }
+        .Line => {
+            let found = std.bytes.find_byte_opt(bytes, end_of_line)
+            let size = if found is .Some(at) { at + 1 } else { n }
+            if most != 0 && size > most { return .Invalid }
+            if longest_line != 0 && (size > longest_line || found is .None && size == longest_line) { return .Whole(longest_line) }
+            if found is .None { .More } else { .Whole(size) }
+        }
+        .Asn1 => {
+            if n < 2 { return .More }
+            let at: u64 = 1
+            if bytes[0] & 0x1f == 0x1f {
+                while at < n && bytes[at] & 0x80 != 0 { at += 1 }
+                if n - at < 2 { return .More }
+                at += 1
+            }
+            let size = (bytes[at] & 0x7f).to_u64()
+            let long = bytes[at] & 0x80 != 0
+            at += 1
+            if long {
+                if n - at < size { return .More }
+                if size > 4 { return .Invalid }
+                at += size
+                size = number_at(bytes, at - size, size)
+            }
+            with_head(at, size, most)
+        }
+        .Cdr => {
+            if n < 12 { return .More }
+            if bytes[0] != 71 || bytes[1] != 73 || bytes[2] != 79 || bytes[3] != 80 { return .Invalid }
+            let size = number_at(bytes, 8, 4)
+            with_head(12, if bytes[6] & 1 != 0 { size.swap_bytes() >> 32 } else { size }, most)
+        }
+        .Fcgi => {
+            if n < 8 { return .More }
+            if bytes[0] != 1 { return .Invalid }
+            with_head(8, number_at(bytes, 4, 2) + bytes[6].to_u64(), most)
+        }
+        .Tpkt => {
+            if n < 4 { return .More }
+            let size = number_at(bytes, 2, 2)
+            if bytes[0] != 3 || size < 4 { return .Invalid }
+            with_head(4, size - 4, most)
+        }
+        .Tls => {
+            if n < 5 { return .More }
+            if !(bytes[0] & 0x80 != 0 && bytes[2] == 1) { return with_head(5, number_at(bytes, 3, 2), most) }
+            let size = number_at(bytes, 0, 2) & 0x7fff
+            if size < 3 { return .Invalid }
+            with_head(5, size - 3, most)
+        }
+        .Start | .Headers => {
+            if n == 1 && bytes[0] == 10 || n == 2 && bytes[0] == 13 && bytes[1] == 10 { return .Whole(n) }
+            // Old programs give the longest line and mean this.
+            let most = if most == 0 { longest_line } else { most }
+            let from: u64 = 0
+            loop {
+                let .Some(at) = find_from(bytes, 10, from) else { return if most != 0 && n >= most { .Invalid } else { .More } }
+                let size = at + 1
+                if cut == .Headers && size < n && is_gap(bytes[size]) && size > 2 {
+                    // The value goes on in the next line.
+                    from = size
+                    continue
+                }
+                if most != 0 && size > most { return .Invalid }
+                return if cut == .Headers && size >= n { .More } else { .Whole(size) }
+            }
+        }
+    }
+}
+
+priv fn find_from(bytes: [u8], b: u8, from: u64) -> Option<u64> {
+    let at = std.bytes.find_byte_opt(bytes[from..], b)?
+    .Some(from + at)
+}
+priv fn is_gap(b: u8) -> bool { b == 32 || b == 9 }
+priv fn is_digit(b: u8) -> bool { b >= 48 && b < 58 }
+/// Whether a name ends at this byte.
+priv fn ends_name(b: u8) -> bool { b <= 32 || b >= 128 || std.bytes.find_byte_opt(std.bytes.of_str("()<>@,;:\\\"/[]?={}"), b) is .Some(_) }
+
+/// Reads digits from `at` on. A number that is too long goes round, as on the BEAM.
+priv fn digits(bytes: [u8], mut at: u64) -> i32 {
+    let x: i32 = 0
+    while at < bytes.len() && is_digit(bytes[at]) {
+        x = x.wrapping_mul(10).wrapping_add((bytes[at] - 48).to_i32())
+        at += 1
+    }
+    x
+}
+/// `1.1`, with a digit on both sides.
+priv fn version(bytes: [u8], mut at: u64) -> Option<(i32, i32)> {
+    let from = at
+    let major = digits(bytes, mut at)
+    if at == from || at == bytes.len() || bytes[at] != 46 { return .None }
+    at += 1
+    from = at
+    let minor = digits(bytes, mut at)
+    if at == from { .None } else { .Some((major, minor)) }
+}
+priv fn skip_gap(bytes: [u8], mut at: u64) { while at < bytes.len() && is_gap(bytes[at]) { at += 1 } }
+priv fn is_version(bytes: [u8], at: u64) -> bool { bytes.len() >= at + 5 && bytes[at] == 72 && bytes[at + 1] == 84 && bytes[at + 2] == 84 && bytes[at + 3] == 80 && bytes[at + 4] == 47 }
+
+/// One line of HTTP, or a header over several lines.
+priv fn read_http(line: [u8], header: bool) -> HttpLine {
+    let n = line.len()
+    if n >= 2 && line[n - 2] == 13 { n -= 2 } else if n >= 1 && line[n - 1] == 10 { n -= 1 }
+    let all = line[0..n]
+    if header { return read_header(all) }
+    if is_version(all, 0) { read_response(all) ?? .Problem } else { read_request(all) ?? .Problem }
+}
+priv fn read_response(all: [u8]) -> Option<HttpLine> {
+    let at: u64 = 5
+    let v = version(all, mut at)?
+    let from = at
+    skip_gap(all, mut at)
+    if at == from { return .None }
+    let status = digits(all, mut at)
+    from = at
+    skip_gap(all, mut at)
+    if at == from && at < all.len() { return .None }
+    .Some(.Response { major: v.0, minor: v.1, status, phrase: Extract { from: at, n: all.len() - at } })
+}
+priv fn read_request(all: [u8]) -> Option<HttpLine> {
+    let at: u64 = 0
+    while at < all.len() && !ends_name(all[at]) { at += 1 }
+    if at == 0 || at == all.len() || !is_gap(all[at]) { return .None }
+    let method = Extract { from: 0, n: at }
+    skip_gap(all, mut at)
+    let from = at
+    while at < all.len() && !is_gap(all[at]) { at += 1 }
+    if at == from { return .None }
+    let target = read_target(all, Extract { from, n: at - from })
+    skip_gap(all, mut at)
+    if at == all.len() { return .Some(.Request { method, target: move target, major: 0, minor: 9 }) }
+    if all.len() - at < 8 || !is_version(all, at) { return .None }
+    at += 5
+    let v = version(all, mut at)?
+    .Some(.Request { method, target: move target, major: v.0, minor: v.1 })
+}
+
+/// Whether `bytes` go on with this text from `at` on. Capitals make no difference.
+priv fn goes_on(bytes: [u8], at: u64, end: u64, text: str) -> bool {
+    let wanted = std.bytes.of_str(text)
+    if end - at < wanted.len() { return false }
+    for i in 0..wanted.len() { if (if bytes[at + i] >= 65 && bytes[at + i] < 91 { bytes[at + i] + 32 } else { bytes[at + i] }) != wanted[i] { return false } }
+    true
+}
+
+priv fn read_target(all: [u8], u: Extract) -> Resource {
+    let end = u.from + u.n
+    if u.n == 1 && all[u.from] == 42 { return .Star }
+    if u.n <= 1 || all[u.from] == 47 { return .Path(u) }
+    let secure = goes_on(all, u.from, end, "https://")
+    if !secure && !goes_on(all, u.from, end, "http://") {
+        let .Some(at) = find_from(all[0..end], 58, u.from) else { return .Text(u) }
+        return .Scheme { name: Extract { from: u.from, n: at - u.from }, rest: Extract { from: at + 1, n: end - at - 1 } }
+    }
+    let from = u.from + if secure { 8u64 } else { 7u64 }
+    let path: Option<Extract> = .None
+    if find_from(all[0..end], 47, from) is .Some(at) {
+        path = .Some(Extract { from: at, n: end - at })
+        end = at
+    }
+    // `host`, `host:port`, or an address in brackets, whose colons are its own.
+    let host_end = end
+    let colon = find_from(all[0..end], 58, from)
+    if colon is .Some(at) {
+        host_end = at
+        if all[from] == 91 { if find_from(all[0..end], 93, from) is .Some(close) { host_end = close + 1 } }
+    }
+    let port: i32 = 0
+    if host_end < end && all[host_end] == 58 && last_colon(all, from, end) >= host_end {
+        let at = host_end + 1
+        // After an address in brackets the port has to be behind the last colon.
+        if all[from] != 91 || last_colon(all, from, end) == host_end || colon == .Some(host_end) {
+            port = digits(all[0..end], mut at)
+            if at != end { port = 0 }
+        }
+    }
+    .Absolute { secure, host: Extract { from, n: host_end - from }, port, path }
+}
+priv fn last_colon(all: [u8], from: u64, end: u64) -> u64 {
+    let i = end
+    while i > from {
+        i -= 1
+        if all[i] == 58 { return i }
+    }
+    from
+}
+
+priv fn read_header(all: [u8]) -> HttpLine {
+    if all.is_empty() { return .End }
+    let at: u64 = 0
+    let name: Vec<u8> = []
+    let capital = true
+    while !ends_name(all[at]) {
+        let c = all[at]
+        if capital {
+            if c >= 97 && c < 123 { c -= 32 }
+            capital = false
+        } else if c >= 65 && c < 91 { c += 32 } else if c == 45 { capital = true }
+        name.push(c)
+        at += 1
+        if at == all.len() { return .Problem }
+    }
+    if all[at] != 58 { return .Problem }
+    let original = Extract { from: 0, n: at }
+    if at > LONGEST_NAME { name = [] }
+    at += 1
+    skip_gap(all, mut at)
+    .Header { name: move name, original, value: Extract { from: at, n: all.len() - at } }
+}
+
+/// The number of a text in a list of them, from 1.
+priv fn listed(all: [str], name: [u8]) -> Option<u64> {
+    for i in 0..all.len() { if std.bytes.of_str(all[i]) == name { return .Some(i + 1) } }
+    .None
+}
+
+priv fn http_term(mut core: Core, mut h: Heap, s: Span, size: u64, header: bool, as_binaries: bool) -> Term {
+    let found = h.look(s) { bytes => read_http(bytes[0..size], header) }
+    match move found {
+        .End => atom(core.atoms.intern("http_eoh"))
+        .Problem => {
+            let line = part_term(mut h, s, Extract { from: 0, n: size }, as_binaries)
+            h.tuple([atom(core.atoms.intern("http_error")), line])
+        }
+        .Response { major, minor, status, phrase } => {
+            let phrase = part_term(mut h, s, phrase, as_binaries)
+            let v = version_term(mut h, major, minor)
+            h.tuple([atom(core.atoms.intern("http_response")), v, h.integer(status.to_i64()), phrase])
+        }
+        .Request { method, target, major, minor } => {
+            let known = h.look(s) { bytes => listed(METHODS, bytes[method.from..method.from + method.n]) }
+            let m = if known is .Some(i) { atom(core.atoms.intern(METHODS[i - 1])) } else { part_term(mut h, s, method, as_binaries) }
+            let u = target_term(mut core, mut h, s, target, as_binaries)
+            let v = version_term(mut h, major, minor)
+            h.tuple([atom(core.atoms.intern("http_request")), m, u, v])
+        }
+        .Header { name, original, value } => {
+            let number = listed(HEADERS, name)
+            let known = if number is .Some(i) { atom(core.atoms.intern(HEADERS[i - 1])) } else if name.is_empty() { part_term(mut h, s, original, as_binaries) } else if as_binaries { h.binary(name) } else { h.string(name, NIL) }
+            let original = part_term(mut h, s, original, as_binaries)
+            let value = part_term(mut h, s, value, as_binaries)
+            h.tuple([atom(core.atoms.intern("http_header")), count(number ?? 0), known, original, value])
+        }
+    }
+}
+priv fn version_term(mut h: Heap, major: i32, minor: i32) -> Term {
+    let a = h.integer(major.to_i64())
+    let b = h.integer(minor.to_i64())
+    h.tuple([a, b])
+}
+priv fn part_term(mut h: Heap, s: Span, part: Extract, as_binaries: bool) -> Term {
+    if as_binaries { return h.view_bits(piece_of(s, part)) }
+    h.string(h.span_bytes(piece_of(s, part)), NIL)
+}
+priv fn target_term(mut core: Core, mut h: Heap, s: Span, target: Resource, as_binaries: bool) -> Term {
+    match target {
+        .Star => atom(core.atoms.intern("*"))
+        .Path(u) => {
+            let path = part_term(mut h, s, u, as_binaries)
+            h.tuple([atom(core.atoms.intern("abs_path")), path])
+        }
+        .Text(u) => part_term(mut h, s, u, as_binaries)
+        .Scheme { name, rest } => {
+            let name = part_term(mut h, s, name, as_binaries)
+            let rest = part_term(mut h, s, rest, as_binaries)
+            h.tuple([atom(core.atoms.intern("scheme")), name, rest])
+        }
+        .Absolute { secure, host, port, path } => {
+            let host = part_term(mut h, s, host, as_binaries)
+            let path = if path is .Some(u) { part_term(mut h, s, u, as_binaries) } else if as_binaries { h.binary([47]) } else { h.string([47], NIL) }
+            h.tuple([atom(core.atoms.intern("absoluteURI")), atom(core.atoms.intern(if secure { "https" } else { "http" })), host, if port == 0 { atom(UNDEFINED) } else { h.integer(port.to_i64()) }, path])
+        }
+    }
+}
+
+/// `{ssl_tls, [], ContentType, {Major, Minor}, Data}`. The greeting of an SSL 2 client becomes one of today.
+priv fn tls_term(mut core: Core, mut h: Heap, s: Span, size: u64) -> Term {
+    let bytes = h.span_bytes(piece_of(s, Extract { from: 0, n: size }))
+    let old = bytes[0] & 0x80 != 0 && bytes[2] == 1
+    let data: Vec<u8> = []
+    if old {
+        data.push(1)
+        for shift in [16u64, 8u64, 0u64] { data.push((size - 3 >> shift & 255).to_u8()) }
+        data.push_bytes(bytes[3..])
+    } else { data.push_bytes(bytes[5..]) }
+    let v = version_term(mut h, bytes[if old { 3u64 } else { 1u64 }].to_i32(), bytes[if old { 4u64 } else { 2u64 }].to_i32())
+    let kind = if old { count(22) } else { count(bytes[0].to_u64()) }
+    let data = h.binary_of(move data)
+    h.tuple([atom(core.atoms.intern("ssl_tls")), NIL, kind, v, data])
+}

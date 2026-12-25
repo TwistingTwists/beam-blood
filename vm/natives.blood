@@ -1,0 +1,751 @@
+/// The functions that are part of the runtime itself: operators, types, tuples, lists, maps and funs.
+///
+/// Only what the BEAM also has built in belongs here. Everything else comes from the modules of a normal
+/// Erlang installation, unchanged. What a function answers on bad arguments is `None`, which means
+/// `badarg` unless [[Process.fail]] named another reason.
+namespace vm
+
+priv fn install(mut vm: Vm) {
+    vm.control("erlang", "apply", 2, .Apply2)
+    vm.control("erlang", "apply", 3, .Apply3)
+    install_operators(mut vm)
+    install_data(mut vm)
+    install_text(mut vm)
+    install_binaries(mut vm)
+    install_system(mut vm)
+    install_dates(mut vm)
+    install_processes(mut vm)
+    install_timers(mut vm)
+    install_modules(mut vm)
+    install_ports(mut vm)
+    install_drivers(mut vm)
+    install_tables(mut vm)
+    install_persistent(mut vm)
+    install_sockets(mut vm)
+    install_versions(mut vm)
+    install_disk(mut vm)
+    install_codecs(mut vm)
+    install_terminal(mut vm)
+    install_expressions(mut vm)
+    install_counters(mut vm)
+    install_internal(mut vm)
+    install_packets(mut vm)
+    install_looks(mut vm)
+}
+
+priv fn install_operators(mut vm: Vm) {
+    let m = "erlang"
+    vm.native(m, "+", 2, native_add)
+    vm.native(m, "-", 2, native_subtract)
+    vm.native(m, "*", 2, native_multiply)
+    vm.native(m, "/", 2, native_divide)
+    vm.native(m, "div", 2, native_div)
+    vm.native(m, "rem", 2, native_rem)
+    vm.native(m, "+", 1, native_plus)
+    vm.native(m, "-", 1, native_minus)
+    vm.native(m, "band", 2, native_band)
+    vm.native(m, "bor", 2, native_bor)
+    vm.native(m, "bxor", 2, native_bxor)
+    vm.native(m, "bnot", 1, native_bnot)
+    vm.native(m, "bsl", 2, native_bsl)
+    vm.native(m, "bsr", 2, native_bsr)
+    vm.native(m, "and", 2, native_and)
+    vm.native(m, "or", 2, native_or)
+    vm.native(m, "xor", 2, native_xor)
+    vm.native(m, "not", 1, native_not)
+    vm.native(m, "==", 2, native_equal)
+    vm.native(m, "/=", 2, native_not_equal)
+    vm.native(m, "=:=", 2, native_same)
+    vm.native(m, "=/=", 2, native_not_same)
+    vm.native(m, "<", 2, native_less)
+    vm.native(m, "=<", 2, native_at_most)
+    vm.native(m, ">", 2, native_greater)
+    vm.native(m, ">=", 2, native_at_least)
+    vm.native(m, "max", 2, native_max)
+    vm.native(m, "min", 2, native_min)
+    vm.native("erts_internal", "cmp_term", 2, native_cmp_term)
+    vm.native(m, "abs", 1, native_abs)
+    vm.native(m, "float", 1, native_float)
+    vm.native(m, "trunc", 1, native_trunc)
+    vm.native(m, "round", 1, native_round)
+    vm.native(m, "ceil", 1, native_ceil)
+    vm.native(m, "floor", 1, native_floor)
+    for f in ["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "log", "log2", "log10", "sqrt", "ceil", "floor"] {
+        vm.native("math", f, 1, match f {
+            "sin" => math_sin, "cos" => math_cos, "tan" => math_tan, "asin" => math_asin, "acos" => math_acos, "atan" => math_atan
+            "sinh" => math_sinh, "cosh" => math_cosh, "tanh" => math_tanh, "asinh" => math_asinh, "acosh" => math_acosh, "atanh" => math_atanh
+            "exp" => math_exp, "log" => math_log, "log2" => math_log2, "log10" => math_log10, "sqrt" => math_sqrt, "ceil" => math_ceil
+            _ => math_floor
+        })
+    }
+    vm.native("math", "pow", 2, math_pow)
+    vm.act("math", "atan2", 2, act_atan2)
+    vm.native("math", "fmod", 2, math_fmod)
+}
+
+// ---- arithmetic
+
+priv fn native_add(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(arithmetic(mut p.heap, .Add, a.a, a.b)) }
+priv fn native_subtract(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(arithmetic(mut p.heap, .Subtract, a.a, a.b)) }
+priv fn native_multiply(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(arithmetic(mut p.heap, .Multiply, a.a, a.b)) }
+priv fn native_divide(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(quotient(mut p.heap, a.a, a.b)) }
+priv fn native_div(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(division(mut p.heap, a.a, a.b, false)) }
+priv fn native_rem(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(division(mut p.heap, a.a, a.b, true)) }
+priv fn native_plus(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if is_number(p.heap, a.a) { .Some(a.a) } else { core.fail(atom(BADARITH)) } }
+priv fn native_minus(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(negated(mut p.heap, a.a)) }
+priv fn native_band(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(bitwise(mut p.heap, a.a, a.b, .And)) }
+priv fn native_bor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(bitwise(mut p.heap, a.a, a.b, .Or)) }
+priv fn native_bxor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(bitwise(mut p.heap, a.a, a.b, .Xor)) }
+priv fn native_bnot(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(bitwise(mut p.heap, a.a, small(-1), .Xor)) }
+priv fn native_bsl(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(shift(mut p.heap, a.a, a.b, false)) }
+priv fn native_bsr(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.checked(shift(mut p.heap, a.a, a.b, true)) }
+
+priv fn native_abs(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let t = a.a
+    if p.heap.is_float(t) { return .Some(p.heap.float(p.heap.float_value(t).abs())) }
+    if !p.heap.is_integer(t) { return .None }
+    let negative = if t.is_small() { t.small_value() < 0 } else { p.heap.kind(t) == KIND_NEGATIVE }
+    if negative { core.checked(negated(mut p.heap, t)) } else { .Some(t) }
+}
+
+priv fn native_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(p.heap.as_float(a.a)?)) }
+
+/// How a number becomes an integer.
+@derive(Copy)
+priv enum Rounding { Towards0, Nearest, Up, Down }
+
+priv fn to_whole(mut p: Process, t: Term, how: Rounding) -> Option<Term> {
+    if p.heap.is_integer(t) { return .Some(t) }
+    if !p.heap.is_float(t) { return .None }
+    let x = p.heap.float_value(t)
+    let y = match how {
+        .Towards0 => x.trunc()
+        .Up => x.ceil()
+        .Down => x.floor()
+        // Halves away from zero.
+        .Nearest => {
+            let whole = x.trunc()
+            if (x - whole).abs() >= 0.5 { whole + (if x < 0.0 { -1.0 } else { 1.0 }) } else { whole }
+        }
+    }
+    .Some(p.heap.big(Big.from_float(y)))
+}
+
+priv fn native_trunc(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Towards0) }
+priv fn native_round(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Nearest) }
+priv fn native_ceil(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Up) }
+priv fn native_floor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Down) }
+
+/// A result of `math`, whose functions know neither infinities nor "not a number".
+priv fn real(mut core: Core, mut p: Process, x: f64) -> Option<Term> { if x.is_finite() { .Some(p.heap.float(x)) } else { core.fail(atom(BADARITH)) } }
+
+priv fn math_sin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.sin()) }
+priv fn math_cos(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.cos()) }
+priv fn math_tan(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.tan()) }
+priv fn math_asin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.asin()) }
+priv fn math_acos(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.acos()) }
+priv fn math_atan(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.atan()) }
+priv fn math_sinh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.sinh()) }
+priv fn math_cosh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.cosh()) }
+priv fn math_tanh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.tanh()) }
+/// The logarithm of `1 + x` without losing the digits of a small `x` in the sum.
+priv fn ln_1p(x: f64) -> f64 {
+    let u = 1.0 + x
+    if u == 1.0 { x } else { u.ln() * x / (u - 1.0) }
+}
+priv fn math_asinh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let x = p.heap.as_float(a.a)?
+    let y = x.abs()
+    // The usual formula, arranged for small arguments.
+    let r = if y > 268_435_456.0 { y.ln() + 0.693_147_180_559_945_3 } else { ln_1p(y + y * y / (1.0 + (y * y + 1.0).sqrt())) }
+    real(mut core, mut p, if is_below(x) { -r } else { r })
+}
+priv fn math_acosh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let x = p.heap.as_float(a.a)?
+    if x < 1.0 { return core.fail(atom(BADARITH)) }
+    let t = x - 1.0
+    real(mut core, mut p, if x > 268_435_456.0 { x.ln() + 0.693_147_180_559_945_3 } else { ln_1p(t + (2.0 * t + t * t).sqrt()) })
+}
+priv fn math_atanh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let x = p.heap.as_float(a.a)?
+    if x.abs() >= 1.0 { return core.fail(atom(BADARITH)) }
+    let y = x.abs()
+    let r = 0.5 * ln_1p(2.0 * y / (1.0 - y))
+    real(mut core, mut p, if is_below(x) { -r } else { r })
+}
+priv fn math_exp(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.exp()) }
+priv fn math_log(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.ln()) }
+priv fn math_log2(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.log2()) }
+priv fn math_log10(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.log10()) }
+priv fn math_sqrt(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.sqrt()) }
+priv fn math_ceil(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.ceil()) }
+priv fn math_floor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.floor()) }
+priv fn math_pow(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.pow(p.heap.as_float(a.b)?)) }
+/// The last bit is a matter of the C library, for OTP as well, so the host asks that one. Without a host it is Blood's own.
+priv fn act_atan2(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let y = p.heap.as_float(a.a)?
+    let x = p.heap.as_float(a.b)?
+    if !world.has_gate { return real(mut core, mut p, y.atan2(x)) }
+    core.outside = .Angle { y, x }
+    p.pause = true
+    .None
+}
+priv fn math_fmod(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)? % p.heap.as_float(a.b)?) }
+
+// ---- truth and order
+
+priv fn as_truth(t: Term) -> Option<bool> { if t.is(TRUE) { .Some(true) } else if t.is(FALSE) { .Some(false) } else { .None } }
+priv fn native_and(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let x = as_truth(a.a)?
+    let y = as_truth(a.b)?
+    .Some(truth(x && y))
+}
+priv fn native_or(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let x = as_truth(a.a)?
+    let y = as_truth(a.b)?
+    .Some(truth(x || y))
+}
+priv fn native_xor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(as_truth(a.a)? != as_truth(a.b)?)) }
+priv fn native_not(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(!as_truth(a.a)?)) }
+priv fn native_equal(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.equal(a.a, a.b, false))) }
+priv fn native_not_equal(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(!p.heap.equal(a.a, a.b, false))) }
+priv fn native_same(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.equal(a.a, a.b, true))) }
+priv fn native_not_same(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(!p.heap.equal(a.a, a.b, true))) }
+priv fn native_less(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(compare(world, core.atoms, p.heap, a.a, a.b, false) is .Less)) }
+priv fn native_at_most(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(!(compare(world, core.atoms, p.heap, a.a, a.b, false) is .Greater))) }
+priv fn native_greater(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(compare(world, core.atoms, p.heap, a.a, a.b, false) is .Greater)) }
+priv fn native_at_least(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(!(compare(world, core.atoms, p.heap, a.a, a.b, false) is .Less))) }
+/// The first of two that are equal.
+priv fn native_max(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(if compare(world, core.atoms, p.heap, a.a, a.b, false) is .Less { a.b } else { a.a }) }
+priv fn native_min(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(if compare(world, core.atoms, p.heap, a.a, a.b, false) is .Greater { a.b } else { a.a }) }
+priv fn native_cmp_term(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(small(match compare(world, core.atoms, p.heap, a.a, a.b, true) { .Less => -1, .Equal => 0, .Greater => 1 })) }
+
+// ---- types and data
+
+priv fn install_data(mut vm: Vm) {
+    let m = "erlang"
+    vm.native(m, "is_atom", 1, is_atom)
+    vm.native(m, "is_binary", 1, is_binary)
+    vm.native(m, "is_bitstring", 1, is_bitstring)
+    vm.native(m, "is_boolean", 1, is_boolean)
+    vm.native(m, "is_float", 1, is_float)
+    vm.native(m, "is_function", 1, is_function)
+    vm.native(m, "is_function", 2, is_function_of)
+    vm.native(m, "is_integer", 1, is_integer)
+    vm.native(m, "is_integer", 3, is_integer_between)
+    vm.native(m, "is_list", 1, is_list)
+    vm.native(m, "is_map", 1, is_map)
+    vm.native(m, "is_number", 1, is_any_number)
+    vm.native(m, "is_pid", 1, is_pid)
+    vm.native(m, "is_port", 1, is_port)
+    vm.native(m, "is_reference", 1, is_reference)
+    vm.native(m, "is_tuple", 1, is_tuple)
+    vm.native(m, "is_record", 2, is_record)
+    vm.native(m, "is_record", 3, is_record_of)
+    vm.native(m, "is_map_key", 2, native_is_map_key)
+    vm.native(m, "hd", 1, native_hd)
+    vm.native(m, "tl", 1, native_tl)
+    vm.native(m, "length", 1, native_length)
+    vm.native(m, "size", 1, native_size)
+    vm.native(m, "tuple_size", 1, native_tuple_size)
+    vm.native(m, "map_size", 1, native_map_size)
+    vm.native(m, "map_get", 2, native_map_get)
+    vm.native(m, "element", 2, native_element)
+    vm.native(m, "setelement", 3, native_setelement)
+    vm.native(m, "make_tuple", 2, native_make_tuple)
+    vm.native(m, "make_tuple", 3, native_make_tuple_with)
+    vm.native(m, "append_element", 2, native_append_element)
+    vm.native(m, "insert_element", 3, native_insert_element)
+    vm.native(m, "delete_element", 2, native_delete_element)
+    vm.native(m, "tuple_to_list", 1, native_tuple_to_list)
+    vm.native(m, "list_to_tuple", 1, native_list_to_tuple)
+    vm.native(m, "++", 2, native_append)
+    vm.native(m, "append", 2, native_append)
+    vm.native(m, "--", 2, native_without)
+    vm.native(m, "subtract", 2, native_without)
+    vm.native("lists", "reverse", 2, native_reverse)
+    vm.native("lists", "member", 2, native_member)
+    vm.native("lists", "keyfind", 3, native_keyfind)
+    vm.native("lists", "keymember", 3, native_keymember)
+    vm.native("lists", "keysearch", 3, native_keysearch)
+    vm.native("maps", "get", 2, native_maps_get)
+    vm.native("maps", "find", 2, native_maps_find)
+    vm.native("maps", "is_key", 2, native_maps_is_key)
+    vm.native("maps", "put", 3, native_maps_put)
+    vm.native("maps", "update", 3, native_maps_update)
+    vm.native("maps", "remove", 2, native_maps_remove)
+    vm.native("maps", "take", 2, native_maps_take)
+    vm.native("maps", "keys", 1, native_maps_keys)
+    vm.native("maps", "values", 1, native_maps_values)
+    vm.native("maps", "merge", 2, native_maps_merge)
+    vm.native("maps", "from_list", 1, native_maps_from_list)
+    vm.native("maps", "from_keys", 2, native_maps_from_keys)
+    vm.native("erts_internal", "map_next", 3, native_map_next)
+    vm.native(m, "make_fun", 3, native_make_fun)
+    vm.native(m, "fun_info", 2, native_fun_info)
+    vm.native(m, "error", 1, native_error)
+    vm.native(m, "error", 2, native_error_with)
+    vm.native(m, "error", 3, native_error_with)
+    vm.native(m, "exit", 1, native_exit)
+    vm.native(m, "throw", 1, native_throw)
+    vm.native(m, "raise", 3, native_raise)
+    vm.native(m, "nif_error", 1, native_nif_error)
+    vm.native(m, "nif_error", 2, native_nif_error)
+    vm.native(m, "get", 0, native_get_all)
+    vm.native(m, "get", 1, native_get)
+    vm.native(m, "get_keys", 0, native_get_keys)
+    vm.native(m, "get_keys", 1, native_get_keys)
+    vm.native(m, "put", 2, native_put)
+    vm.native(m, "erase", 0, native_erase_all)
+    vm.native(m, "erase", 1, native_erase)
+}
+
+priv fn is_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(a.a.is_atom())) }
+priv fn is_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_binary(a.a))) }
+priv fn is_bitstring(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_bits(a.a))) }
+priv fn is_boolean(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(as_truth(a.a) is .Some(_))) }
+priv fn is_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_float(a.a))) }
+priv fn is_function(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_fun(a.a))) }
+priv fn is_function_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if p.heap.is_kind(a.b, KIND_POSITIVE) { return .Some(truth(false)) }
+    let n = a.b.as_count()?
+    .Some(truth(fun_arity(world, core, p.heap, a.a) == .Some(n)))
+}
+priv fn is_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_integer(a.a))) }
+/// `is_integer(Term, Lowest, Highest)`.
+priv fn is_integer_between(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let h = p.heap
+    if !h.is_integer(a.b) || !h.is_integer(a.c) { return .None }
+    .Some(truth(h.is_integer(a.a) && !(compare(world, core.atoms, h, a.a, a.b, false) is .Less) && !(compare(world, core.atoms, h, a.c, a.a, false) is .Less)))
+}
+priv fn is_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(a.a.is_cons() || a.a.is_nil())) }
+priv fn is_map(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_map(a.a))) }
+priv fn is_any_number(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(is_number(p.heap, a.a))) }
+priv fn is_pid(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_kind(a.a, KIND_PID))) }
+priv fn is_port(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_kind(a.a, KIND_PORT))) }
+priv fn is_reference(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_kind(a.a, KIND_REFERENCE))) }
+priv fn is_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_tuple(a.a))) }
+priv fn is_record(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !a.b.is_atom() { return .None }
+    .Some(truth(p.heap.is_tuple(a.a) && p.heap.size(a.a) > 0 && p.heap.field(a.a, 0).word == a.b.word))
+}
+priv fn is_record_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !a.b.is_atom() { return .None }
+    // Since OTP 29 this asks for a native record, `is_record(Term, Module, Name)`, and there are none here.
+    if a.c.is_atom() && std.text.cmp(world.release, "29") != .Less { return .Some(truth(false)) }
+    let n = a.c.as_small()?.to_u64()
+    .Some(truth(n > 0 && p.heap.is_tuple(a.a) && p.heap.size(a.a) == n && p.heap.field(a.a, 0).word == a.b.word))
+}
+
+priv fn native_hd(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is_cons() { .Some(p.heap.head(a.a)) } else { .None } }
+priv fn native_tl(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is_cons() { .Some(p.heap.tail(a.a)) } else { .None } }
+priv fn native_length(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(p.heap.length(a.a)?)) }
+priv fn native_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if p.heap.is_tuple(a.a) { return .Some(count(p.heap.size(a.a))) }
+    .Some(count(p.heap.as_span(a.a)?.bits / 8))
+}
+priv fn native_tuple_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_tuple(a.a) { .Some(count(p.heap.size(a.a))) } else { .None } }
+
+/// The place of a tuple's element that Erlang counts from 1.
+priv fn position(h: Heap, tuple: Term, i: Term) -> Option<u64> {
+    if !h.is_tuple(tuple) { return .None }
+    let n = i.as_count()?
+    if n == 0 || n > h.size(tuple) { .None } else { .Some(n - 1) }
+}
+priv fn native_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.field(a.b, position(p.heap, a.b, a.a)?)) }
+priv fn native_setelement(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let at = position(p.heap, a.b, a.a)?
+    let n = p.heap.size(a.b)
+    let t = p.heap.begin(KIND_TUPLE, n)
+    for i in 0..n { p.heap.push(if i == at { a.c } else { p.heap.field(a.b, i) }) }
+    .Some(t)
+}
+/// The largest tuple.
+priv const MAX_TUPLE: u64 = 16_777_215
+
+priv fn native_make_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = a.a.as_count()?
+    if n > MAX_TUPLE { return .None }
+    let t = p.heap.begin(KIND_TUPLE, n)
+    for _ in 0..n { p.heap.push(a.b) }
+    .Some(t)
+}
+priv fn native_make_tuple_with(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = a.a.as_count()?
+    if n > MAX_TUPLE { return .None }
+    let items: Vec<Term> = std.Vec.filled(n, a.b)
+    for e in p.heap.items(a.c)? {
+        if !p.heap.is_tuple(e) || p.heap.size(e) != 2 { return .None }
+        let i = p.heap.field(e, 0).as_count()?
+        if i == 0 || i > n { return .None }
+        items[i - 1] = p.heap.field(e, 1)
+    }
+    .Some(p.heap.tuple(items))
+}
+priv fn native_append_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_tuple(a.a) { return .None }
+    let n = p.heap.size(a.a)
+    let t = p.heap.begin(KIND_TUPLE, n + 1)
+    for i in 0..n { p.heap.push(p.heap.field(a.a, i)) }
+    p.heap.push(a.b)
+    .Some(t)
+}
+priv fn native_insert_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_tuple(a.b) { return .None }
+    let n = p.heap.size(a.b)
+    let at = a.a.as_count()?
+    if at == 0 || at > n + 1 { return .None }
+    let t = p.heap.begin(KIND_TUPLE, n + 1)
+    for i in 0..n + 1 { p.heap.push(if i + 1 < at { p.heap.field(a.b, i) } else if i + 1 == at { a.c } else { p.heap.field(a.b, i - 1) }) }
+    .Some(t)
+}
+priv fn native_delete_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let at = position(p.heap, a.b, a.a)?
+    let n = p.heap.size(a.b)
+    let t = p.heap.begin(KIND_TUPLE, n - 1)
+    for i in 0..n { if i != at { p.heap.push(p.heap.field(a.b, i)) } }
+    .Some(t)
+}
+priv fn native_tuple_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_tuple(a.a) { return .None }
+    let items: Vec<Term> = []
+    for i in 0..p.heap.size(a.a) { items.push(p.heap.field(a.a, i)) }
+    .Some(p.heap.list(items, NIL))
+}
+priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple(p.heap.items(a.a)?)) }
+
+priv fn native_append(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.list(p.heap.items(a.a)?, a.b)) }
+
+/// `A -- B`: without the first occurrence of each item of `B`.
+priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let items = p.heap.items(a.a)?
+    let gone = p.heap.items(a.b)?
+    let kept: Vec<Term> = []
+    // Sorted, so that a long list does not have to be searched from end to end.
+    gone.sort_by { x, y => compare(world, core.atoms, p.heap, x, y, true) }
+    let used: Vec<bool> = std.Vec.filled(gone.len(), false)
+    for x in items {
+        let low: u64 = 0
+        let high = gone.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if compare(world, core.atoms, p.heap, gone[middle], x, true) is .Less { low = middle + 1 } else { high = middle }
+        }
+        while low < gone.len() && used[low] && p.heap.equal(gone[low], x, true) { low += 1 }
+        if low < gone.len() && !used[low] && p.heap.equal(gone[low], x, true) { used[low] = true } else { kept.push(x) }
+    }
+    .Some(p.heap.list(kept, NIL))
+}
+priv fn native_reverse(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let done = a.b
+    let t = a.a
+    while t.is_cons() {
+        done = p.heap.cons(p.heap.head(t), done)
+        t = p.heap.tail(t)
+    }
+    if t.is_nil() { .Some(done) } else { .None }
+}
+priv fn native_member(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let t = a.b
+    while t.is_cons() {
+        if p.heap.equal(p.heap.head(t), a.a, true) { return .Some(truth(true)) }
+        t = p.heap.tail(t)
+    }
+    if t.is_nil() { .Some(truth(false)) } else { .None }
+}
+
+/// The first tuple in a list whose element `at` equals `key`. `[]` if there is none. A small integer finds each float that it becomes as a
+/// float, so beyond 2^53 also some that it is not equal to. That is so on the BEAM, and only this way round.
+priv fn find_tuple(h: Heap, key: Term, at: Term, list: Term) -> Option<Term> {
+    let i = at.as_count()?
+    if i == 0 { return .None }
+    let t = list
+    let as_float: Option<f64> = if key.is_small() { h.as_float(key) } else { .None }
+    while t.is_cons() {
+        let x = h.head(t)
+        if h.is_tuple(x) && h.size(x) >= i {
+            let y = h.field(x, i - 1)
+            if as_float is .Some(f) && h.is_float(y) { if h.float_value(y) == f { return .Some(x) } } else if h.equal(y, key, false) { return .Some(x) }
+        }
+        t = h.tail(t)
+    }
+    if t.is_nil() { .Some(NIL) } else { .None }
+}
+priv fn native_keyfind(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let t = find_tuple(p.heap, a.a, a.b, a.c)?
+    .Some(if t.is_nil() { truth(false) } else { t })
+}
+priv fn native_keymember(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(!find_tuple(p.heap, a.a, a.b, a.c)?.is_nil())) }
+priv fn native_keysearch(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let t = find_tuple(p.heap, a.a, a.b, a.c)?
+    let value = core.atoms.intern("value")
+    .Some(if t.is_nil() { truth(false) } else { p.heap.tuple([atom(value), t]) })
+}
+
+// ---- maps
+
+/// A map, or the failure that says what is there instead.
+priv fn need_map(mut core: Core, mut p: Process, m: Term) -> Option<()> {
+    if p.heap.is_map(m) { return .Some(()) }
+    let _ = core.fail(p.heap.tuple([atom(BADMAP), m]))
+    .None
+}
+priv fn no_key(mut core: Core, mut p: Process, key: Term) -> Option<Term> { core.fail(p.heap.tuple([atom(BADKEY), key])) }
+
+priv fn native_is_map_key(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.b)?
+    .Some(truth(map_get(world, core, p.heap, a.b, a.a) is .Some(_)))
+}
+priv fn native_map_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.a)?
+    .Some(count(p.heap.map_size(a.a)))
+}
+priv fn native_map_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.b)?
+    if map_get(world, core, p.heap, a.b, a.a) is .Some(v) { .Some(v) } else { no_key(mut core, mut p, a.a) }
+}
+priv fn native_maps_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_map_get(world, mut core, mut p, a) }
+priv fn native_maps_find(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.b)?
+    .Some(if map_get(world, core, p.heap, a.b, a.a) is .Some(v) { p.heap.tuple([atom(OK), v]) } else { atom(ERROR) })
+}
+priv fn native_maps_is_key(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_is_map_key(world, mut core, mut p, a) }
+priv fn native_maps_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.c)?
+    .Some(map_put(world, core, mut p.heap, a.c, a.a, a.b))
+}
+priv fn native_maps_update(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.c)?
+    if map_get(world, core, p.heap, a.c, a.a) is .None { return no_key(mut core, mut p, a.a) }
+    .Some(map_put(world, core, mut p.heap, a.c, a.a, a.b))
+}
+priv fn native_maps_remove(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.b)?
+    .Some(map_remove(world, core, mut p.heap, a.b, a.a))
+}
+priv fn native_maps_take(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.b)?
+    let .Some(v) = map_get(world, core, p.heap, a.b, a.a) else { return .Some(atom(ERROR)) }
+    let rest = map_remove(world, core, mut p.heap, a.b, a.a)
+    .Some(p.heap.tuple([v, rest]))
+}
+priv fn native_maps_keys(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.a)?
+    let items: Vec<Term> = []
+    for e in p.heap.entries(a.a) { items.push(e.key) }
+    .Some(p.heap.list(items, NIL))
+}
+priv fn native_maps_values(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.a)?
+    let items: Vec<Term> = []
+    for e in p.heap.entries(a.a) { items.push(e.value) }
+    .Some(p.heap.list(items, NIL))
+}
+priv fn native_maps_merge(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    need_map(mut core, mut p, a.a)?
+    need_map(mut core, mut p, a.b)?
+    .Some(map_merge(world, core, mut p.heap, a.a, a.b))
+}
+priv fn native_maps_from_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let entries: Vec<Entry> = []
+    for x in p.heap.items(a.a)? {
+        if !p.heap.is_tuple(x) || p.heap.size(x) != 2 { return .None }
+        entries.push(Entry { key: p.heap.field(x, 0), value: p.heap.field(x, 1) })
+    }
+    let unique = true
+    .Some(map_of(world, core, mut p.heap, move entries, mut unique))
+}
+priv fn native_maps_from_keys(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let entries: Vec<Entry> = []
+    for x in p.heap.items(a.a)? { entries.push(Entry { key: x, value: a.b }) }
+    let unique = true
+    .Some(map_of(world, core, mut p.heap, move entries, mut unique))
+}
+
+/// What `maps:iterator/1` and its relatives go through: `{K, V, Next}`, or with a list as the third argument all
+/// that are left in front of it. `Next` is another such tuple, `none`, or `[Path | Map]`, with which this is called again.
+/// `Path` says where in the tree to go on, as [[path_to]] makes it, or is a list of the keys that are left. For a flat map, which is
+/// answered at once, it is 0, and any other number up to that of its keys does the same.
+priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_map(a.b) { return .None }
+    let listed = a.c.is_cons() || a.c.is_nil()
+    let next = atom(NONE)
+    let found: Vec<Entry> = []
+    if a.a.is_cons() || a.a.is_nil() {
+        let t = a.a
+        while t.is_cons() && (listed || found.len() < STRIDE) {
+            let key = p.heap.head(t)
+            found.push(Entry { key, value: map_get(world, core, p.heap, a.b, key)? })
+            t = p.heap.tail(t)
+        }
+        if t.is_cons() { next = p.heap.cons(t, a.b) } else if !t.is_nil() { return .None }
+    } else {
+        if p.heap.is_tree(a.b) {
+            // As OTP does, of a negative one it takes the bits.
+            let path = if p.heap.is_kind(a.a, KIND_POSITIVE) { p.heap.word(a.a, 1) } else if a.a.is_small() { a.a.word >> 4 } else { return .None }
+            let from = hash_at(p.heap, p.heap.field(a.b, 1), path)?
+            if !gather(p.heap, p.heap.field(a.b, 1), FIRST_SHIFT, from, if listed { std.u64.MAX } else { STRIDE }, mut found) {
+                let least = term_hash(p.heap, found[found.len() - 1].key) + 1
+                next = p.heap.cons(count(path_to(p.heap, p.heap.field(a.b, 1), least)), a.b)
+            }
+        } else {
+            found = p.heap.entries(a.b)
+            if a.a.as_count()? > found.len() { return .None }
+        }
+    }
+    let i = found.len()
+    if listed {
+        let pairs = a.c
+        while i > 0 {
+            i -= 1
+            let pair = p.heap.tuple([found[i].key, found[i].value])
+            pairs = p.heap.cons(pair, pairs)
+        }
+        return .Some(pairs)
+    }
+    while i > 0 {
+        i -= 1
+        next = p.heap.tuple([found[i].key, found[i].value, next])
+    }
+    .Some(next)
+}
+/// Entries that one call answers.
+priv const STRIDE: u64 = 32
+
+// ---- funs
+
+priv fn native_make_fun(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = a.c.as_count()?
+    if n > 255 { return .None }
+    .Some(world.fun_of(mut p.heap, a.a.as_atom()?, a.b.as_atom()?, n.to_u32()))
+}
+
+/// Which version of a module it is.
+priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let f = a.a
+    let what = a.b
+    if !p.heap.is_fun(f) || !what.is_atom() { return .None }
+    let value: Term = if p.heap.is_kind(f, KIND_EXPORT) {
+        let e = world.named_by(p.heap, f)
+        match (what.word >> 4).to_u32() {
+            MODULE => atom(e.module)
+            NAME => atom(e.function)
+            ARITY => count(e.arity.to_u64())
+            TYPE => atom(EXTERNAL)
+            ENV => NIL
+            PID | INDEX | NEW_INDEX | UNIQ | NEW_UNIQ => atom(UNDEFINED)
+            _ => return .None
+        }
+    } else {
+        let l = identity(world, p.heap, f)
+        match (what.word >> 4).to_u32() {
+            MODULE => atom(l.module)
+            NAME => if l.function is .Some(name) { atom(name) } else { NIL }
+            ARITY => count(l.arity.to_u64())
+            TYPE => atom(LOCAL)
+            ENV => {
+                let items: Vec<Term> = []
+                for i in 0..l.free.to_u64() { items.push(p.heap.field(f, i + 1)) }
+                p.heap.list(items, NIL)
+            }
+            INDEX => l.old_index
+            NEW_INDEX => count(l.index.to_u64())
+            UNIQ => l.uniq
+            NEW_UNIQ => p.heap.binary(l.digest)
+            // Nobody remembers who made it.
+            PID => p.heap.address(HOST)
+            _ => return .None
+        }
+    }
+    .Some(p.heap.tuple([what, value]))
+}
+
+// ---- exceptions
+
+priv fn native_error(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.fail_with(ERROR, a.a) }
+priv fn native_error_with(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.failure.arguments = .Some(a.b)
+    // Only `error/3` has options, and only one of them means anything: what explains the error to people.
+    for o in p.heap.items(a.c) ?? [] {
+        if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(ERROR_INFO) && p.heap.is_map(p.heap.field(o, 1)) { core.failure.about = .Some(o) }
+    }
+    core.fail_with(ERROR, a.a)
+}
+/// Unlike [[native_error]] it is itself what failed.
+priv fn native_nif_error(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.fail(a.a) }
+priv fn native_exit(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.fail_with(EXIT, a.a) }
+priv fn native_throw(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { core.fail_with(THROW, a.a) }
+priv fn native_raise(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    // Not a failure: the function answers `badarg` if it cannot raise what it was given.
+    let class = a.a.as_atom()?
+    if class != ERROR && class != EXIT && class != THROW { return .Some(atom(BADARG)) }
+    let .Some(entries) = p.heap.items(a.c) else { return .Some(atom(BADARG)) }
+    let full: Vec<Term> = []
+    for e in entries {
+        if !p.heap.is_tuple(e) { return .Some(atom(BADARG)) }
+        // `{Fun, Arguments}` or `{Module, Function, ArityOrArguments}`, and then may come where it was.
+        let n = p.heap.size(e)
+        let named: u64 = if n > 0 && p.heap.is_fun(p.heap.field(e, 0)) { 2 } else { 3 }
+        if n != named && n != named + 1 { return .Some(atom(BADARG)) }
+        if named == 3 && !(p.heap.field(e, 0).is_atom() && p.heap.field(e, 1).is_atom()) { return .Some(atom(BADARG)) }
+        if n == named {
+            let fields: Vec<Term> = []
+            for i in 0..n { fields.push(p.heap.field(e, i)) }
+            fields.push(NIL)
+            full.push(p.heap.tuple(fields))
+        } else {
+            let place = p.heap.field(e, named)
+            if !place.is_cons() && !place.is_nil() { return .Some(atom(BADARG)) }
+            full.push(e)
+        }
+    }
+    let trace = p.heap.list(full, NIL)
+    core.failure.trace = .Some(trace)
+    core.fail_with(class, a.b)
+}
+
+// ---- the process dictionary
+
+/// Where the value of a key is.
+priv fn entry_of(p: Process, key: Term) -> Option<u64> {
+    let i: u64 = 0
+    while i < p.dictionary.len() {
+        if p.heap.equal(p.dictionary[i], key, true) { return .Some(i + 1) }
+        i += 2
+    }
+    .None
+}
+priv fn native_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(if entry_of(p, a.a) is .Some(i) { p.dictionary[i] } else { atom(UNDEFINED) }) }
+priv fn native_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if entry_of(p, a.a) is .Some(i) { return .Some(std.mem.replace(mut p.dictionary[i], move a.b)) }
+    p.dictionary.push(a.a)
+    p.dictionary.push(a.b)
+    .Some(atom(UNDEFINED))
+}
+priv fn native_erase(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(i) = entry_of(p, a.a) else { return .Some(atom(UNDEFINED)) }
+    let old = p.dictionary[i]
+    // The last pair takes the place.
+    let n = p.dictionary.len()
+    p.dictionary[i - 1] = p.dictionary[n - 2]
+    p.dictionary[i] = p.dictionary[n - 1]
+    p.dictionary.truncate(n - 2)
+    .Some(old)
+}
+priv fn native_get_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let pairs: Vec<Term> = []
+    for i in 0..p.dictionary.len() / 2 { pairs.push(p.heap.tuple([p.dictionary[2 * i], p.dictionary[2 * i + 1]])) }
+    .Some(p.heap.list(pairs, NIL))
+}
+/// The keys, or those that have this value.
+priv fn native_get_keys(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let keys: Vec<Term> = []
+    for i in 0..p.dictionary.len() / 2 { if is_absent(a.a) || p.heap.equal(p.dictionary[2 * i + 1], a.a, true) { keys.push(p.dictionary[2 * i]) } }
+    .Some(p.heap.list(keys, NIL))
+}
+priv fn native_erase_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let all = native_get_all(world, mut core, mut p, a)
+    p.dictionary.clear()
+    all
+}

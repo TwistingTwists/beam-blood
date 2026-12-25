@@ -1,0 +1,396 @@
+/// Compressed data: what `zlib` of OTP expects of machine code.
+///
+/// The compression itself is that of the system's library, which the host calls with [[Want.Flow]], one step at a time. What
+/// a program sees is here: the data that waits, whose turn it is and what may come next.
+namespace vm
+
+/// What the host's library shall do with a stream. Its functions have the same names in small letters.
+pub enum CodecWork {
+    Deflate { level: i32, method: i32, bits: i32, memory: i32, strategy: i32 },
+    Inflate { bits: i32 },
+    /// `sum`: answer with the checksum of the dictionary, which such a stream does not keep.
+    SetDictionary { bytes: Vec<u8>, sum: bool },
+    GetDictionary,
+    Reset,
+    Params { level: i32, strategy: i32 },
+    /// Takes at most `limit` bytes from the first blocks, and makes at most `most`. Of `waiting` bytes these are the first.
+    /// `flush` counts once there is nothing left. `reset`: from the beginning of a new stream.
+    Step { blocks: Vec<Vec<u8>>, limit: u64, most: u64, waiting: u64, flush: i32, reset: bool },
+    End,
+}
+
+/// What the library has said, and the checksum so far.
+pub struct CodecDone { pub code: i32, pub sum: u64, pub taken: u64, pub made: Vec<u8> }
+
+@derive(Copy, Eq)
+priv enum CodecState { Idle, Deflating, Inflating, Closed }
+
+/// A stream. Only its owner can use it. The reference to it has the same number.
+priv struct Codec {
+    number: u64, owner: u64, state: CodecState,
+    /// Without a header, so that the library keeps no checksum.
+    raw: bool,
+    /// What to do with data after the end: 0 is an error, 1 begins a new stream, 2 forgets it.
+    after_end: i64, at_end: bool,
+    /// The data that waits. The first block begins at `from`.
+    queue: Vec<Vec<u8>>, from: u64, waiting: u64,
+    /// A term that a program has left here.
+    stash: Option<Fragment>,
+    /// What to make of the next answer.
+    asked: Asked,
+}
+@derive(Copy)
+priv enum Asked { Plain, Started(CodecState), Summed, Listed, Tuned, Stepped { most: u64 }, Ended }
+
+priv fn install_codecs(mut vm: Vm) {
+    let m = "zlib"
+    vm.host_module(m)
+    vm.native(m, "open_nif", 0, codec_open)
+    vm.act(m, "close_nif", 1, act_codec_close)
+    vm.native(m, "set_controller_nif", 2, codec_give)
+    vm.act(m, "deflateInit_nif", 6, act_deflate_init)
+    vm.act(m, "deflateSetDictionary_nif", 2, act_deflate_dictionary)
+    vm.act(m, "deflateReset_nif", 1, act_deflate_reset)
+    vm.act(m, "deflateEnd_nif", 1, act_deflate_end)
+    vm.act(m, "deflateParams_nif", 3, act_deflate_params)
+    vm.act(m, "deflate_nif", 4, act_deflate)
+    vm.act(m, "inflateInit_nif", 3, act_inflate_init)
+    vm.act(m, "inflateSetDictionary_nif", 2, act_inflate_dictionary)
+    vm.act(m, "inflateGetDictionary_nif", 1, act_inflate_get_dictionary)
+    vm.act(m, "inflateReset_nif", 1, act_inflate_reset)
+    vm.act(m, "inflateEnd_nif", 1, act_inflate_end)
+    vm.act(m, "inflate_nif", 4, act_inflate)
+    vm.native(m, "getStash_nif", 1, codec_stash)
+    vm.native(m, "clearStash_nif", 1, codec_clear_stash)
+    vm.native(m, "setStash_nif", 2, codec_set_stash)
+    vm.native(m, "enqueue_nif", 2, codec_enqueue)
+}
+
+/// Fails with one of the atoms that `zlib` knows.
+priv fn wrong_codec(mut core: Core, name: str) -> Option<Term> {
+    let reason = atom(core.atoms.intern(name))
+    core.fail(reason)
+}
+
+priv fn codec_at(core: Core, number: u64) -> Option<u64> {
+    for i in 0..core.codecs.len() { if core.codecs[i].number == number { return .Some(i) } }
+    .None
+}
+/// The place of the caller's stream. `None` has a reason already, if it is not simply a bad argument.
+priv fn own_codec(mut core: Core, p: Process, t: Term) -> Option<u64> {
+    let i = codec_at(core, p.heap.resource_number(t, CODEC)?)?
+    if core.codecs[i].owner != p.me {
+        let _ = wrong_codec(mut core, "not_on_controlling_process")
+        return .None
+    }
+    .Some(i)
+}
+/// The same, for what works only in this state.
+priv fn codec_in(mut core: Core, p: Process, t: Term, state: CodecState) -> Option<u64> {
+    let i = own_codec(mut core, p, t)?
+    if core.codecs[i].state != state {
+        let _ = wrong_codec(mut core, if state == .Idle { "already_initialized" } else { "not_initialized" })
+        return .None
+    }
+    .Some(i)
+}
+/// A C `int`.
+priv fn as_int(t: Term) -> Option<i32> {
+    let n = t.as_small()?
+    if n > 0x7fff_ffff || n < -0x8000_0000 { .None } else { .Some(n.to_i32()) }
+}
+
+/// Hands the work to the host. The call starts over when the answer is there.
+priv fn on_codec(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, i: u64, asked: Asked, move work: CodecWork) -> Option<Term> {
+    let number = new_request(mut core, mut p)?
+    core.codecs[i].asked = asked
+    let codec = core.codecs[i].number
+    core.requests.push(Request { from: cx.self_pid(), what: .Flow { number, codec, work: move work } })
+    .None
+}
+/// The answer, if it is there, which may be a failure.
+priv fn codec_answer(mut core: Core, mut p: Process, mut there: bool) -> Option<Term> {
+    let t = host_answer(mut p)?
+    there = true
+    if p.heap.field(t, 0).is(OK) { .Some(p.heap.field(t, 1)) } else { core.fail(p.heap.field(t, 1)) }
+}
+
+/// The answer of the host to a [[Want.Flow]].
+pub fn Vm.flowed(mut vm: Vm, number: u64, codec: u64, move done: CodecDone) -> Message {
+    let h = Heap.new()
+    std.mem.swap(mut h.blobs, mut vm.core.blobs)
+    let t = codec_term(mut vm.core, mut h, codec, move done)
+    let answer = h.export(t)
+    for i in h.own.held { h.blobs.release(i) }
+    h.own.held.clear()
+    std.mem.swap(mut h.blobs, mut vm.core.blobs)
+    .Answer { number, answer: move answer }
+}
+
+/// `{ok, Answer}` or `{error, Reason}`.
+priv fn codec_term(mut core: Core, mut h: Heap, number: u64, move done: CodecDone) -> Term {
+    let CodecDone { code, sum, taken, made } = move done
+    let code = code
+    let good: Option<Term> = .None
+    // Its process may have ended meanwhile.
+    if codec_at(core, number) is .Some(codec) {
+        match core.codecs[codec].asked {
+            .Started(state) => if code == 0 { core.codecs[codec].state = state }
+            .Summed => if code == 0 { good = .Some(h.unsigned(sum)) }
+            .Listed => if code >= 0 { good = .Some(h.binary_of(move made)) }
+            .Ended => {
+                let unread = core.codecs[codec].waiting > 0 || core.codecs[codec].state == .Inflating && !core.codecs[codec].at_end
+                if code == 0 && unread { code = -3 }
+                forget_input(mut core, mut h.blobs, codec)
+                core.codecs[codec].state = .Idle
+            }
+            .Tuned => if taken != 0 { code = -2 }
+            .Stepped { most } => {
+                take_input(mut core, codec, taken)
+                let waiting = core.codecs[codec].waiting
+                if code == 1 { core.codecs[codec].at_end = true }
+                if code >= 0 || code == -5 {
+                    if taken == 0 && made.is_empty() && waiting != 0 { code = -3 } else {
+                        let n = made.len()
+                        let list = if n == 0 { NIL } else {
+                            let bytes = h.binary_of(move made)
+                            h.cons(bytes, NIL)
+                        }
+                        good = .Some(if waiting == 0 && n < most { h.tuple([atom(core.atoms.intern("finished")), list]) } else if code != 2 { h.tuple([atom(core.atoms.intern("continue")), list]) } else {
+                            let sum = h.unsigned(sum)
+                            h.tuple([atom(core.atoms.intern("need_dictionary")), sum, list])
+                        })
+                    }
+                }
+            }
+            .Plain => { }
+        }
+    }
+    if good is .Some(t) { return h.tuple([atom(OK), t]) }
+    let name = match code { 0 => "ok", 1 => "stream_end", -2 => "stream_error", -3 => "data_error", -4 => "mem_error", -5 => "buf_error", -6 => "version_error", _ => "unknown_error" }
+    let what = atom(core.atoms.intern(name))
+    h.tuple([if code == -2 || code == -3 { atom(ERROR) } else { atom(OK) }, what])
+}
+
+/// Drops what waits, and the stash with it.
+priv fn forget_input(mut core: Core, mut blobs: Blobs, codec: u64) {
+    let stash = core.codecs[codec].stash.take()
+    if move stash is .Some(f) { blobs.drop(move f) }
+    core.codecs[codec].queue.clear()
+    core.codecs[codec].from = 0
+    core.codecs[codec].waiting = 0
+}
+/// The library has read this many bytes.
+priv fn take_input(mut core: Core, codec: u64, n: u64) {
+    let left = n
+    core.codecs[codec].waiting -= n
+    let whole: u64 = 0
+    let from = core.codecs[codec].from
+    while left > 0 {
+        let here = core.codecs[codec].queue[whole].len() - from
+        if left < here {
+            from += left
+            break
+        }
+        left -= here
+        from = 0
+        whole += 1
+    }
+    core.codecs[codec].from = from
+    if whole > 0 { core.codecs[codec].queue = core.codecs[codec].queue[whole..].to_vec() }
+}
+
+/// Nothing leads to a stream any more, or its table entry goes with the machine.
+priv fn end_codec(mut core: Core, mut blobs: Blobs, codec: u64) {
+    let .Some(i) = codec_at(core, codec) else { return }
+    let .Some(c) = core.codecs.try_remove(i) else { return }
+    if c.state == .Deflating || c.state == .Inflating { core.requests.push(Request { from: pid_of(c.owner), what: .Flow { number: 0, codec, work: .End } }) }
+    let Codec { stash, .. } = move c
+    if move stash is .Some(f) { blobs.drop(move f) }
+}
+
+// ---- functions
+
+priv fn codec_open(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.unique += 1
+    let n = core.unique
+    core.codecs.push(Codec { number: n, owner: p.me, state: .Idle, raw: false, after_end: 2, at_end: false, queue: [], from: 0, waiting: 0, stash: .None, asked: .Plain })
+    .Some(p.heap.numbered(n, CODEC, n))
+}
+priv fn act_codec_close(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let n = own_codec(mut core, p, a.a)?
+    let state = core.codecs[n].state
+    if state == .Closed { return wrong_codec(mut core, "not_initialized") }
+    let codec = core.codecs[n].number
+    if state != .Idle { core.requests.push(Request { from: cx.self_pid(), what: .Flow { number: 0, codec, work: .End } }) }
+    let stash = core.codecs[n].stash.take()
+    if move stash is .Some(f) { p.heap.blobs.drop(move f) }
+    core.codecs[n].state = .Closed
+    .Some(atom(OK))
+}
+priv fn codec_give(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = p.heap.resource_number(a.a, CODEC)?
+    let to = p.heap.as_address(a.b)?
+    let n = own_codec(mut core, p, a.a)?
+    core.codecs[n].owner = to
+    .Some(atom(OK))
+}
+
+priv fn act_deflate_init(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let _ = p.heap.resource_number(a.a, CODEC)?
+    let (level, method, bits, memory, strategy) = (as_int(a.b)?, as_int(a.c)?, as_int(a.d)?, as_int(Term { word: core.x[4] })?, as_int(Term { word: core.x[5] })?)
+    let n = codec_in(mut core, p, a.a, .Idle)?
+    core.codecs[n].raw = bits < 0
+    core.codecs[n].at_end = false
+    on_codec(mut core, mut p, cx, n, .Started(.Deflating), .Deflate { level, method, bits, memory, strategy })
+}
+priv fn act_inflate_init(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let _ = p.heap.resource_number(a.a, CODEC)?
+    let (bits, after_end) = (as_int(a.b)?, as_int(a.c)?)
+    let n = codec_in(mut core, p, a.a, .Idle)?
+    core.codecs[n].raw = bits < 0
+    core.codecs[n].at_end = false
+    core.codecs[n].after_end = after_end.to_i64()
+    on_codec(mut core, mut p, cx, n, .Started(.Inflating), .Inflate { bits })
+}
+
+priv fn set_dictionary(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, state: CodecState) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let _ = p.heap.resource_number(a.a, CODEC)?
+    let bytes = (if p.heap.is_binary(a.b) { p.heap.binary_bytes(a.b)? } else { io_bytes(p.heap, a.b)? })
+    let n = codec_in(mut core, p, a.a, state)?
+    let sum = core.codecs[n].raw
+    on_codec(mut core, mut p, cx, n, if state == .Deflating { .Summed } else { .Plain }, .SetDictionary { bytes: move bytes, sum })
+}
+priv fn act_deflate_dictionary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { set_dictionary(mut core, mut p, cx, a, .Deflating) }
+priv fn act_inflate_dictionary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { set_dictionary(mut core, mut p, cx, a, .Inflating) }
+
+priv fn act_inflate_get_dictionary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let n = codec_in(mut core, p, a.a, .Inflating)?
+    on_codec(mut core, mut p, cx, n, .Listed, .GetDictionary)
+}
+
+priv fn reset_codec(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, state: CodecState) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let n = codec_in(mut core, p, a.a, state)?
+    core.codecs[n].at_end = false
+    forget_input(mut core, mut p.heap.blobs, n)
+    on_codec(mut core, mut p, cx, n, .Plain, .Reset)
+}
+priv fn act_deflate_reset(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { reset_codec(mut core, mut p, cx, a, .Deflating) }
+priv fn act_inflate_reset(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { reset_codec(mut core, mut p, cx, a, .Inflating) }
+
+priv fn end_stream(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, state: CodecState) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let n = codec_in(mut core, p, a.a, state)?
+    on_codec(mut core, mut p, cx, n, .Ended, .End)
+}
+priv fn act_deflate_end(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { end_stream(mut core, mut p, cx, a, .Deflating) }
+priv fn act_inflate_end(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { end_stream(mut core, mut p, cx, a, .Inflating) }
+
+priv fn act_deflate_params(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let _ = p.heap.resource_number(a.a, CODEC)?
+    let (level, strategy) = (as_int(a.b)?, as_int(a.c)?)
+    let n = codec_in(mut core, p, a.a, .Deflating)?
+    on_codec(mut core, mut p, cx, n, .Tuned, .Params { level, strategy })
+}
+
+priv fn step_codec(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, state: CodecState) -> Option<Term> {
+    let there = false
+    let t = codec_answer(mut core, mut p, mut there)
+    if there { return t }
+    let _ = p.heap.resource_number(a.a, CODEC)?
+    let (limit, most, flush) = (as_int(a.b)?, as_int(a.c)?, as_int(a.d)?)
+    if limit < 0 || most < 0 { return .None }
+    let n = codec_in(mut core, p, a.a, state)?
+    let reset = false
+    if state == .Inflating && core.codecs[n].at_end && core.codecs[n].waiting > 0 {
+        match core.codecs[n].after_end {
+            0 => return wrong_codec(mut core, "data_error")
+            1 => {
+                reset = true
+                core.codecs[n].at_end = false
+            }
+            2 => forget_input(mut core, mut p.heap.blobs, n)
+            _ => { }
+        }
+    }
+    let blocks: Vec<Vec<u8>> = []
+    let all: u64 = 0
+    let from = core.codecs[n].from
+    for b in core.codecs[n].queue {
+        if all >= limit.to_u64() { break }
+        let to = std.num.min(b.len(), from + limit.to_u64())
+        blocks.push(b[from..to].to_vec())
+        all += to - from
+        from = 0
+    }
+    p.reductions += all / 64
+    let waiting = core.codecs[n].waiting
+    on_codec(mut core, mut p, cx, n, .Stepped { most: most.to_u64() }, .Step { blocks: move blocks, limit: limit.to_u64(), most: most.to_u64(), waiting, flush, reset })
+}
+priv fn act_deflate(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { step_codec(mut core, mut p, cx, a, .Deflating) }
+priv fn act_inflate(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { step_codec(mut core, mut p, cx, a, .Inflating) }
+
+/// Adds the binaries of a list. After the first 256 the caller has to come again.
+priv fn codec_enqueue(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = own_codec(mut core, p, a.a)?
+    let state = core.codecs[n].state
+    if state != .Deflating && state != .Inflating { return wrong_codec(mut core, "not_initialized") }
+    let all: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    let t = a.b
+    let count: u64 = 0
+    while t.is_cons() && count < 256 {
+        let b = p.heap.head(t)
+        if !p.heap.is_binary(b) { return .None }
+        let bytes = p.heap.binary_bytes(b)?
+        size += bytes.len()
+        if !bytes.is_empty() { all.push(move bytes) }
+        t = p.heap.tail(t)
+        count += 1
+    }
+    if !t.is_cons() && !t.is_nil() { return .None }
+    for b in move all { core.codecs[n].queue.push(move b) }
+    core.codecs[n].waiting += size
+    .Some(if t.is_nil() { atom(OK) } else { p.heap.tuple([atom(core.atoms.intern("continue")), t]) })
+}
+
+priv fn codec_stash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = own_codec(mut core, p, a.a)?
+    if core.codecs[n].stash is .None { return .Some(atom(core.atoms.intern("empty"))) }
+    let f = core.codecs[n].stash.take()?
+    let t = p.heap.import_copy(f)
+    core.codecs[n].stash = .Some(move f)
+    .Some(p.heap.tuple([atom(OK), t]))
+}
+priv fn codec_clear_stash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = own_codec(mut core, p, a.a)?
+    let stash = core.codecs[n].stash.take()
+    if move stash is .Some(f) { p.heap.blobs.drop(move f) } else { return wrong_codec(mut core, "error") }
+    .Some(atom(OK))
+}
+priv fn codec_set_stash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = own_codec(mut core, p, a.a)?
+    if core.codecs[n].stash is .Some(_) { return wrong_codec(mut core, "error") }
+    core.codecs[n].stash = .Some(p.heap.export(a.b))
+    .Some(atom(OK))
+}

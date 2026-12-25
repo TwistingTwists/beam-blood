@@ -1,0 +1,56 @@
+/// Funs that were made here and funs that came from outside.
+namespace vm
+
+/// What a fun is, apart from what it captured.
+///
+/// The first word of a local fun is the number of its [[Lambda]]. A fun may also come from outside, in the external
+/// format, and belong to a module, or a version of one, that is not loaded. Then its first word is a tuple that says what
+/// it is, and calling it looks for the code. So a fun is a value like any other: it needs no entry in a table that all
+/// processes share.
+priv struct Identity {
+    module: u32,
+    /// `None` if the module that would know is not loaded.
+    function: Option<u32>,
+    arity: u32, free: u32,
+    /// The place in the module, and that and a checksum as versions of OTP before 5 counted them.
+    index: u32, old_index: Term, uniq: Term,
+    /// The MD5 of the module.
+    digest: Vec<u8>,
+}
+
+/// Finds the code of a fun that came from outside.
+priv fn lambda_like(world: World, module: u32, index: u32, digest: [u8]) -> Option<u64> {
+    let i = world.lambdas.len()
+    while i > 0 {
+        i -= 1
+        let l = world.lambdas[i]
+        if l.module == module && l.index == index && std.slice.eq(world.modules[l.unit.to_u64()].md5, digest) { return .Some(i) }
+    }
+    .None
+}
+
+/// The number of the [[Lambda]] of a local fun. `None` if it is not loaded.
+@inline
+priv fn lambda_of(world: World, h: Heap, f: Term) -> Option<u64> {
+    let id = h.field(f, 0)
+    if id.is_boxed() { lambda_like(world, h.field(id, 0).as_atom()?, h.field(id, 1).as_count()?.to_u32(), h.binary_bytes(h.field(id, 5))?) } else { .Some(id.word >> 4) }
+}
+
+priv fn identity(world: World, h: Heap, f: Term) -> Identity {
+    let free = h.size(f).to_u32() - 1
+    if lambda_of(world, h, f) is .Some(i) {
+        let l = world.lambdas[i]
+        return Identity { module: l.module, function: .Some(l.function), arity: l.arity & ~GONE, free, index: l.index, old_index: count(l.index.to_u64()), uniq: count(l.uniq), digest: world.modules[l.unit.to_u64()].md5.clone() }
+    }
+    let id = h.field(f, 0)
+    Identity {
+        module: h.field(id, 0).as_atom() ?? UNDEFINED, function: .None, arity: (h.field(id, 2).as_count() ?? 0).to_u32(), free,
+        index: (h.field(id, 1).as_count() ?? 0).to_u32(), old_index: h.field(id, 3), uniq: h.field(id, 4), digest: h.binary_bytes(h.field(id, 5)) ?? [],
+    }
+}
+
+/// The first word of a fun that is not loaded.
+priv fn stranger(mut h: Heap, module: u32, index: u32, arity: u32, old_index: Term, uniq: Term, digest: [u8]) -> Term {
+    let bytes = h.binary(digest)
+    h.tuple([atom(module), count(index.to_u64()), count(arity.to_u64()), old_index, uniq, bytes])
+}

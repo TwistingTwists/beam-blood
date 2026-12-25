@@ -1,0 +1,104 @@
+namespace vm
+
+/// Of all sizes, for most of what is wrong with numbers is wrong at the edges.
+priv fn a_small(mut seed: u64) -> i64 {
+    let n = next(mut seed).to_i64() >> (4 + next(mut seed) % 60).to_i64()
+    match next(mut seed) % 8 { 0 => n % 4, 1 => (1i64 << 59) - 1 - (n & 1), 2 => -(1i64 << 59) + (n & 1), _ => n }
+}
+
+test "operations on small numbers agree with the standard library, or leave it to others" {
+    let seed: u64 = 3
+    let left: u64 = 0
+    for _ in 0..20000 {
+        let a = a_small(mut seed)
+        let b = a_small(mut seed)
+        // What an operation on terms does with numbers that it takes for small.
+        for what in [WholeOp.Multiply, .Quotient, .Rest, .And, .Or, .Xor, .Left, .Right] {
+            let b = if what == .Left || what == .Right { b & 127 } else { b }
+            let x = std.bigint.BigInt.from_i64(a)
+            let y = std.bigint.BigInt.from_i64(b)
+            let right: Option<std.bigint.BigInt> = match what {
+                .Multiply => .Some(x.mul(y))
+                .Quotient => if b == 0 { .None } else { .Some(x.div(y)?) }
+                .Rest => if b == 0 { .None } else { .Some(x.rem(y)?) }
+                .And => .Some(x.bit_and(y))
+                .Or => .Some(x.bit_or(y))
+                .Xor => .Some(x.bit_xor(y))
+                .Left => .Some(x.shl(b.to_u64()))
+                .Right => .Some(x.shr(b.to_u64()))
+            }
+            match on_small(what, small(a).word, small(b).word) {
+                .Some(word) => {
+                    let .Some(z) = right else { assert false; return }
+                    assert Term { word: word | TAG_SMALL }.is_small() && word & 15 == 0
+                    assert std.bigint.BigInt.from_i64(word.to_i64() >> 4).to_str() == z.to_str()
+                }
+                .None => {
+                    left += 1
+                    // Only what is no small number may be left to others, and shifts by many bits.
+                    if right is .Some(z) && b < 60 { assert z.shr(59).to_str() != "0" && z.shr(59).to_str() != "-1" }
+                }
+            }
+        }
+    }
+    assert left > 1000
+}
+
+test "CRC-32 in steps of 16 bytes is that of single bits" {
+    let tables = crc_tables()
+    assert crc32(tables, 0, b"123456789") == 0xcbf4_3926
+    let seed: u64 = 5
+    let bytes: Vec<u8> = []
+    for n in 0u64..200 {
+        let sum: u32 = 0xffff_ffff
+        for b in bytes {
+            sum ^= b.to_u32()
+            for _ in 0..8u64 { sum = if sum & 1 == 1 { sum >> 1 ^ CRC_POLYNOMIAL } else { sum >> 1 } }
+        }
+        assert crc32(tables, 0, bytes) == sum ^ 0xffff_ffff
+        let cut = n / 3
+        assert crc32(tables, crc32(tables, 0, bytes[0..cut]), bytes[cut..]) == crc32(tables, 0, bytes)
+        bytes.push((next(mut seed) & 255).to_u8())
+    }
+}
+
+test "the time offset stays until it is wrong by a millisecond" {
+    let c = Vm.new().core.clock
+    c.tell(1_000_000_000, 5_000_000_000)
+    assert c.offset == 4_000_000_000
+    c.tell(2_000_000_000, 6_000_900_000)
+    assert c.offset == 4_000_000_000 && c.monotonic == 2_000_000_000 && c.system == 6_000_900_000
+    c.tell(3_000_000_000, 7_001_000_001)
+    assert c.offset == 4_001_000_001
+    c.tell(4_000_000_000, 7_000_000_000)
+    assert c.offset == 3_000_000_000
+}
+
+test "a compiled pattern is kept as long as a term leads to it, and its place is used again" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    let of = "a(?<n>b)"
+    let first = pattern_term(mut vm.core, mut h, regex.compile(std.bytes.of_str(of), regex.Options {})?)
+    let .Some((slot, utf)) = as_pattern(vm.core, h, first) else { assert false; return }
+    assert slot == 0 && !utf && vm.core.patterns.all[0] is .Some(_)
+    let second = pattern_term(mut vm.core, mut h, regex.compile(b"c", regex.Options { utf: true })?)
+    assert as_pattern(vm.core, h, second) == .Some((1, true))
+    assert as_pattern(vm.core, h, NIL).is_none()
+    // Only the second one is still of use.
+    let kept = [second.word]
+    let none: Vec<u64> = []
+    let a: Vec<Term> = []
+    let b: Vec<Term> = []
+    let c: Vec<Term> = []
+    h.collect(true, mut kept[..], mut none[..], mut a[..], mut b[..], mut c[..])
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    vm.end_resources()
+    assert vm.core.patterns.all[0].is_none() && vm.core.patterns.all[1] is .Some(_)
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    let third = pattern_term(mut vm.core, mut h, regex.compile(b"d", regex.Options {})?)
+    assert as_pattern(vm.core, h, third) == .Some((0, false))
+    let fourth = pattern_term(mut vm.core, mut h, regex.compile(b"e", regex.Options {})?)
+    assert as_pattern(vm.core, h, fourth) == .Some((2, false))
+    assert as_pattern(vm.core, h, Term { word: kept[0] }) == .Some((1, true))
+}

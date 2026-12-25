@@ -1,0 +1,201 @@
+/// Built-in functions about loading modules. The files are the host's, so most of them ask it: [[Request]].
+///
+/// They stand in for the code server of OTP, which runs on lower ones, until this engine can start it.
+namespace vm
+
+/// A module a program has as a binary.
+priv struct Brought { number: u64, module: u32, path: str, bytes: Vec<u8> }
+
+priv fn install_modules(mut vm: Vm) {
+    let m = "code"
+    vm.act(m, "ensure_loaded", 1, act_ensure_loaded)
+    vm.act(m, "ensure_modules_loaded", 1, act_ensure_all_loaded)
+    vm.act(m, "load_file", 1, act_load_file)
+    vm.act(m, "load_abs", 1, act_load_abs)
+    vm.act(m, "load_binary", 3, act_load_binary)
+    vm.act(m, "get_object_code", 1, act_object_code)
+    vm.act(m, "which", 1, act_which)
+    vm.act(m, "all_available", 0, act_all_available)
+    vm.native(m, "all_loaded", 0, native_all_loaded)
+    vm.native(m, "is_loaded", 1, native_is_loaded)
+    vm.native("code_server", "is_loaded", 1, native_is_loaded)
+    vm.native("erlang", "loaded", 0, native_loaded)
+    vm.act("erlang", "load_nif", 2, act_load_nif)
+}
+
+/// The answer of the host to an earlier request.
+priv fn host_answer(mut p: Process) -> Option<Term> {
+    if p.asking == 0 { return .None }
+    let t = p.forget(0)?
+    p.asking = 0
+    .Some(t)
+}
+
+/// The number of a new request, or `None` if there is one already whose answer has not come. The call starts over
+/// when it has.
+priv fn new_request(mut core: Core, mut p: Process) -> Option<u64> {
+    p.pause = true
+    if p.asking != 0 { return .None }
+    core.unique += 1
+    p.asking = core.unique
+    .Some(core.unique)
+}
+
+priv fn load_again(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, module: u32) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let number = new_request(mut core, mut p)?
+    if hatching_at(core, module) is .Some(i) { core.hatching[i].waiting.push(Waiter { process: p.me, number }) } else { core.requests.push(Request { from: cx.self_pid(), what: .Again { number, module } }) }
+    .None
+}
+priv fn act_ensure_loaded(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let module = a.a.as_atom()?
+    if p.asking == 0 && world.module_index.contains(module) { return .Some(p.heap.tuple([atom(MODULE), a.a])) }
+    load_again(mut core, mut p, cx, module)
+}
+/// One after the other: after each the call starts over.
+priv fn act_ensure_all_loaded(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let names: Vec<u32> = []
+    for t in p.heap.items(a.a)? { names.push(t.as_atom()?) }
+    let without: Vec<Term> = []
+    for m in names {
+        if world.module_index.contains(m) { continue }
+        if world.missing.contains(m) {
+            without.push(p.heap.tuple([atom(m), atom(NOFILE)]))
+            continue
+        }
+        if hatching_at(core, m) is .Some(i) { core.hatching[i].waiting.push(Waiter { process: p.me, number: 0 }) } else { core.requests.push(Request { from: cx.self_pid(), what: .Module(m) }) }
+        p.pause = true
+        return .None
+    }
+    if without.is_empty() { return .Some(atom(OK)) }
+    let list = p.heap.list(without, NIL)
+    .Some(p.heap.tuple([atom(ERROR), list]))
+}
+priv fn act_load_file(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { load_again(mut core, mut p, cx, a.a.as_atom()?) }
+priv fn act_load_abs(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let path = text_of(p.heap, a.a)?
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let number = new_request(mut core, mut p)?
+    core.requests.push(Request { from: cx.self_pid(), what: .File { number, path } })
+    .None
+}
+priv fn act_load_binary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let module = a.a.as_atom()?
+    let path = text_of(p.heap, a.b)?
+    let bytes = p.heap.binary_bytes(a.c)?
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let number = new_request(mut core, mut p)?
+    core.brought.push(Brought { number, module, path, bytes: move bytes })
+    .None
+}
+
+/// Loads what a program has brought in the turn that just ended, and leaves the answer for its next.
+priv fn load_brought(mut vm: Vm, mut p: Process) {
+    let all = std.mem.replace(mut vm.core.brought, [])
+    for b in all {
+        let done = try vm.load_as(b.bytes, b.path, .Some(b.module))
+        if hatching_at(vm.core, b.module) is .Some(i) && done is .Ok(_) {
+            vm.core.hatching[i].waiting.push(Waiter { process: p.me, number: b.number })
+            continue
+        }
+        let t = if done is .Ok(_) { p.heap.tuple([atom(MODULE), atom(b.module)]) } else { p.heap.tuple([atom(ERROR), atom(BADFILE)]) }
+        p.keep(0, t)
+    }
+}
+
+/// What to tell a process whose request for a module the host has served, for [[Want.Module]] without a number. `None`
+/// if it has to wait until the module's `on_load` function has returned: then the engine tells it itself.
+pub fn Vm.answer_load(mut vm: Vm, from: actor.Pid, number: Option<u64>, outcome: Result<u32, LoadFailure>) -> Option<Message> {
+    if outcome is .Ok(m) { if hatching_at(vm.core, m) is .Some(i) {
+        vm.core.hatching[i].waiting.push(Waiter { process: from.raw(), number: number ?? 0 })
+        return .None
+    } }
+    .Some(if number is .Some(n) { vm.loaded(n, outcome) } else { .Wake })
+}
+
+/// Whether the host has loaded a module as [[Want.File]] or [[Want.Again]] asks, and which.
+fn Vm.loaded(vm: Vm, number: u64, module: Result<u32, LoadFailure>) -> Message {
+    let h = Heap.new()
+    let t = match module { .Ok(m) => h.tuple([atom(MODULE), atom(m)]), .Err(.NoFile) => h.tuple([atom(ERROR), atom(NOFILE)]), .Err(.BadFile) => h.tuple([atom(ERROR), atom(BADFILE)]), .Err(.OnLoad) => h.tuple([atom(ERROR), atom(ON_LOAD_FAILURE)]) }
+    .Answer { number, answer: h.export_flat(t) }
+}
+@derive(Copy)
+pub enum LoadFailure { NoFile, BadFile, OnLoad }
+
+/// The file of a module and what is in it.
+pub fn Vm.object(vm: Vm, number: u64, module: u32, found: Option<(str, Vec<u8>)>) -> Message {
+    let h = Heap.new()
+    let t = atom(ERROR)
+    if found is .Some(f) {
+        let bytes = h.binary(f.1)
+        let path = character_list(mut h, std.bytes.of_str(f.0), NIL)
+        t = h.tuple([atom(module), bytes, path])
+    }
+    .Answer { number, answer: h.export_flat(t) }
+}
+
+/// The names and paths of all modules the host has. Those that came from elsewhere are added here.
+pub fn Vm.available(vm: Vm, number: u64, files: Vec<(str, str)>) -> Message {
+    let h = Heap.new()
+    let all: Vec<Term> = []
+    let named: Map<str, bool> = Map.new()
+    let add = files.clone()
+    for m in vm.world.modules { add.push((vm.core.atoms.name(m.name).to_owned(), m.path.clone())) }
+    for f in add {
+        if named.contains(f.0) { continue }
+        let _ = named.insert(f.0.clone(), true)
+        let loaded = false
+        let path = f.1.clone()
+        if vm.core.atoms.find(f.0) is .Some(m) { if vm.world.module_index.lookup(m) is .Some(i) {
+            loaded = true
+            path = vm.world.modules[i.to_u64()].path.clone()
+        } }
+        let name = character_list(mut h, std.bytes.of_str(f.0), NIL)
+        let place = character_list(mut h, std.bytes.of_str(path), NIL)
+        all.push(h.tuple([name, place, truth(loaded)]))
+    }
+    let t = h.list(all, NIL)
+    .Answer { number, answer: h.export_flat(t) }
+}
+
+priv fn object_code(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, module: u32) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let number = new_request(mut core, mut p)?
+    core.requests.push(Request { from: cx.self_pid(), what: .Object { number, module } })
+    .None
+}
+priv fn act_object_code(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { object_code(mut core, mut p, cx, a.a.as_atom()?) }
+priv fn act_which(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let module = a.a.as_atom()?
+    if p.asking == 0 { if world.module_index.lookup(module) is .Some(i) { return .Some(character_list(mut p.heap, std.bytes.of_str(world.modules[i.to_u64()].path), NIL)) } }
+    let t = object_code(mut core, mut p, cx, module)?
+    .Some(if p.heap.is_tuple(t) { p.heap.field(t, 2) } else { atom(core.atoms.intern("non_existing")) })
+}
+priv fn act_all_available(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let number = new_request(mut core, mut p)?
+    core.requests.push(Request { from: cx.self_pid(), what: .Available { number } })
+    .None
+}
+
+/// The version of each module that a call from outside reaches, and not those before it.
+priv fn newest(world: World) -> Vec<u32> { world.module_index.values_view().to_vec() }
+
+priv fn native_all_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let all: Vec<Term> = []
+    for i in newest(world) {
+        let path = character_list(mut p.heap, std.bytes.of_str(world.modules[i.to_u64()].path), NIL)
+        all.push(p.heap.tuple([atom(world.modules[i.to_u64()].name), path]))
+    }
+    .Some(p.heap.list(all, NIL))
+}
+priv fn native_is_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(i) = world.module_index.lookup(a.a.as_atom()?) else { return .Some(truth(false)) }
+    let path = character_list(mut p.heap, std.bytes.of_str(world.modules[i.to_u64()].path), NIL)
+    .Some(p.heap.tuple([atom(FILE), path]))
+}
+priv fn native_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let all: Vec<Term> = []
+    for i in newest(world) { all.push(atom(world.modules[i.to_u64()].name)) }
+    .Some(p.heap.list(all, NIL))
+}

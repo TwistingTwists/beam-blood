@@ -1,0 +1,205 @@
+/// Functions that OTP keeps for its own modules, and the rest of the small ones.
+namespace vm
+
+priv fn install_internal(mut vm: Vm) {
+    let i = "erts_internal"
+    vm.native(i, "scheduler_wall_time", 1, internal_scheduler_wall_time)
+    vm.native(i, "system_check", 1, internal_system_check)
+    vm.native(i, "term_type", 1, internal_term_type)
+    vm.native(i, "map_to_tuple_keys", 1, internal_map_to_tuple_keys)
+    vm.native(i, "map_hashmap_children", 1, internal_map_hashmap_children)
+    vm.native(i, "perf_counter_unit", 0, native_time_unit)
+    vm.native(i, "no_aux_work_threads", 0, internal_one)
+    vm.native(i, "is_process_executing_dirty", 1, internal_never)
+    vm.native(i, "check_dirty_process_code", 2, internal_never)
+    vm.native(i, "gather_alloc_histograms", 1, internal_never)
+    vm.native(i, "gather_carrier_info", 1, internal_never)
+    let m = "erlang"
+    vm.native(m, "md5_init", 0, native_md5_init)
+    vm.native(m, "md5_update", 2, native_md5_update)
+    vm.native(m, "md5_final", 1, native_md5_final)
+    vm.native(m, "adler32", 2, native_adler32_from)
+    vm.native(m, "adler32_combine", 3, native_adler32_combine)
+    vm.native(m, "external_size", 1, native_external_size)
+    vm.native(m, "external_size", 2, native_external_size)
+    vm.act(m, "term_to_iovec", 1, act_term_to_iovec)
+    vm.act(m, "term_to_iovec", 2, act_term_to_iovec)
+    vm.native(m, "fun_info_mfa", 1, native_fun_info_mfa)
+    vm.native(m, "monitor_node", 2, native_monitor_node)
+    vm.native(m, "monitor_node", 3, native_monitor_node)
+    vm.native("binary", "referenced_byte_size", 1, native_referenced_byte_size)
+    vm.native("math", "erf", 1, math_erf)
+    vm.native("math", "erfc", 1, math_erfc)
+    vm.native("error_logger", "warning_map", 0, native_warning_map)
+    vm.native("code", "coverage_support", 0, internal_never_at_all)
+    // Two processes of OTP that clean up after the BEAM call these.
+    vm.native("erts_literal_area_collector", "release_area_switch", 0, native_nothing_collected)
+    vm.native("erts_literal_area_collector", "send_copy_request", 3, native_nothing_collected)
+    vm.native("erts_trace_cleaner", "check", 0, native_nothing_traced)
+    vm.native("erts_trace_cleaner", "send_trace_clean_signal", 1, native_nothing_traced)
+    vm.native("code", "get_coverage_mode", 0, native_coverage_mode)
+    // Without native coverage the rest is refused, as on the BEAM without JIT. `cover` then instruments the code itself.
+    vm.native("code", "get_coverage_mode", 1, native_no_coverage)
+    vm.native("code", "get_coverage", 2, native_no_coverage)
+    vm.native("code", "reset_coverage", 1, native_no_coverage)
+    vm.native("code", "set_coverage_mode", 1, native_no_coverage)
+    vm.native("code", "get_debug_info", 1, native_no_coverage)
+    vm.native("erl_debugger", "supported", 0, internal_never_at_all)
+}
+
+priv fn internal_never(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
+priv fn internal_never_at_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
+priv fn internal_one(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(1)) }
+priv fn native_no_coverage(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .None }
+priv fn native_coverage_mode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(NONE)) }
+priv fn native_warning_map(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.intern("warning"))) }
+
+/// Whether `statistics(scheduler_wall_time)` has an answer, and whether it had.
+priv fn internal_scheduler_wall_time(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let on = as_truth(a.a)?
+    let name = core.atoms.intern("scheduler_wall_time")
+    let before = core.flag(name, 0)
+    core.set_flag(name, if on { 1 } else { 0 })
+    .Some(truth(before == 1))
+}
+priv fn internal_system_check(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if core.atoms.name(a.a.as_atom()?) == "schedulers" { .Some(atom(OK)) } else { .None } }
+
+priv fn internal_term_type(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let h = p.heap
+    let name = if a.a.is_small() { "fixnum" } else if a.a.is_atom() { "atom" } else if a.a.is_nil() { "nil" } else if a.a.is_cons() { "list" } else {
+        match h.kind(a.a) {
+            KIND_TUPLE => "tuple"
+            KIND_FUN => "fun"
+            KIND_EXPORT => "export"
+            KIND_MAP => if h.is_tree(a.a) { "hashmap" } else { "flatmap" }
+            KIND_BITS => if h.span(a.a).bits > 512 { "refc_binary" } else { "heap_binary" }
+            KIND_POSITIVE | KIND_NEGATIVE => "bignum"
+            KIND_FLOAT => "hfloat"
+            KIND_REFERENCE => if h.is_foreign(a.a) { "external_reference" } else { "reference" }
+            KIND_PID => if h.is_foreign(a.a) { "external_pid" } else { "pid" }
+            KIND_PORT => if h.is_foreign(a.a) { "external_port" } else { "port" }
+            _ => return .None
+        }
+    }
+    .Some(atom(core.atoms.intern(name)))
+}
+priv fn internal_map_to_tuple_keys(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_map(a.a) { return core.fail(p.heap.tuple([atom(BADMAP), a.a])) }
+    if p.heap.is_tree(a.a) { .None } else { .Some(p.heap.field(a.a, 0)) }
+}
+/// Only for reports about how large maps are laid out. All pairs count as children of the root.
+priv fn internal_map_hashmap_children(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_map(a.a) { return core.fail(p.heap.tuple([atom(BADMAP), a.a])) }
+    if !p.heap.is_tree(a.a) { return .None }
+    let all: Vec<Term> = []
+    for e in p.heap.entries(a.a) { all.push(p.heap.cons(e.key, e.value)) }
+    .Some(p.heap.list(all, NIL))
+}
+
+// ---- checksums in pieces
+
+priv fn native_md5_init(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(Md5.new().packed())) }
+priv fn native_md5_update(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_binary(a.a) { return .None }
+    let m = unpacked_md5(io_bytes(p.heap, a.a)?)?
+    m.add(io_bytes(p.heap, a.b)?)
+    .Some(p.heap.binary(m.packed()))
+}
+priv fn native_md5_final(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_binary(a.a) { return .None }
+    let m = unpacked_md5(io_bytes(p.heap, a.a)?)?
+    .Some(p.heap.binary(m.finish()))
+}
+
+priv const ADLER: u64 = 65_521
+/// The sum of two pieces from the sums of each. The first half of a sum counts the bytes, the second one these counts.
+priv fn joined_adler(first: u32, second: u32, length: u64) -> u32 {
+    if length == 0 { return first }
+    let a = first.to_u64() & 0xffff
+    let sum = (a + (second.to_u64() & 0xffff) + ADLER - 1) % ADLER
+    let sums = ((first.to_u64() >> 16) + (second.to_u64() >> 16) + length % ADLER * (a + ADLER - 1) % ADLER) % ADLER
+    (sums << 16 | sum).to_u32()
+}
+priv fn native_adler32_from(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let before = as_crc(p.heap, a.a)?
+    let bytes = io_bytes(p.heap, a.b)?
+    .Some(count(joined_adler(before, std.compress.deflate.adler32(bytes), bytes.len()).to_u64()))
+}
+priv fn native_adler32_combine(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(count(joined_adler(as_crc(p.heap, a.a)?, as_crc(p.heap, a.b)?, as_crc(p.heap, a.c)?.to_u64()).to_u64()))
+}
+
+// ---- terms as bytes
+
+/// The size of the external format, without compression.
+priv fn native_external_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let level: i32 = 0
+    .Some(count(packed_term(world, core, p, a, mut level)?.len()))
+}
+priv fn act_term_to_iovec(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let whole = act_term_to_binary(world, mut core, mut p, mut cx, a)?
+    .Some(p.heap.list([whole], NIL))
+}
+
+/// How many bytes a binary keeps alive.
+priv fn native_referenced_byte_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_bits(a.a) { return .None }
+    let s = p.heap.span(a.a)
+    .Some(count(std.num.max((s.bits + 7) / 8, p.heap.kept_bytes(a.a))))
+}
+
+/// `{Module, Function, Arity}` of what runs when the fun is called.
+priv fn native_fun_info_mfa(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_fun(a.a) { return .None }
+    let all: Vec<Term> = []
+    for what in [MODULE, NAME, ARITY] { all.push(p.heap.field(native_fun_info(world, mut core, mut p, Args { a: a.a, b: atom(what), c: ABSENT, d: ABSENT })?, 1)) }
+    .Some(p.heap.tuple(all))
+}
+
+/// Nodes are not connected yet. Of one that is not there everybody hears at once that it is gone.
+priv fn native_monitor_node(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(all) = p.heap.items(or_nil(a.c)) else { return core.because(BADOPT) }
+    for o in all { if core.atoms.name(o.as_atom() ?? UNDEFINED) != "allow_passive_connect" { return core.because(BADOPT) } }
+    if !a.a.is_atom() { return .None }
+    if core.atoms.node == NONODE && !a.a.is(NONODE) { return core.fail(atom(core.atoms.intern("notalive"))) }
+    let on = as_truth(a.b)?
+    if on && !a.a.is(core.atoms.node) {
+        let down = core.atoms.intern("nodedown")
+        p.inbox.push(p.heap.tuple([atom(down), a.a]))
+    }
+    .Some(truth(true))
+}
+
+// ---- the error function
+
+/// `erf(x)`: a series for small arguments, a continued fraction for the rest.
+priv fn erf(x: f64) -> f64 {
+    let y = x.abs()
+    if y >= 2.0 { return if x < 0.0 { erfc(y) - 1.0 } else { 1.0 - erfc(y) } }
+    let term = y
+    let sum = y
+    let n: u64 = 0
+    while n < 100 {
+        n += 1
+        term = term * 2.0 * y * y / (2 * n + 1).to_f64()
+        let next = sum + term
+        if next == sum { break }
+        sum = next
+    }
+    let r = sum * (-(y * y)).exp() * 1.128_379_167_095_512_6
+    if x < 0.0 { -r } else { r }
+}
+priv fn erfc(x: f64) -> f64 {
+    if x < 2.0 { return 1.0 - erf(x) }
+    if x > 27.3 { return 0.0 }
+    // From the end of the fraction x + (1/2)/(x + 1/(x + (3/2)/(x + …))).
+    let f = x
+    let k: u64 = 120
+    while k > 0 {
+        f = x + k.to_f64() / 2.0 / f
+        k -= 1
+    }
+    (-(x * x)).exp() / f * 0.564_189_583_547_756_3
+}
+priv fn math_erf(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, erf(p.heap.as_float(a.a)?)) }
+priv fn math_erfc(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, erfc(p.heap.as_float(a.a)?)) }

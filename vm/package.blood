@@ -1,0 +1,7 @@
+// Runs BEAM modules. `caps: []`: files, clocks and output belong to whoever drives it.
+Package {
+    name: "vm"
+    caps: []
+    deps: [Dep { name: "actor" }, Dep { name: "beam" }, Dep { name: "regex" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

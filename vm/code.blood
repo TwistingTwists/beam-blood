@@ -1,0 +1,689 @@
+/// The engine's own form of the instructions, and the tables that all processes share.
+///
+/// [[Vm.load]] turns every instruction of a module into at most one [[Op]]. Labels become places, atoms
+/// and literals become words, and each operand is one number that says where the value is.
+namespace vm
+
+/// Where a value is: in the low two bits an X register, a Y register or a constant, above them which.
+priv const IN_X: u32 = 0
+priv const IN_Y: u32 = 1
+priv const IN_CONSTANTS: u32 = 2
+
+// The first instructions belong to no module.
+
+/// A failure goes here. It is 0 because that is also where a test goes that must not fail.
+priv const RAISE: u32 = 0
+/// The outermost function of a process returns to here.
+priv const FINISH: u32 = 1
+/// Here a process ends whose [[Process.doom]] is set.
+priv const PERISH: u32 = 2
+/// A process starts here: with a call of `apply/3`.
+priv const BEGIN: u32 = 3
+/// Waits for a message, forgets where it was, and starts again.
+priv const HIBERNATE: u32 = 4
+/// Where the console and ports are at the start of each turn, see [[console]] and [[relay]].
+priv const CONSOLE_LOOP: u32 = 5
+priv const CONSOLE_CALLED: u32 = 6
+priv const RELAY: u32 = 7
+/// The `on_load` function of a module has returned: [[Hatching]].
+priv const HATCHED: u32 = 8
+
+@derive(Copy)
+priv enum Op {
+    Raise,
+    Finish,
+    Perish,
+    Hibernate,
+    ConsoleLoop,
+    ConsoleCalled,
+    Relay,
+    Hatched,
+    /// Between functions. Never executed.
+    Nothing,
+    /// The start of a function. Reached when no clause matched.
+    Entry { function: u32 },
+    /// A library may have taken over the function that begins here: a number in [[Core.foreign]].
+    Foreign { entry: u32 },
+
+    Call { to: u32, arity: u32 },
+    CallLast { to: u32, arity: u32, words: u32 },
+    CallOnly { to: u32, arity: u32 },
+    CallExternal { export: u32 },
+    CallExternalLast { export: u32, words: u32 },
+    CallExternalOnly { export: u32 },
+    /// The body of a function that this engine has itself. The export says which.
+    Builtin { export: u32 },
+    CallFun { fun: u32, arity: u32 },
+    /// The compiler has none, so [[translate]] makes it.
+    CallFunLast { fun: u32, arity: u32, words: u32 },
+    Apply { arity: u32 },
+    ApplyLast { arity: u32, words: u32 },
+    Return,
+
+    /// Built-in functions without arguments, with one, two and three.
+    Native0 { native: u32, to: u32 },
+    Native1 { native: u32, a: u32, to: u32, miss: u32 },
+    Native2 { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    Native3 { native: u32, a: u32, b: u32, c: u32, to: u32, miss: u32 },
+    /// The most frequent of them without the call.
+    Add { a: u32, b: u32, to: u32, miss: u32 },
+    Subtract { a: u32, b: u32, to: u32, miss: u32 },
+    /// One of the others on whole numbers. What is not small goes to the function.
+    Whole { what: WholeOp, native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    /// `self/0`.
+    Me { to: u32 },
+    /// A built-in this engine does not have.
+    Absent { export: u32 },
+
+    Jump { to: u32 },
+    IsLess { a: u32, b: u32, miss: u32 },
+    IsAtLeast { a: u32, b: u32, miss: u32 },
+    IsEqual { a: u32, b: u32, miss: u32 },
+    IsNotEqual { a: u32, b: u32, miss: u32 },
+    IsSame { a: u32, b: u32, miss: u32 },
+    IsNotSame { a: u32, b: u32, miss: u32 },
+    IsNil { a: u32, miss: u32 },
+    IsCons { a: u32, miss: u32 },
+    IsAtom { a: u32, miss: u32 },
+    IsTuple { a: u32, miss: u32 },
+    IsInteger { a: u32, miss: u32 },
+    Is { what: Type, a: u32, miss: u32 },
+    /// The arity is an operand, too.
+    IsFunctionOf { a: u32, arity: u32, miss: u32 },
+    HasArity { a: u32, size: u32, miss: u32 },
+    /// A tuple of `size` that starts with an atom.
+    IsTagged { a: u32, size: u32, tag: u32, miss: u32 },
+    /// `n` pairs in [[Vm.constants]]: a value, and where to go. In ascending order, so that the right one
+    /// is found by halving.
+    Select { a: u32, at: u32, n: u32, miss: u32 },
+    /// As `Select`, but some value is not in one word.
+    SelectAny { a: u32, at: u32, n: u32, miss: u32 },
+    SelectArity { a: u32, at: u32, n: u32, miss: u32 },
+
+    Move { from: u32, to: u32 },
+    Swap { a: u32, b: u32 },
+    Parts { list: u32, head: u32, tail: u32 },
+    Head { list: u32, to: u32 },
+    Tail { list: u32, to: u32 },
+    Element { tuple: u32, i: u32, to: u32 },
+    Cons { head: u32, tail: u32, to: u32 },
+    /// `n` operands in [[Vm.lists]].
+    Tuple { at: u32, n: u32, to: u32 },
+    SetElement { new: u32, tuple: u32, i: u32 },
+    /// `n` pairs in [[Vm.lists]]: which field from 1, and the new value.
+    Update { tuple: u32, size: u32, at: u32, n: u32, to: u32 },
+    Fun { lambda: u32, at: u32, n: u32, to: u32 },
+
+    Allocate { words: u32 },
+    AllocateRoom { words: u32, live: u32 },
+    Deallocate { words: u32 },
+    Trim { words: u32 },
+    Room { live: u32 },
+    /// Sets the Y registers named by `n` operands in [[Vm.lists]] to a value that is safe to collect.
+    Clear { at: u32, n: u32 },
+
+    Catch { y: u32, handler: u32 },
+    CatchEnd { y: u32 },
+    TryEnd { y: u32 },
+    TryCase { y: u32 },
+    TryCaseEnd { a: u32 },
+    Trace,
+    Reraise,
+    /// The older form, whose class is in the stack trace.
+    RaiseAgain { trace: u32, a: u32 },
+    NoMatch { a: u32 },
+    NoIf,
+    NoCase { a: u32 },
+    NoRecord { a: u32 },
+
+    Send,
+    Next { to: u32, empty: u32 },
+    Skip { to: u32 },
+    Take,
+    Wait { to: u32 },
+    WaitFor { to: u32, time: u32 },
+    TimedOut,
+    /// Notes how many messages have arrived before a reference is made.
+    MarkerReserve { to: u32 },
+    MarkerBind { marker: u32, reference: u32 },
+    MarkerClear { reference: u32 },
+    /// The next `receive` starts looking behind them.
+    MarkerUse { reference: u32 },
+
+    FloatLoad { from: u32, to: u32 },
+    FloatStore { from: u32, to: u32 },
+    FloatConvert { from: u32, to: u32 },
+    FloatDo { what: FloatOp, a: u32, b: u32, to: u32 },
+
+    BitsStart { a: u32, to: u32, miss: u32 },
+    /// `n` of [[Vm.matches]].
+    BitsMatch { a: u32, at: u32, n: u32, miss: u32 },
+    BitsTail { a: u32, to: u32 },
+    BitsPosition { a: u32, to: u32 },
+    BitsSetPosition { a: u32, position: u32 },
+    BitsLeft { a: u32, bits: u32, miss: u32 },
+    BitsUnit { a: u32, unit: u32, miss: u32 },
+    /// One of [[Vm.fields]].
+    BitsField { a: u32, field: u32, miss: u32 },
+    BitsText { a: u32, at: u32, bits: u32, miss: u32 },
+    /// `n` of [[Vm.segments]].
+    BitsBuild { at: u32, n: u32, to: u32, miss: u32 },
+    BitsWritable,
+
+    /// `n` pairs in [[Vm.lists]]: a key and a value.
+    MapPut { map: u32, at: u32, n: u32, to: u32, miss: u32 },
+    MapPutExisting { map: u32, at: u32, n: u32, to: u32, miss: u32 },
+    /// `n` pairs in [[Vm.lists]]: a key, and where its value goes.
+    MapGet { map: u32, at: u32, n: u32, miss: u32 },
+    MapHas { map: u32, at: u32, n: u32, miss: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum WholeOp { Multiply, Quotient, Rest, And, Or, Xor, Left, Right }
+
+@derive(Copy, Eq)
+priv enum Type { Float, Number, Pid, Reference, Port, Binary, Bits, List, Map, Boolean, Function }
+
+@derive(Copy, Eq)
+priv enum FloatOp { Add, Subtract, Multiply, Divide, Negate }
+
+/// One step of a `bs_match`. Sizes are in bits.
+@derive(Copy)
+priv enum Match {
+    /// At least so many bits are left, and what is left beyond them is a multiple of `unit`.
+    AtLeast { bits: u64, unit: u64 },
+    Exactly { bits: u64 },
+    Integer { bits: u64, how: Layout, to: u32 },
+    Binary { bits: u64, to: u32 },
+    Skip { bits: u64 },
+    Tail { to: u32 },
+    Same { bits: u64, value: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum FieldKind { Integer, Float, Binary, Utf8, Utf16, Utf32 }
+
+/// A segment to match whose size only the program knows, or that has none, as UTF-8.
+@derive(Copy)
+priv struct Field {
+    kind: FieldKind,
+    /// An operand. [[NO_SIZE]] for the rest of the bits.
+    size: u32,
+    unit: u64,
+    how: Layout,
+    /// [[NO_SIZE]] to skip the segment.
+    to: u32,
+}
+
+/// No operand: "all of it", or "nowhere".
+priv const NO_SIZE: u32 = 4_294_967_295
+
+@derive(Copy, Eq)
+priv enum SegmentKind { Integer, Float, Binary, Append, Text, Utf8, Utf16, Utf32 }
+
+/// A segment to build.
+@derive(Copy)
+priv struct Segment {
+    kind: SegmentKind,
+    /// An operand, or for a [[SegmentKind.Text]] where it starts in [[Vm.strings]].
+    from: u32,
+    /// As in [[Field]]. For a text its length in bytes.
+    size: u32,
+    unit: u64,
+    little: bool,
+    /// Which one it is in the source, from 1 on.
+    number: u32,
+}
+
+/// Where a call goes.
+@derive(Copy, Eq)
+priv enum Target {
+    /// No such function, as far as known: its module may not be loaded yet.
+    Unknown,
+    Code(u32),
+    Native(u32),
+    /// A built-in function that reaches beyond its process: [[World.acts]].
+    Act(u32),
+    /// Not an ordinary function: it changes what the process does next.
+    Control(Control),
+}
+
+@derive(Copy, Eq)
+priv enum Control { Apply2, Apply3, Hibernate, OnLoad }
+
+/// `module:function/arity`, called from another module or named by a fun.
+@derive(Copy)
+priv struct Export { module: u32, function: u32, arity: u32, target: Target }
+
+@derive(Copy)
+priv struct Function { from: u32, module: u32, function: u32, arity: u32, exported: bool }
+
+@derive(Copy)
+priv struct Lambda {
+    module: u32, function: u32,
+    /// The version of the module: its number in [[World.modules]].
+    unit: u32,
+    /// Arguments of the fun, without what it captured.
+    arity: u32,
+    free: u32,
+    index: u32, uniq: u64,
+    code: u32,
+}
+
+/// Instructions from `from` on came from this line.
+@derive(Copy)
+priv struct Place { from: u32, file: u32, line: u32 }
+
+/// A module that has been loaded.
+priv struct Loaded {
+    name: u32,
+    /// Its share of [[Vm.functions]].
+    functions: u64, functions_end: u64,
+    /// The chunks `module_info` reads, as terms.
+    attributes: Term, compile: Term,
+    md5: Vec<u8>,
+    /// Where it came from.
+    path: str,
+}
+
+/// Stands for an argument that was not given, which is not the same as `[]`.
+priv const ABSENT: Term = Term { word: TAG_MOVED }
+
+@inline
+priv fn is_absent(t: Term) -> bool { t.word == TAG_MOVED }
+
+/// An argument that is a list, or `[]` if it was not given.
+priv fn or_nil(t: Term) -> Term { if is_absent(t) { NIL } else { t } }
+
+/// The arguments of a built-in. Those it was not given are [[ABSENT]].
+@derive(Copy)
+priv struct Args { a: Term, b: Term, c: Term, d: Term }
+
+/// A function of the runtime itself. `None` for a failure, see [[Process.fail]]. It may allocate as much
+/// as it likes, for nothing moves until it returns.
+@derive(Copy)
+priv struct Native { export: u32, looks: Looks, run: fn(World, mut Core, mut Process, move Args) -> Option<Term> }
+
+/// Whether a built-in function wants to know what time it is. If so, the turn steps out for a moment, for only the host has clocks.
+@derive(Copy, Eq)
+priv enum Looks {
+    No,
+    /// Only at the clock that never jumps, which is half the work.
+    Steady,
+    AtClock,
+    /// Also at how long processors have worked for this program, which takes longer.
+    AtAll,
+}
+
+/// As [[Native]], for functions that send signals or start processes. If [[Process.pause]] is set the answer means
+/// nothing: the process waits for a signal and then makes the same call again.
+@derive(Copy)
+priv struct Act { export: u32, looks: Looks, run: fn(World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, move Args) -> Option<Term> }
+
+/// What all processes share and none of them changes: the code, and the tables it refers to. It changes only
+/// between turns, when a module is loaded. A turn borrows it to read, so any number of cores can use one.
+pub struct World {
+    /// Whether the host can run native libraries.
+    pub has_gate: bool,
+    priv code: Vec<Op>,
+    priv matches: Vec<Match>,
+    priv fields: Vec<Field>,
+    priv segments: Vec<Segment>,
+    priv lists: Vec<u32>,
+    priv constants: Vec<u64>,
+    priv strings: Vec<u8>,
+    /// In the order of their places.
+    priv functions: Vec<Function>,
+    priv places: Vec<Place>,
+    priv files: Vec<str>,
+    priv exports: Vec<Export>,
+    priv export_index: Map<u64, u32>,
+    priv lambdas: Vec<Lambda>,
+    priv modules: Vec<Loaded>,
+    priv module_index: Map<u32, u32>,
+    /// The version before that, until it is purged.
+    priv old: Map<u32, u32>,
+    /// The modules that were there before the first process.
+    priv preloaded: Vec<u32>,
+    /// Whether OTP itself runs here, from its first process on, and not a function of some module. Then its code server
+    /// loads modules, and its `error_handler` is told of functions that are missing.
+    pub booted: bool,
+    priv natives: Vec<Native>,
+    priv acts: Vec<Act>,
+    /// Modules of OTP whose machine code is a part of this engine.
+    priv hosted: Vec<u32>,
+    /// Modules the host does not have.
+    priv missing: Map<u32, bool>,
+    /// The OTP release whose modules run here and the version of its runtime system, for programs that ask.
+    pub release: str,
+    pub version: str,
+    /// Which virtual machine programs are told that this is. AtomVM's tests tell by it whose libraries they are to expect:
+    /// OTP's on "BEAM" and AtomVM's on "ATOM".
+    pub machine: str,
+    /// Words a heap may grow to before the first collection. With 0 it is collected at every chance, to find what
+    /// the collector is not told of.
+    pub first_heap: u64,
+}
+
+/// What belongs to one scheduler. Only the process that has its turn there reaches it.
+pub struct Core {
+    pub atoms: Atoms,
+    /// Lent to the process that runs.
+    priv literals: Literals,
+    /// Lent as well.
+    priv blobs: Blobs,
+    /// Where a message is put together before it is sent.
+    priv scratch: Area,
+    /// In place, and not somewhere else as a `Vec` would be: every instruction needs them.
+    priv x: [u64; 1024],
+    priv floats: Vec<f64>,
+    priv spares: Vec<Spare>,
+    priv names: Map<u32, u64>,
+    priv timers: Timers,
+    priv tables: Tables,
+    /// Addresses of the ports that are open.
+    /// What there is to know about those with a driver, and what programs have left with any.
+    priv doors: Map<u64, Door>, priv port_data: Map<u64, Fragment>,
+    priv drivers: Vec<Driver>,
+    /// The two for programs of the operating system and for files that are open already: where they are, and what they can.
+    priv programs: (u64, u64), priv open_files: (u64, u64),
+    /// The names of modules and drivers whose machine code has run here: what `system_info(taints)` answers.
+    priv taints: Vec<u32>,
+    /// Whether OTP's own tests may look inside: see [[act_get_internal]].
+    priv internal: bool,
+    /// The texts of the errors that `erl_ddll` has given numbers.
+    priv driver_errors: Vec<Vec<u8>>,
+    /// The port whose driver runs, or 0.
+    priv driving: u64,
+    /// Whose end takes the node off the network.
+    priv net_kernel: u64,
+    priv node_watchers: Vec<NodeWatcher>,
+    /// The group leader of the first process.
+    priv console: u64,
+    /// What processes wait for that only the host can do. The host takes it.
+    pub requests: Vec<Request>,
+    /// Modules that a program brought itself. They are loaded when its turn is over.
+    priv brought: Vec<Brought>,
+    priv hatching: Vec<Hatching>,
+    priv prepared: Vec<Prepared>,
+    /// Modules whose first function has to run now, or is running.
+    priv settling: Vec<Prepared>,
+    priv changes: Vec<CodeChange>,
+    /// Files that processes have open.
+    priv files: Vec<OpenFile>,
+    priv codecs: Vec<Codec>,
+    priv patterns: Patterns,
+    /// The arguments for [[Failure.go]], if an [[Act]] asks for it.
+    priv instead: [u64; 3],
+    /// What only the holder of the [[Gate]] can do next.
+    priv outside: Outside,
+    /// What the engine and a library say to each other: `vm/nif/library.h`.
+    priv talk: [u64; 264],
+    /// For CRC-32, once somebody has asked for one.
+    priv crc_tables: Vec<u32>,
+    priv foreign: Vec<Foreign>,
+    priv libraries: Vec<Library>,
+    priv library_jobs: Vec<LibraryJob>,
+    /// The environments that libraries have made themselves, by their numbers.
+    priv environments: Vec<Heap>,
+    /// Where in [[Blobs]] the terms of a library's resource lead, by its address.
+    priv resources: Map<u64, u32>,
+    /// The processes that libraries watch, by the numbers of the monitors.
+    priv library_watches: Map<u64, u64>,
+    /// Processes that threads of libraries know as alive, and those that have ended since and that they have not heard of.
+    priv known_outside: Map<u64, bool>, priv gone_outside: Vec<u64>,
+    /// By the hash of the key.
+    priv persistent: Map<u64, Vec<Persistent>>,
+    priv sockets: Vec<Socket>,
+    /// The environment variables, for programs that ask for them.
+    pub environment: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The working directory.
+    pub directory: str,
+    pub terminal: Terminal,
+    pub machine: Machine,
+    /// What the clock said when the first process started.
+    pub started: i64,
+    /// Flags of the whole system other than their defaults.
+    priv flags: Vec<Setting>,
+    /// What all processes have spent, how many turns they had, and how often one of them has been collected.
+    priv reductions: u64, priv turns: u64, priv collections: u64,
+    /// What programs printed. The host takes it.
+    pub output: Vec<u8>,
+    /// What there is to say about processes that crashed. The host takes it.
+    pub log: Vec<u8>,
+    pub clock: Clock,
+    /// When local time changes, the first change first. The host fills it when it is asked for the [[Want.Zone]].
+    pub zone: Vec<Change>,
+    /// Processes that have not ended.
+    priv processes: u64,
+    priv unique: u64,
+    /// How much of what this turn has spent the process that runs knows of.
+    priv counted: u64,
+    /// What went wrong in the turn that runs now. No failure waits for another turn.
+    priv failure: Failure,
+    pub halted: Option<i64>,
+    /// Until when the ports may take to end before everything does. `None` if nobody waits for them.
+    priv patience: Option<i64>,
+    /// Why it halts, if a program gave a reason. Then the host leaves a dump.
+    pub slogan: Option<Vec<u8>>,
+    /// What a [[FAULT_CODE]] was about.
+    pub fault: str,
+    /// Where random bytes come from. The host must give it a key.
+    pub random: Random,
+}
+
+/// A process waits for something. The host answers with a message to `from`.
+pub struct Request { pub from: actor.Pid, pub what: Want }
+
+pub enum Want {
+    /// This module, with [[Vm.load]] or [[Vm.give_up]] and then a [[Message.Wake]].
+    Module(u32),
+    /// Load a module even if there is one, from a file whose name lacks the `.beam`, or from wherever this module is.
+    /// The answer is [[Vm.loaded]].
+    File { number: u64, path: str },
+    Again { number: u64, module: u32 },
+    /// The file of a module. The answer is [[Vm.object]].
+    Object { number: u64, module: u32 },
+    /// All modules there are. The answer is [[Vm.available]].
+    Available { number: u64 },
+    /// Open a socket, for IPv6 or not, for datagrams or a stream. The answer is [[Vm.opened]], and the number becomes its name.
+    Socket { number: u64, six: bool, datagram: bool },
+    /// Close it. There is no answer.
+    Close { socket: u64 },
+    /// [[Core.zone]], and then a [[Message.Wake]].
+    Zone,
+    /// Do something with a file. The answer is [[Vm.did]]. Nobody waits for that of number 0.
+    Disk { number: u64, work: DiskWork },
+    /// Do something with a stream of compressed data. The answer is [[Vm.flowed]]. Nobody waits for that of number 0.
+    Flow { number: u64, codec: u64, work: CodecWork },
+    /// Compress all of this at once, unless that needs more than `bytes.len() - 5` bytes. The answer is [[Vm.squeezed]].
+    Squeeze { number: u64, bytes: Vec<u8>, level: i32 },
+    /// Say so, with [[Message.Ready]], once there is something to read from this file.
+    Ready { number: u64, file: i32 },
+}
+
+/// The engine of one scheduler.
+pub struct Vm { pub world: World, pub core: Core }
+
+/// What the host said the time is. The engine has no clock of its own.
+@derive(Copy)
+pub struct Clock {
+    /// Nanoseconds since some start.
+    pub monotonic: i64,
+    /// Nanoseconds since 1970, UTC.
+    pub system: i64,
+    /// Nanoseconds that processors have worked for this program.
+    pub used: i64,
+    /// Erlang's system time without its monotonic time.
+    pub offset: i64,
+    /// What `erlang:now/0` answered last, in microseconds: it never answers the same twice.
+    priv last: u64,
+    /// The host has just looked, for the instruction that goes on now.
+    priv fresh: bool,
+}
+/// The two clocks do not run alike, and nobody reads both at once. So the offset stays until it is wrong by a millisecond.
+pub fn Clock.tell(mut c: Clock, monotonic: i64, system: i64) {
+    c.monotonic = monotonic
+    c.system = system
+    let offset = system - monotonic
+    if (offset - c.offset).unsigned_abs() > 1_000_000 { c.offset = offset }
+}
+/// The same if only the first clock was looked at. Until somebody looks again, the other one is taken to have moved as far.
+pub fn Clock.move_to(mut c: Clock, monotonic: i64) {
+    c.system += monotonic - c.monotonic
+    c.monotonic = monotonic
+}
+/// Whether the turn has to step out before it goes on with what needs the time.
+@inline
+fn Core.has_to_look(mut core: Core, world: World, how: Looks) -> bool {
+    if how == .No || !world.has_gate { return false }
+    if core.clock.fresh {
+        core.clock.fresh = false
+        return false
+    }
+    core.outside = .Clock { how }
+    true
+}
+
+/// From a time on, in seconds since 1970, clocks show the time in UTC and `offset` seconds more.
+@derive(Copy)
+pub struct Change { pub from: i64, pub offset: i64 }
+
+/// The address of the program outside the runtime.
+priv const HOST: u64 = 0x1_0000_0000
+
+priv const X_REGISTERS: u64 = 1024
+priv const FLOAT_REGISTERS: u64 = 1024
+
+pub fn Vm.new() -> Vm {
+    let world = World {
+        code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
+        functions: [], places: [], files: [], exports: [], export_index: Map.new(), lambdas: [], modules: [], module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
+        natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096,
+    }
+    let core = Core {
+        atoms: Atoms.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
+        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], driving: 0, net_kernel: 0, node_watchers: [],
+        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), sockets: [], environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, counted: 0, failure: NO_FAILURE,
+        halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0,
+    }
+    let vm = Vm { world: move world, core: move core }
+    install(mut vm)
+    let apply = vm.export(ERLANG, APPLY, 3)
+    vm.world.code[BEGIN.to_u64()] = .CallExternalOnly { export: apply }
+    vm
+}
+
+/// The number of an export, made if nobody named it before.
+fn Vm.export(mut vm: Vm, module: u32, function: u32, arity: u32) -> u32 {
+    let key = export_key(module, function, arity)
+    if vm.world.export_index.lookup(key) is .Some(i) { return i }
+    let i = vm.world.exports.len().to_u32()
+    vm.world.exports.push(Export { module, function, arity, target: .Unknown })
+    let _ = vm.world.export_index.insert(key, i)
+    i
+}
+
+/// The export by its name, whether anybody has named it before or not.
+fn World.named(world: World, module: u32, function: u32, arity: u32) -> Export {
+    if world.export_index.lookup(export_key(module, function, arity)) is .Some(i) { world.exports[i.to_u64()] } else { Export { module, function, arity, target: .Unknown } }
+}
+
+/// The export that `fun m:f/a` stands for.
+fn World.named_by(world: World, h: Heap, f: Term) -> Export {
+    let at = h.word(f, 2)
+    if at > 0 { return world.exports[at - 1] }
+    let key = h.word(f, 1)
+    world.named((key >> 36).to_u32(), (key >> 8 & 0xfff_ffff).to_u32(), (key & 0xff).to_u32())
+}
+
+/// `fun module:function/arity`.
+fn World.fun_of(world: World, mut h: Heap, module: u32, function: u32, arity: u32) -> Term {
+    let key = export_key(module, function, arity)
+    h.external_fun(key, if world.export_index.lookup(key) is .Some(i) { i.to_u64() + 1 } else { 0 })
+}
+
+priv fn export_key(module: u32, function: u32, arity: u32) -> u64 { module.to_u64() << 36 | function.to_u64() << 8 | (arity & 0xff).to_u64() }
+
+/// Whether this module is loaded, or will be as soon as its `on_load` function has returned.
+pub fn Vm.has(vm: Vm, module: u32) -> bool { vm.world.module_index.contains(module) || hatching_at(vm.core, module) is .Some(_) }
+
+/// A module of OTP whose machine code is a part of this engine.
+fn Vm.host_module(mut vm: Vm, module: str) { vm.world.hosted.push(vm.core.atoms.intern(module)) }
+
+/// Tells the engine that this module does not exist.
+pub fn Vm.give_up(mut vm: Vm, module: u32) { let _ = vm.world.missing.insert(module, true) }
+
+/// Adds built-in functions. A module loaded later does not replace them.
+fn Vm.native(mut vm: Vm, module: str, function: str, arity: u32, run: fn(World, mut Core, mut Process, move Args) -> Option<Term>) {
+    let m = vm.core.atoms.intern(module)
+    let f = vm.core.atoms.intern(function)
+    let export = vm.export(m, f, arity)
+    vm.world.exports[export.to_u64()].target = .Native(vm.world.natives.len().to_u32())
+    vm.world.natives.push(Native { export, looks: .No, run })
+}
+/// The built-in functions of these modules and names want to know what time it is.
+fn Vm.looks(mut vm: Vm, module: str, names: [str], how: Looks) {
+    let m = vm.core.atoms.intern(module)
+    for name in names {
+        let f = vm.core.atoms.intern(name)
+        let found = false
+        for i in 0..vm.world.natives.len() {
+            let e = vm.world.exports[vm.world.natives[i].export.to_u64()]
+            if e.module == m && e.function == f {
+                vm.world.natives[i].looks = how
+                found = true
+            }
+        }
+        for i in 0..vm.world.acts.len() {
+            let e = vm.world.exports[vm.world.acts[i].export.to_u64()]
+            if e.module == m && e.function == f {
+                vm.world.acts[i].looks = how
+                found = true
+            }
+        }
+        // Too early, or misspelt.
+        assert found
+    }
+}
+
+fn Vm.act(mut vm: Vm, module: str, function: str, arity: u32, run: fn(World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, move Args) -> Option<Term>) {
+    let m = vm.core.atoms.intern(module)
+    let f = vm.core.atoms.intern(function)
+    let export = vm.export(m, f, arity)
+    vm.world.exports[export.to_u64()].target = .Act(vm.world.acts.len().to_u32())
+    vm.world.acts.push(Act { export, looks: .No, run })
+}
+
+fn Vm.control(mut vm: Vm, module: str, function: str, arity: u32, what: Control) {
+    let m = vm.core.atoms.intern(module)
+    let f = vm.core.atoms.intern(function)
+    let export = vm.export(m, f, arity)
+    vm.world.exports[export.to_u64()].target = .Control(what)
+}
+
+/// The function that the instruction at `pc` belongs to.
+fn World.function_at(world: World, pc: u32) -> Option<Function> {
+    let low: u64 = 0
+    let high = world.functions.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if world.functions[middle].from <= pc { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { .None } else { .Some(world.functions[low - 1]) }
+}
+
+/// The line that the instruction at `pc` came from.
+fn World.place_at(world: World, pc: u32) -> Option<Place> {
+    let low: u64 = 0
+    let high = world.places.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if world.places[middle].from <= pc { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return .None }
+    let p = world.places[low - 1]
+    // A line before the start of the function belongs to another one.
+    let .Some(f) = world.function_at(pc) else { return .None }
+    if p.line == 0 || p.from < f.from { .None } else { .Some(p) }
+}

@@ -1,0 +1,121 @@
+/// The terminal: what `prim_tty` of OTP expects of machine code, for terminals that edit lines themselves.
+///
+/// The host says at the start what the three standard files are: [[Terminal]]. What a program writes goes where the
+/// host looks after each turn, and it asks the host for what it reads.
+namespace vm
+
+/// What the host knows of the standard input, the output and the errors.
+pub struct Terminal {
+    /// Whether each of them is a terminal. `None` if it is closed.
+    pub is_terminal: [Option<bool>; 3],
+    /// Whether it shows characters in UTF-8.
+    pub utf8: bool,
+}
+
+priv fn install_terminal(mut vm: Vm) {
+    let m = "prim_tty"
+    vm.host_module(m)
+    vm.native(m, "isatty", 1, tty_is_terminal)
+    vm.native(m, "tty_create", 1, tty_create)
+    vm.native(m, "tty_init", 2, tty_init)
+    vm.native(m, "setlocale", 1, tty_locale)
+    vm.act(m, "tty_select", 2, act_tty_select)
+    vm.native(m, "tty_encoding", 1, tty_encoding)
+    vm.native(m, "tty_is_open", 2, tty_is_open)
+    vm.native(m, "write_nif", 2, tty_write)
+    vm.act(m, "read_nif", 3, act_tty_read)
+    vm.native(m, "tty_window_size", 1, tty_window_size)
+    vm.native(m, "sizeof_wchar", 0, tty_wide_size)
+    // What sort of terminal it is, by the old library and by the new one.
+    vm.native(m, "tgetent_nif", 1, tty_no_description)
+    vm.native(m, "setupterm_nif", 0, tty_no_description)
+}
+
+/// 0 to 2 for the name of a standard file.
+priv fn standard_file(core: Core, t: Term) -> Option<u64> {
+    match core.atoms.name(t.as_atom()?) {
+        "stdin" => .Some(0)
+        "stdout" => .Some(1)
+        "stderr" => .Some(2)
+        _ => .None
+    }
+}
+/// The file a terminal writes to.
+priv fn tty_file(h: Heap, t: Term) -> Option<u64> { .Some(h.blobs.all[h.as_resource(t, TERMINAL)?].bytes[0].to_u64()) }
+
+priv fn tty_is_terminal(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let i = if tty_file(p.heap, a.a) is .Some(f) { f } else { standard_file(core, a.a)? }
+    .Some(if core.terminal.is_terminal[i] is .Some(yes) { truth(yes) } else { atom(core.atoms.intern("ebadf")) })
+}
+priv fn tty_create(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let file = standard_file(core, a.a)?
+    if file == 0 { return .None }
+    core.unique += 1
+    let r = p.heap.resource(core.unique, TERMINAL, [file.to_u8()].to_vec())
+    .Some(p.heap.tuple([atom(OK), r]))
+}
+/// Sets how lines are read. Nothing changes for one that reads whole lines or nothing.
+priv fn tty_init(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = tty_file(p.heap, a.a)?
+    if !p.heap.is_map(a.b) { return .None }
+    let raw = core.atoms.intern("raw")
+    let input = atom(core.atoms.intern("input"))
+    let mode = map_get(world, core, p.heap, a.b, input)?
+    .Some(if mode.is(raw) { p.heap.tuple([atom(ERROR), atom(ENOTSUP)]) } else { atom(OK) })
+}
+priv fn tty_locale(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = tty_file(p.heap, a.a)?
+    .Some(truth(core.terminal.utf8))
+}
+priv fn tty_encoding(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = tty_file(p.heap, a.a)?
+    .Some(atom(UTF8))
+}
+priv fn tty_is_open(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = tty_file(p.heap, a.a)?
+    .Some(truth(core.terminal.is_terminal[standard_file(core, a.b)?] is .Some(_)))
+}
+priv fn tty_window_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = tty_file(p.heap, a.a)?
+    .Some(p.heap.tuple([atom(ERROR), atom(ENOTSUP)]))
+}
+/// Nobody here knows any terminals yet, so programs take them for plain ones.
+priv fn tty_no_description(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(ENOTSUP)])) }
+priv fn tty_wide_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(4)) }
+
+priv fn tty_write(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let file = tty_file(p.heap, a.a)?
+    let bytes = vector_bytes(p.heap, a.b)?
+    if file == 1 { core.output.push_bytes(bytes) } else { core.log.push_bytes(bytes) }
+    .Some(atom(OK))
+}
+
+/// Sends `{select, Terminal, Reference, ready_input}` once there is something to read.
+priv fn act_tty_select(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let _ = tty_file(p.heap, a.a)?
+    if !p.heap.is_kind(a.b, KIND_REFERENCE) { return .None }
+    tell_when_ready(mut core, mut p, cx, a)
+    .Some(atom(OK))
+}
+priv fn tell_when_ready(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args) {
+    core.unique += 1
+    let message = p.heap.tuple([atom(core.atoms.intern("select")), a.a, a.b, atom(core.atoms.intern("ready_input"))])
+    p.keep(core.unique, message)
+    core.requests.push(Request { from: cx.self_pid(), what: .Ready { number: core.unique, file: 0 } })
+}
+/// `read_nif(Terminal, Reference, Most)`. What was read is followed by the next message with that reference.
+priv fn act_tty_read(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) {
+        if t.is_atom() { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("closed"))])) }
+        if p.heap.is_tuple(t) && p.heap.field(t, 0).is(OK) {
+            p.keep(0, t)
+            tell_when_ready(mut core, mut p, cx, a)
+            return p.forget(0)
+        }
+        return .Some(t)
+    }
+    let _ = tty_file(p.heap, a.a)?
+    let most = a.c.as_count()?
+    if core.terminal.is_terminal[0] is .None { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("closed"))])) }
+    on_disk(mut core, mut p, cx, .ReadSome { file: 0, most: std.num.min(most, 1024) })
+}

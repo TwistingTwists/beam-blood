@@ -1,0 +1,362 @@
+/// Bit strings: any number of bits from any bit of a chunk of bytes.
+///
+/// A bit string is a view, so taking a part of a binary copies nothing, and a match remembers its place
+/// in a view of its own. Bytes are never changed once a view shows them. The one exception is not
+/// visible: a chunk may have room behind its last byte, and appending to a view that ends there writes
+/// into it, so building a binary piece by piece takes linear time.
+namespace vm
+
+/// Where a bit string's bits are.
+@derive(Copy)
+priv struct Span {
+    /// The chunk, which also says in which area the bytes are.
+    chunk: Term,
+    /// The first bit, counted from the start of the chunk.
+    first: u64,
+    bits: u64,
+}
+
+fn Heap.span(h: Heap, t: Term) -> Span { Span { chunk: h.field(t, 0), first: h.field(t, 1).word >> 4, bits: h.field(t, 2).word >> 4 } }
+
+/// The span of a term that should be a bit string.
+fn Heap.as_span(h: Heap, t: Term) -> Option<Span> { if h.is_bits(t) { .Some(h.span(t)) } else { .None } }
+
+/// The bytes a chunk is among. Bit `b` of the chunk is bit `b + 8 * Heap.start(chunk)` here.
+@inline
+fn Heap.bytes(h: Heap, chunk: Term) -> [u8] {
+    if chunk.word & LITERAL != 0 { return h.literals.bytes }
+    let start = h.word(chunk, 1)
+    if start & OUTSIDE == 0 { h.own.bytes } else { h.blobs.all[start & ~OUTSIDE].bytes }
+}
+@inline
+fn Heap.start(h: Heap, chunk: Term) -> u64 {
+    let start = h.word(chunk, 1)
+    if start & OUTSIDE == 0 { start } else { 0 }
+}
+/// The same bytes, to write into those that nobody has seen yet. Not for a literal.
+@inline
+fn Heap.room(mut h: Heap, chunk: Term) -> [u8] {
+    let start = h.word(chunk, 1)
+    if start & OUTSIDE == 0 { h.own.bytes.view_of_mut() } else { h.blobs.all[start & ~OUTSIDE].bytes.view_of_mut() }
+}
+
+/// How many bytes the whole of a chunk has.
+fn Heap.kept_bytes(h: Heap, t: Term) -> u64 {
+    let chunk = h.span(t).chunk
+    if chunk.word & LITERAL == 0 && h.word(chunk, 1) & OUTSIDE != 0 { h.blobs.all[h.word(chunk, 1) & ~OUTSIDE].bytes.len() } else { h.word(chunk, 2) }
+}
+
+/// A view of part of a chunk.
+fn Heap.view_bits(mut h: Heap, s: Span) -> Term {
+    let t = h.begin(KIND_BITS, 3)
+    h.push(s.chunk)
+    h.push(count(s.first))
+    h.push(count(s.bits))
+    t
+}
+
+/// A new chunk at the end of the bytes, `used` of them already pushed or about to be.
+priv fn new_chunk(mut h: Heap, start: u64, used: u64, room: u64) -> Term {
+    let t = h.begin(KIND_CHUNK, 3)
+    h.own.words.push(start)
+    h.own.words.push(used)
+    h.own.words.push(room)
+    t
+}
+
+/// A new chunk for a long binary.
+priv fn new_blob(mut h: Heap, move bytes: Vec<u8>) -> Term {
+    let i = h.blobs.add(move bytes)
+    h.hold(i)
+    new_chunk(mut h, OUTSIDE | i.to_u64(), 0, 0)
+}
+
+fn Heap.binary(mut h: Heap, bytes: [u8]) -> Term {
+    if bytes.len() >= BLOB { return h.binary_of(bytes.to_vec()) }
+    let start = h.own.bytes.len()
+    h.own.bytes.push_bytes(bytes)
+    let chunk = new_chunk(mut h, start, bytes.len(), bytes.len())
+    h.view_bits(Span { chunk, first: 0, bits: bytes.len() * 8 })
+}
+
+/// The same, without a copy if there are many bytes.
+fn Heap.binary_of(mut h: Heap, move bytes: Vec<u8>) -> Term {
+    if bytes.len() < BLOB { return h.binary(bytes) }
+    let bits = bytes.len() * 8
+    let chunk = new_blob(mut h, move bytes)
+    h.view_bits(Span { chunk, first: 0, bits })
+}
+
+priv fn push_zeros(mut bytes: Vec<u8>, n: u64) { let _ = bytes.write_zeroed_u8(n) { _ => n } }
+
+/// Zeros, to be filled in with [[put_bits]] before anybody sees them.
+fn Heap.blank(mut h: Heap, bits: u64) -> Span {
+    let used = (bits + 7) / 8
+    if used >= BLOB { return Span { chunk: new_blob(mut h, std.Vec.zeroed_u8(used)), first: 0, bits } }
+    let start = h.own.bytes.len()
+    push_zeros(mut h.own.bytes, used)
+    Span { chunk: new_chunk(mut h, start, used, used), first: 0, bits }
+}
+
+/// `s` with `more` bits behind it, still zero. In place if the chunk has the room and nothing follows
+/// `s` in it, and otherwise as a copy with room for as much again.
+fn Heap.extend(mut h: Heap, s: Span, more: u64) -> Span {
+    let end = s.first + s.bits
+    let need = (end + more + 7) / 8
+    let outside = if s.chunk.word & LITERAL == 0 { h.word(s.chunk, 1) } else { 0 }
+    if outside & OUTSIDE != 0 {
+        // Others may see it, too, but only what is before its end.
+        let i = outside & ~OUTSIDE
+        if end % 8 == 0 && h.blobs.all[i].bytes.len() == end / 8 && !h.blobs.all[i].lent {
+            make_space(mut h.blobs.all[i].bytes, need - end / 8)
+            push_zeros(mut h.blobs.all[i].bytes, need - end / 8)
+            h.fresh += need - end / 8
+            return Span { bits: s.bits + more, ..s }
+        }
+    } else if s.chunk.word & LITERAL == 0 {
+        let used = h.word(s.chunk, 2)
+        if used == (end + 7) / 8 && end % 8 == 0 && need <= h.word(s.chunk, 3) {
+            h.set_word(s.chunk, 2, need)
+            return Span { bits: s.bits + more, ..s }
+        }
+    }
+    let bits = s.bits + more
+    let used = (bits + 7) / 8
+    let chunk = NIL
+    if used >= BLOB {
+        let bytes: Vec<u8> = Vec.with_capacity(used * 2)
+        push_zeros(mut bytes, used)
+        chunk = new_blob(mut h, move bytes)
+    } else {
+        let room = std.num.max(used * 2, 64)
+        let start = h.own.bytes.len()
+        push_zeros(mut h.own.bytes, room)
+        chunk = new_chunk(mut h, start, used, room)
+    }
+    let to = Span { chunk, first: 0, bits }
+    h.copy_bits(to, 0, s)
+    to
+}
+
+/// Copies all of `s` to bit `at` of `to`, whose bits there are zero.
+fn Heap.copy_bits(mut h: Heap, to: Span, at: u64, s: Span) {
+    let source = h.start(s.chunk) * 8 + s.first
+    let target = h.start(to.chunk) * 8 + to.first + at
+    if source % 8 == 0 && target % 8 == 0 && s.bits % 8 == 0 {
+        let n = s.bits / 8
+        let there = h.word(to.chunk, 1)
+        if there & OUTSIDE == 0 {
+            if s.chunk.word & LITERAL == 0 && h.word(s.chunk, 1) & OUTSIDE == 0 { h.own.bytes.copy_within(target / 8, source / 8, n) } else {
+                let bytes = std.mem.take(mut h.own.bytes)
+                bytes.items.copy_from_slice(target / 8, h.bytes(s.chunk), source / 8, n)
+                h.own.bytes = move bytes
+            }
+        } else if s.chunk.word & LITERAL == 0 && h.word(s.chunk, 1) == there { h.blobs.all[there & ~OUTSIDE].bytes.copy_within(target / 8, source / 8, n) } else {
+            let bytes = std.mem.take(mut h.blobs.all[there & ~OUTSIDE].bytes)
+            bytes.items.copy_from_slice(target / 8, h.bytes(s.chunk), source / 8, n)
+            h.blobs.all[there & ~OUTSIDE].bytes = move bytes
+        }
+        return
+    }
+    let done: u64 = 0
+    while done < s.bits {
+        let n = std.num.min(s.bits - done, 32)
+        let x = get_bits(h.bytes(s.chunk), source + done, n)
+        put_bits(mut h.room(to.chunk), target + done, n, x)
+        done += n
+    }
+}
+
+/// `n` bits from bit `at`, at most 64, the first of them the most significant.
+priv fn get_bits(bytes: [u8], at: u64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let i = at / 8
+    let skip = at % 8
+    if i + 9 <= bytes.len() {
+        let lead = std.bytes.load_u64_be(bytes, i)
+        if skip == 0 { return lead >> (64 - n) }
+        return (lead << skip | bytes[i + 8].to_u64() >> (8 - skip)) >> (64 - n)
+    }
+    let got: u64 = 0
+    let have: u64 = 0
+    while have < n {
+        let b = bytes[(at + have) / 8].to_u64()
+        let left = 8 - (at + have) % 8
+        let take = std.num.min(left, n - have)
+        got = got << take | (b >> (left - take) & (1 << take) - 1)
+        have += take
+    }
+    got
+}
+
+/// Writes the lowest `n` bits of `x`, at most 64, into bits that are zero.
+priv fn put_bits(mut bytes: [u8], at: u64, n: u64, x: u64) {
+    let left = n
+    let to = at
+    while left > 0 {
+        let free = 8 - to % 8
+        let take = std.num.min(free, left)
+        let part = x >> (left - take) & (1 << take) - 1
+        bytes[to / 8] |= (part << (free - take)).to_u8()
+        to += take
+        left -= take
+    }
+}
+
+/// How an integer or a float is laid out in bits.
+@derive(Copy, Eq)
+priv struct Layout { little: bool, signed: bool }
+
+/// The bits of `s` as an integer.
+fn Heap.integer_from_bits(mut h: Heap, s: Span, how: Layout) -> Term {
+    let from = h.start(s.chunk) * 8 + s.first
+    let n = s.bits
+    if n == 0 { return small(0) }
+    if n <= 64 {
+        let x = if how.little { little_bits(h.bytes(s.chunk), from, n) } else { get_bits(h.bytes(s.chunk), from, n) }
+        if how.signed && n < 64 { return h.integer(sign_extended(x, n)) }
+        return if how.signed { h.integer(x.to_i64()) } else { h.unsigned(x) }
+    }
+    // Words from the least significant, two's complement if signed.
+    let words: Vec<u64> = Vec.with_capacity(n / 64 + 1)
+    let done: u64 = 0
+    while done < n {
+        let take = std.num.min(64, n - done)
+        words.push(if how.little { little_bits(h.bytes(s.chunk), from + done, take) } else { get_bits(h.bytes(s.chunk), from + n - done - take, take) })
+        done += take
+    }
+    if how.signed {
+        let last = words.len() - 1
+        let used = n - last * 64
+        words[last] = sign_extended(words[last], used).to_u64()
+        h.big(Big.from_complement(move words))
+    } else { h.big(Big.of(false, move words)) }
+}
+
+/// The lowest `n` bits as a signed number, for `n` from 1 to 64.
+@inline
+priv fn sign_extended(x: u64, n: u64) -> i64 { (x << (64 - n)).to_i64() >> (64 - n).to_i64() }
+
+/// Little-endian: whole bytes from the least significant on, and the bits left over at the top.
+priv fn little_bits(bytes: [u8], at: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    let done: u64 = 0
+    while done < n {
+        let take = std.num.min(8, n - done)
+        x |= get_bits(bytes, at + done, take) << done
+        done += take
+    }
+    x
+}
+
+/// Writes an integer into `n` zero bits from bit `at` of `to`, cut off at the top if it is too long.
+fn Heap.put_integer(mut h: Heap, to: Span, at: u64, n: u64, x: Term, little: bool) {
+    let start = h.start(to.chunk) * 8 + to.first + at
+    if x.is_small() || n <= 64 && !h.is_big(x) {
+        let value = x.small_value()
+        let done: u64 = 0
+        while done < n {
+            let take = std.num.min(8, n - done)
+            // Beyond 64 bits only the sign is left.
+            let part = (if done < 64 { value >> done.to_i64() } else { value >> 63 }).to_u64() & 0xff
+            let place = if little { start + done } else { start + n - done - take }
+            put_bits(mut h.room(to.chunk), place, take, part & (1 << take) - 1)
+            done += take
+        }
+        return
+    }
+    let b = h.big_value(x)
+    let carry = true
+    let done: u64 = 0
+    let i: u64 = 0
+    while done < n {
+        let word = complement_word(b, i, mut carry)
+        let inner: u64 = 0
+        while inner < 64 && done < n {
+            let take = std.num.min(8, n - done)
+            let place = if little { start + done } else { start + n - done - take }
+            put_bits(mut h.room(to.chunk), place, take, word >> inner & (1 << take) - 1)
+            inner += 8
+            done += take
+        }
+        i += 1
+    }
+}
+
+/// A float in 16, 32 or 64 bits. `None` for infinities and for what is no number, as in Erlang, and for
+/// any other size.
+fn Heap.float_from_bits(h: Heap, s: Span, little: bool) -> Option<f64> {
+    if s.bits != 16 && s.bits != 32 && s.bits != 64 { return .None }
+    let from = h.start(s.chunk) * 8 + s.first
+    let x = if little { little_bits(h.bytes(s.chunk), from, s.bits) } else { get_bits(h.bytes(s.chunk), from, s.bits) }
+    let f = match s.bits { 16 => std.f16.from_bits(x.to_u16()).to_f64(), 32 => std.f32.from_bits(x.to_u32()).to_f64(), _ => std.f64.from_bits(x) }
+    if f.is_finite() { .Some(f) } else { .None }
+}
+
+/// A float in 16, 32 or 64 bits. One too large for them becomes an infinity, as on the BEAM.
+priv fn float_bits(x: f64, bits: u64) -> Option<u64> {
+    match bits {
+        16 => .Some(x.to_f16().to_bits().to_u64())
+        32 => .Some(x.to_f32().to_bits().to_u64())
+        64 => .Some(x.to_bits())
+        _ => .None
+    }
+}
+
+/// The bytes of a binary, copied only if they do not start at a whole byte. `None` if `t` is none.
+fn Heap.binary_bytes(h: Heap, t: Term) -> Option<Vec<u8>> {
+    if !h.is_binary(t) { return .None }
+    .Some(h.span_bytes(h.span(t)))
+}
+
+/// What `f` makes of the bytes of `s`, which it sees without a copy if they start at a whole byte.
+fn Heap.look<T>(h: Heap, s: Span, f: ([u8]) -> T) -> T {
+    let from = h.start(s.chunk) * 8 + s.first
+    if from % 8 != 0 { return f(h.span_bytes(s)) }
+    f(h.bytes(s.chunk)[from / 8..from / 8 + s.bits / 8])
+}
+
+/// The bits of `s` moved to the front of new bytes, with zeros behind them.
+fn Heap.span_bytes(h: Heap, s: Span) -> Vec<u8> {
+    let from = h.start(s.chunk) * 8 + s.first
+    let bytes = h.bytes(s.chunk)
+    let out: Vec<u8> = Vec.with_capacity(s.bits / 8 + 1)
+    if from % 8 == 0 {
+        out.push_bytes(bytes[from / 8..from / 8 + s.bits / 8])
+        if s.bits % 8 != 0 { out.push((get_bits(bytes, from + s.bits - s.bits % 8, s.bits % 8) << (8 - s.bits % 8)).to_u8()) }
+        return out
+    }
+    let done: u64 = 0
+    while done < s.bits {
+        let n = std.num.min(8, s.bits - done)
+        out.push((get_bits(bytes, from + done, n) << (8 - n)).to_u8())
+        done += n
+    }
+    out
+}
+
+/// Bit by bit, and the shorter first if one is the start of the other.
+fn Heap.compare_bits(h: Heap, a: Span, b: Span) -> std.Ordering {
+    let x = h.start(a.chunk) * 8 + a.first
+    let y = h.start(b.chunk) * 8 + b.first
+    let common = std.num.min(a.bits, b.bits)
+    if x % 8 == 0 && y % 8 == 0 {
+        let n = common / 8
+        let order = std.bytes.cmp(h.bytes(a.chunk)[x / 8..x / 8 + n], h.bytes(b.chunk)[y / 8..y / 8 + n])
+        if !(order is .Equal) { return order }
+        let rest = common % 8
+        if rest > 0 {
+            let order = get_bits(h.bytes(a.chunk), x + n * 8, rest).cmp(get_bits(h.bytes(b.chunk), y + n * 8, rest))
+            if !(order is .Equal) { return order }
+        }
+        return a.bits.cmp(b.bits)
+    }
+    let done: u64 = 0
+    while done < common {
+        let n = std.num.min(64, common - done)
+        let order = get_bits(h.bytes(a.chunk), x + done, n).cmp(get_bits(h.bytes(b.chunk), y + done, n))
+        if !(order is .Equal) { return order }
+        done += n
+    }
+    a.bits.cmp(b.bits)
+}

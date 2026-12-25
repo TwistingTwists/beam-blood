@@ -1,0 +1,14 @@
+// The host of the engine: it reads files and clocks and prints, so that `vm` does not have to.
+Package {
+    name: "vm.cli"
+    entry: "vm.cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [Dep { name: "vm" }, Dep { name: "vm.nif", allow_ffi: true }, Dep { name: "actor" }]
+    ffi: Ffi { symbols: [
+        "open", "close", "read", "write", "pread", "pwrite", "lseek", "ftruncate", "fcntl", "stat", "lstat", "fstat", "access", "geteuid", "getegid", "chmod",
+        "chown", "utime", "link", "symlink", "readlink", "rename", "mkdir", "unlink", "rmdir", "chdir", "getcwd", "fdopendir", "readdir", "closedir",
+        "isatty", "getpid", "ctime", "sysconf", "sysctlbyname", "setlocale", "nl_langinfo",
+        "deflateInit2_", "inflateInit2_", "deflate", "inflate", "deflateEnd", "inflateEnd", "deflateReset", "inflateReset", "deflateParams",
+        "deflateSetDictionary", "inflateSetDictionary", "inflateGetDictionary", "adler32", "compress2", "calloc", "free", "memcpy",
+    ], common: Link { libs: ["z"], c_sources: ["first_thread.c"], c_flags: ["-O2", "-Wall", "-Wextra"] } }
+}

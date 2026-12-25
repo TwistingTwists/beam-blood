@@ -1,0 +1,347 @@
+/// Built-in functions about the machine, the time and the modules that are loaded.
+namespace vm
+
+priv fn install_system(mut vm: Vm) {
+    let m = "erlang"
+    vm.act(m, "system_info", 1, act_system_info)
+    vm.native(m, "system_flag", 2, native_system_flag)
+    vm.native(m, "monotonic_time", 0, native_monotonic_time_now)
+    vm.native(m, "monotonic_time", 1, native_monotonic_time)
+    vm.native(m, "system_time", 0, native_system_time_now)
+    vm.native(m, "system_time", 1, native_system_time)
+    vm.native(m, "time_offset", 0, native_time_offset_now)
+    vm.native(m, "time_offset", 1, native_time_offset)
+    vm.native("os", "system_time", 0, native_os_time_now)
+    vm.native("net_kernel", "dflag_unicode_io", 1, native_unicode_io)
+    vm.native("os", "getenv", 1, native_getenv)
+    vm.native("file", "native_name_encoding", 0, native_name_encoding)
+    // Tags for DTrace, which `file` sets around each call. This is what they do in a BEAM that is built without it.
+    for f in ["dt_get_tag", "dt_get_tag_data"] { vm.native(m, f, 0, native_no_tag) }
+    vm.native(m, "dt_put_tag", 1, native_no_tag)
+    for f in ["dt_prepend_vm_tag_data", "dt_append_vm_tag_data"] { vm.native(m, f, 1, native_untagged) }
+    vm.native(m, "dt_spread_tag", 1, native_spread_tag)
+    vm.native(m, "dt_restore_tag", 1, native_restore_tag)
+    vm.native("os", "putenv", 2, native_putenv)
+    vm.native("os", "unsetenv", 1, native_unsetenv)
+    vm.native("os", "env", 0, native_env)
+    vm.native("os", "system_time", 1, native_os_time)
+    vm.native("os", "getpid", 0, native_os_process)
+    vm.native("os", "perf_counter", 0, native_perf_counter)
+    vm.native("os", "set_signal", 2, native_set_signal)
+    vm.native(m, "halt", 2, native_halt)
+    vm.native(m, "statistics", 1, native_statistics)
+    vm.native("erts_internal", "term_to_string", 2, native_term_to_string)
+    vm.native("os", "timestamp", 0, native_os_timestamp)
+    vm.native(m, "timestamp", 0, native_timestamp)
+    vm.native(m, "now", 0, native_now)
+    vm.native("erts_internal", "time_unit", 0, native_time_unit)
+    vm.native(m, "unique_integer", 0, native_unique_integer)
+    vm.native(m, "unique_integer", 1, native_unique_integer)
+    vm.native(m, "make_ref", 0, native_make_ref)
+    vm.native(m, "node", 0, native_node)
+    vm.native(m, "nodes", 0, native_nodes)
+    vm.native(m, "nodes", 1, native_nodes)
+    vm.native(m, "nodes", 2, native_nodes_with)
+    vm.native(m, "is_alive", 0, native_is_alive)
+    vm.native(m, "node", 1, native_node_of)
+    vm.native(m, "setnode", 2, native_setnode)
+    vm.native("erts_internal", "get_creation", 0, native_creation)
+    vm.native(m, "garbage_collect", 0, native_garbage_collect)
+    vm.native("erts_internal", "garbage_collect", 1, native_garbage_collect)
+    vm.native(m, "is_builtin", 3, native_is_builtin)
+    vm.native(m, "function_exported", 3, native_function_exported)
+    vm.native(m, "module_loaded", 1, native_module_loaded)
+    vm.native(m, "get_module_info", 1, native_module_info)
+    vm.native(m, "get_module_info", 2, native_module_info_item)
+    vm.native(m, "phash2", 1, native_phash2)
+    vm.native(m, "phash2", 2, native_phash2)
+    vm.native(m, "phash", 2, native_phash)
+    vm.native("erts_debug", "flat_size", 1, native_flat_size)
+    vm.native("erts_debug", "same", 2, native_same_object)
+    vm.native("erts_debug", "set_internal_state", 2, native_set_internal)
+    vm.act("erts_debug", "get_internal_state", 1, act_get_internal)
+    vm.native("crypto", "strong_rand_bytes", 1, native_random_bytes)
+}
+
+/// Which built-in functions want to know what time it is. All of them have to be there already.
+priv fn install_looks(mut vm: Vm) {
+    vm.looks("erlang", ["monotonic_time", "send_after", "start_timer", "cancel_timer", "read_timer"], .Steady)
+    vm.looks("erlang", ["system_time", "time_offset", "timestamp", "now", "universaltime", "localtime", "date", "time"], .AtClock)
+    vm.looks("erlang", ["statistics"], .AtAll)
+    vm.looks("os", ["system_time", "timestamp"], .AtClock)
+    vm.looks("os", ["perf_counter"], .Steady)
+}
+
+/// Division that rounds down, also below zero.
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+
+/// Nanoseconds in a unit of time, or units in a second. The unit is `[]` for the native one. Units have older names too, which `erl_tar` for one still uses.
+priv fn in_unit(mut h: Heap, nanoseconds: i64, unit: Term) -> Option<Term> {
+    if unit.is(NATIVE) || unit.is(NANOSECOND) || unit.is(NANO_SECONDS) || unit.is(PERF_COUNTER) { return .Some(h.integer(nanoseconds)) }
+    let size: i64 = if unit.is(SECOND) || unit.is(SECONDS) { 1_000_000_000 } else if unit.is(MILLISECOND) || unit.is(MILLI_SECONDS) { 1_000_000 } else if unit.is(MICROSECOND) || unit.is(MICRO_SECONDS) {
+        1000
+    } else {
+        if !h.is_integer(unit) { return .None }
+        let per_second = h.big_value(unit)
+        if per_second.negative || unit.word == count(0).word { return .None }
+        let product = Big.from_i64(nanoseconds).multiply(per_second)
+        let (q, r) = product.divide(Big.from_u64(1_000_000_000))
+        // Down, also below zero.
+        return .Some(h.big(if r.negative { q.add(Big.from_i64(-1)) } else { q }))
+    }
+    .Some(h.integer(floor_div(nanoseconds, size)))
+}
+priv fn native_monotonic_time(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { in_unit(mut p.heap, core.clock.monotonic, a.a) }
+/// `erlang:system_time/1` goes with the monotonic time, and `os:system_time/1` with the clock on the wall.
+priv fn native_system_time(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { in_unit(mut p.heap, core.clock.monotonic + core.clock.offset, a.a) }
+priv fn native_os_time(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { in_unit(mut p.heap, core.clock.system, a.a) }
+priv fn native_os_time_now(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(core.clock.system)) }
+priv fn native_time_offset(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { in_unit(mut p.heap, core.clock.offset, a.a) }
+priv fn native_monotonic_time_now(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(core.clock.monotonic)) }
+priv fn native_system_time_now(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(core.clock.monotonic + core.clock.offset)) }
+priv fn native_time_offset_now(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(core.clock.offset)) }
+priv fn native_time_unit(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(1_000_000_000)) }
+/// Megaseconds, seconds and microseconds.
+fn Heap.three_times(mut h: Heap, us: u64) -> Term { h.tuple([count(us / 1_000_000_000_000), count(us / 1_000_000 % 1_000_000), count(us % 1_000_000)]) }
+priv fn native_timestamp(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.three_times(((core.clock.monotonic + core.clock.offset) / 1000).to_u64())) }
+priv fn native_os_timestamp(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.three_times((core.clock.system / 1000).to_u64())) }
+priv fn native_now(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.three_times(core.next_now())) }
+/// Microseconds since 1970, but always more than the last time.
+fn Core.next_now(mut core: Core) -> u64 {
+    core.clock.last = std.num.max(((core.clock.monotonic + core.clock.offset) / 1000).to_u64(), core.clock.last + 1)
+    core.clock.last
+}
+
+priv fn native_unique_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    for o in p.heap.items(or_nil(a.a))? { if !o.is(POSITIVE) && !o.is(MONOTONIC) { return .None } }
+    core.unique += 1
+    .Some(count(core.unique))
+}
+priv fn native_make_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.unique += 1
+    .Some(p.heap.raw(KIND_REFERENCE, core.unique))
+}
+priv fn native_node(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.node)) }
+priv fn native_node_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) || p.heap.is_kind(a.a, KIND_PORT) || p.heap.is_kind(a.a, KIND_REFERENCE) { .Some(atom(node_of(core, p.heap, a.a).0)) } else { .None } }
+/// Gives this node a name, for as long as the process lives that is registered as `net_kernel`.
+priv fn native_setnode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let name = a.a.as_atom()?
+    let creation = a.b.as_count()?
+    if creation > 0xffff_ffff || core.atoms.node != NONODE || name == NONODE { return .None }
+    core.net_kernel = core.names.lookup(NET_KERNEL)?
+    core.atoms.node = name
+    core.atoms.creation = creation
+    .Some(truth(true))
+}
+priv fn native_creation(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(core.atoms.creation)) }
+priv fn is_collection(core: Core, type: Term) -> bool { type.as_atom() is .Some(t) && (core.atoms.name(t) == "major" || core.atoms.name(t) == "minor") }
+priv fn native_garbage_collect(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !is_absent(a.a) && !is_collection(core, a.a) { return .None }
+    // Nothing may move before this returns. The next safe place collects.
+    p.limit = 0
+    .Some(truth(true))
+}
+
+// ---- modules
+
+priv fn find_export(world: World, core: Core, p: Process, a: Args) -> Option<Target> {
+    let m = a.a.as_atom()?
+    let f = a.b.as_atom()?
+    let n = a.c.as_small()?.to_u64()
+    if n > 255 { return .Some(.Unknown) }
+    if world.export_index.lookup(export_key(m, f, n.to_u32())) is .Some(i) { .Some(world.exports[i.to_u64()].target) } else { .Some(.Unknown) }
+}
+priv fn native_is_builtin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(find_export(world, core, p, a)? is .Native(_) | .Act(_) | .Control(_))) }
+priv fn native_function_exported(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(find_export(world, core, p, a)? is .Code(_) | .Native(_) | .Act(_) | .Control(_))) }
+priv fn native_module_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(world.module_index.contains(a.a.as_atom()?))) }
+
+priv fn module_item(world: World, mut core: Core, mut p: Process, module: u32, item: Term) -> Option<Term> {
+    let at = world.module_index.lookup(module)?.to_u64()
+    let what = item.as_atom()?
+    let functions = what == EXPORTS || core.atoms.name(what) == "functions"
+    if functions {
+        let found: Vec<Term> = []
+        for i in world.modules[at].functions..world.modules[at].functions_end {
+            let f = world.functions[i]
+            if what != EXPORTS || f.exported { found.push(p.heap.tuple([atom(f.function), count(f.arity.to_u64())])) }
+        }
+        return .Some(p.heap.list(found, NIL))
+    }
+    match what {
+        MODULE => .Some(atom(module))
+        ATTRIBUTES => .Some(world.modules[at].attributes)
+        COMPILE => .Some(world.modules[at].compile)
+        MD5 => .Some(p.heap.binary(world.modules[at].md5))
+        NATIVE => .Some(truth(false))
+        _ => .None
+    }
+}
+priv fn native_module_info_item(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { module_item(world, mut core, mut p, a.a.as_atom()?, a.b) }
+priv fn native_module_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let module = a.a.as_atom()?
+    let all: Vec<Term> = []
+    for what in [MODULE, EXPORTS, ATTRIBUTES, COMPILE, MD5] {
+        let value = module_item(world, mut core, mut p, module, atom(what))?
+        all.push(p.heap.tuple([atom(what), value]))
+    }
+    .Some(p.heap.list(all, NIL))
+}
+
+// ---- measuring and hashing terms
+
+/// Words a term takes on a 64-bit BEAM. What this engine needs is another number, but programs that ask know
+/// what to expect.
+priv fn beam_size(h: Heap, t: Term) -> u64 {
+    let total: u64 = 0
+    let todo: Vec<Term> = [t]
+    while todo.try_pop() is .Some(t) {
+        if t.is_cons() {
+            total += 2
+            todo.push(h.tail(t))
+            todo.push(h.head(t))
+            continue
+        }
+        if !t.is_boxed() { continue }
+        let n = h.size(t)
+        match h.kind(t) {
+            KIND_TUPLE => {
+                // The empty tuple is a constant there.
+                if n > 0 { total += n + 1 }
+                for i in 0..n { todo.push(h.field(t, i)) }
+            }
+            KIND_MAP => if h.is_tree(t) {
+                // Its shape there depends on other hashes. This is what one of this shape would take.
+                total += 1 + tree_size(h, h.field(t, 1), FIRST_SHIFT)
+                for e in h.entries(t) {
+                    todo.push(e.key)
+                    todo.push(e.value)
+                }
+            } else {
+                total += n + 2
+                for i in 0..n { todo.push(h.field(t, i)) }
+            }
+            KIND_FUN => {
+                total += n + 1
+                // What it is does not count.
+                for i in 1..n { todo.push(h.field(t, i)) }
+            }
+            KIND_BITS => {
+                let bytes = (h.span(t).bits + 7) / 8
+                total += if bytes <= 64 { 2 + (bytes + 7) / 8 } else { 8 }
+            }
+            KIND_PID => {}
+            KIND_FLOAT | KIND_EXPORT => total += 2
+            KIND_REFERENCE => total += 3
+            _ => total += n + 1
+        }
+    }
+    total
+}
+priv fn tree_size(h: Heap, node: Term, shift: u64) -> u64 {
+    let n = h.size(node)
+    let keys = if shift == CROWD { n / 2 } else { ones(h.field(node, 0).word >> 4 & 0xffff) }
+    let total = n + 2 * keys
+    for i in 1 + 2 * keys..n { total += tree_size(h, h.field(node, i), shift.wrapping_sub(4)) }
+    total
+}
+/// Whether they are the same object, not only equal.
+priv fn native_same_object(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(a.a.word == a.b.word)) }
+priv fn native_flat_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(beam_size(p.heap, a.a))) }
+
+priv fn native_phash2(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let range: u64 = if is_absent(a.b) { 134_217_728 } else { a.b.as_count()? }
+    if range == 0 || range > 4_294_967_296 { return .None }
+    .Some(count(portable_hash(world, core, p.heap, a.a).to_u64() % range))
+}
+
+priv fn native_phash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let range = a.b.as_count()?
+    if range == 0 || range > 4_294_967_296 { return .None }
+    .Some(count(1 + old_hash(world, core, p.heap, a.a).to_u64() % range))
+}
+
+priv fn native_random_bytes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = a.a.as_count()?
+    if n > MAX_BITS / 8 { return core.fail(atom(SYSTEM_LIMIT)) }
+    let .Some(bytes) = core.random.bytes(n) else { return core.fail(atom(core.atoms.intern("low_entropy"))) }
+    .Some(p.heap.binary(bytes))
+}
+
+// ---- environment variables
+
+/// Where a variable is in [[Core.environment]].
+priv fn variable(core: Core, name: [u8]) -> Option<u64> {
+    for i in 0..core.environment.len() { if std.bytes.eq(core.environment[i].0, name) { return .Some(i) } }
+    .None
+}
+/// A name can neither be empty nor contain a `=`.
+priv fn variable_name(p: Process, t: Term) -> Option<Vec<u8>> {
+    let name = variable_part(p.heap, t)?
+    if name.contains(61) { .None } else { .Some(move name) }
+}
+/// As a list of characters. What is no UTF-8 is a list of bytes.
+priv fn variable_text(mut h: Heap, bytes: [u8]) -> Term { if (try std.text.from_utf8_slice(bytes)) is .Ok(_) { character_list(mut h, bytes, NIL) } else { h.string(bytes, NIL) } }
+
+/// How bytes of file names are read. The BEAM says `latin1` on some systems, depending on their language settings.
+priv fn native_name_encoding(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(UTF8)) }
+
+priv fn native_no_tag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(UNDEFINED)) }
+priv fn native_untagged(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(a.a) }
+priv fn native_spread_tag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is(TRUE) || a.a.is(FALSE) { .Some(atom(TRUE)) } else { .None } }
+priv fn native_restore_tag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is(TRUE) { .Some(a.a) } else { .None } }
+
+priv fn native_getenv(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let name = variable_name(p, a.a)?
+    if variable(core, name) is .Some(i) { .Some(variable_text(mut p.heap, core.environment[i].1)) } else { .Some(truth(false)) }
+}
+priv fn native_putenv(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let name = variable_name(p, a.a)?
+    let value = variable_part(p.heap, a.b)?
+    set_variable(mut core, move name, move value)
+    .Some(truth(true))
+}
+priv fn set_variable(mut core: Core, move name: Vec<u8>, move value: Vec<u8>) { if variable(core, name) is .Some(i) { core.environment[i].1 = move value } else { core.environment.push((move name, move value)) } }
+priv fn native_unsetenv(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let name = variable_name(p, a.a)?
+    if variable(core, name) is .Some(i) { let _ = core.environment.try_remove(i) }
+    .Some(truth(true))
+}
+priv fn native_env(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let all: Vec<Term> = []
+    for v in core.environment {
+        let name = variable_text(mut p.heap, v.0)
+        let value = variable_text(mut p.heap, v.1)
+        all.push(p.heap.tuple([name, value]))
+    }
+    .Some(p.heap.list(all, NIL))
+}
+
+/// Whether the node of a process takes text in Unicode. There are no other nodes yet.
+priv fn native_unicode_io(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) { .Some(truth(p.heap.as_address(a.a) is .Some(_))) } else { .None } }
+
+/// There is no node but this one yet.
+priv fn native_nodes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if is_absent(a.a) { return .Some(NIL) }
+    let kinds = if a.a.is_atom() { [a.a].to_vec() } else { p.heap.items(a.a)? }
+    let own = false
+    for k in kinds { match core.atoms.name(k.as_atom()?) { "this" | "known" => own = true, "visible" | "hidden" | "connected" => {}, _ => return .None } }
+    let here = atom(core.atoms.node)
+    .Some(if own { p.heap.list([here], NIL) } else { NIL })
+}
+/// With what the second argument asks to know of each.
+priv fn native_nodes_with(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let list = native_nodes(world, mut core, mut p, Args { a: a.a, b: ABSENT, c: ABSENT, d: ABSENT })?
+    if !p.heap.is_map(a.b) { return .None }
+    let about: Vec<Entry> = []
+    for name in ["connection_id", "node_type"] {
+        let key = atom(core.atoms.intern(name))
+        let .Some(wanted) = map_get(world, core, p.heap, a.b, key) else { continue }
+        if wanted.is(TRUE) { about.push(Entry { key, value: atom(if name == "node_type" { core.atoms.intern("this") } else { UNDEFINED }) }) } else if !wanted.is(FALSE) { return .None }
+    }
+    if list.is_nil() { return .Some(NIL) }
+    let unique = true
+    let map = map_of(world, core, mut p.heap, move about, mut unique)
+    let one = p.heap.tuple([atom(core.atoms.node), map])
+    .Some(p.heap.list([one], NIL))
+}
+priv fn native_is_alive(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(core.atoms.node != NONODE)) }

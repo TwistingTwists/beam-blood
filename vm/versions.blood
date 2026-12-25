@@ -1,0 +1,271 @@
+/// What the code server of OTP is made of: loading in two steps, and two versions of each module.
+///
+/// First [[act_prepare]] turns a file into code that nobody can call. Then [[act_finish]] makes any number of such modules
+/// reachable at once. The version before becomes the old one: processes that run it go on, but no call from outside leads
+/// there. Somebody has to purge it before the next one can come. OTP's `erts_code_purger` asks every process whether it
+/// still runs old code before it does that.
+///
+/// All of this changes what every process reads, so it waits until the turn is over: [[CodeChange]].
+namespace vm
+
+/// A module that has been loaded and that nobody can call yet.
+priv struct Prepared {
+    /// That of the reference a program has to it.
+    number: u64,
+    module: u32,
+    /// Its number in [[World.modules]].
+    unit: u32,
+    /// Its exports, and where they will lead.
+    targets: Vec<(u32, u32)>,
+    /// The function that has to run first, by its number in [[World.functions]].
+    on_load: Option<u64>,
+}
+
+/// What a process has asked for. Whoever asks has checked that it can be done.
+priv enum CodeChange {
+    /// Load this and answer a reference to it.
+    Prepare { module: u32, bytes: Vec<u8> },
+    /// Make these reachable. One with a function that has to run first only gets ready for that.
+    Finish { numbers: Vec<u64> },
+    /// The function has run. If it went well the module becomes reachable.
+    Settle { module: u32, well: bool },
+    /// The current version becomes the old one.
+    Delete { module: u32 },
+    /// Nothing runs the old version any more.
+    Purge { module: u32 },
+}
+
+priv fn install_versions(mut vm: Vm) {
+    let m = "erlang"
+    vm.act("erts_internal", "prepare_loading", 2, act_prepare)
+    vm.native(m, "has_prepared_code_on_load", 1, native_has_on_load)
+    vm.act(m, "finish_loading", 1, act_finish)
+    vm.control(m, "call_on_load_function", 1, .OnLoad)
+    vm.act(m, "finish_after_on_load", 2, act_settle)
+    vm.act(m, "delete_module", 1, act_delete_module)
+    vm.native(m, "check_old_code", 1, native_check_old)
+    vm.act("erts_internal", "purge_module", 2, act_purge)
+    vm.native("erts_internal", "check_process_code", 1, native_check_own)
+    vm.native(m, "pre_loaded", 0, native_pre_loaded)
+    vm.native("erts_internal", "beamfile_chunk", 2, native_file_chunk)
+    vm.native("erts_internal", "beamfile_module_md5", 1, native_file_md5)
+}
+
+/// Asks for a change, or takes the answer to it.
+priv fn change_code(mut core: Core, mut p: Process, move what: CodeChange) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    core.changes.push(move what)
+    p.pause = true
+    .None
+}
+
+/// Makes the changes that a process has asked for in the turn that just ended, and leaves it the answers.
+priv fn change_world(mut vm: Vm, mut p: Process) {
+    let all = std.mem.replace(mut vm.core.changes, [])
+    for c in move all {
+        let t = match move c {
+            .Prepare { module, bytes } => match try vm.prepare(bytes, "", .Some(module)) {
+                .Ok(made) => {
+                    let new = move made
+                    vm.core.unique += 1
+                    new.number = vm.core.unique
+                    vm.core.prepared.push(move new)
+                    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+                    let r = p.heap.resource(vm.core.unique, PREPARED, [])
+                    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+                    r
+                }
+                .Err(e) => {
+                    vm.core.log.push_bytes(std.bytes.of_str("Loading of ${vm.core.atoms.name(module)} failed: ${describe(e)}\n"))
+                    p.heap.tuple([atom(ERROR), atom(BADFILE)])
+                }
+            }
+            .Finish { numbers } => {
+                let waits: Vec<Term> = []
+                for n in numbers {
+                    let .Some(new) = take_prepared(mut vm.core.prepared, n) else { continue }
+                    if new.on_load is .Some(_) {
+                        waits.push(atom(new.module))
+                        vm.core.settling.retain() { s => s.module != new.module }
+                        vm.core.settling.push(move new)
+                    } else { make_reachable(mut vm, new.module, new.unit, new.targets) }
+                }
+                if waits.is_empty() { atom(OK) } else {
+                    let list = p.heap.list(waits, NIL)
+                    p.heap.tuple([atom(vm.core.atoms.intern("on_load")), list])
+                }
+            }
+            .Settle { module, well } => {
+                for i in 0..vm.core.settling.len() {
+                    if !well || vm.core.settling[i].module != module { continue }
+                    if vm.core.settling.try_remove(i) is .Some(s) { make_reachable(mut vm, s.module, s.unit, s.targets) }
+                    break
+                }
+                truth(true)
+            }
+            .Delete { module } => {
+                unreach(mut vm.world, module)
+                if vm.world.module_index.remove(module) is .Some(unit) { let _ = vm.world.old.insert(module, unit) }
+                truth(true)
+            }
+            .Purge { module } => {
+                if vm.world.old.remove(module) is .Some(unit) {
+                    forget_unit(mut vm.world, unit)
+                    drop_library(mut vm.core, unit)
+                }
+                truth(true)
+            }
+        }
+        p.keep(0, t)
+    }
+}
+
+priv fn take_prepared(mut all: Vec<Prepared>, number: u64) -> Option<Prepared> {
+    for i in 0..all.len() { if all[i].number == number { return all.try_remove(i) } }
+    .None
+}
+
+/// Calls from other modules lead nowhere now, not even to a built-in that a module brings its own version of.
+priv fn unreach(mut world: World, module: u32) { for i in 0..world.exports.len() { if world.exports[i].module == module && world.exports[i].target is .Code(_) { world.exports[i].target = .Unknown } } }
+
+/// Set in the arity of a [[Lambda]] whose code is gone, so that no call fits it.
+priv const GONE: u32 = 0x1_0000
+
+/// Funs of this version have no code any more. Its place is not used again.
+priv fn forget_unit(mut world: World, unit: u32) { for i in 0..world.lambdas.len() { if world.lambdas[i].unit == unit { world.lambdas[i].arity = world.lambdas[i].arity | GONE } } }
+
+/// Whether the process would come back to code of this version.
+priv fn runs_unit(world: World, p: Process, unit: u32) -> bool {
+    let m = world.modules[unit.to_u64()]
+    if m.functions == m.functions_end { return false }
+    let from = world.functions[m.functions].from
+    let to = if m.functions_end < world.functions.len() { world.functions[m.functions_end].from } else { world.code.len().to_u32() }
+    if p.pc >= from && p.pc < to || p.cp >= from && p.cp < to { return true }
+    for w in p.stack {
+        if w & 15 != TAG_RETURN { continue }
+        let pc = (w >> 4).to_u32()
+        if pc >= from && pc < to { return true }
+    }
+    false
+}
+
+// ---- the functions
+
+priv fn act_prepare(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let module = a.a.as_atom()?
+    let bytes = p.heap.binary_bytes(a.b)?
+    // A megabyte of code is a lot of work.
+    cx.charge(std.num.min(1 + bytes.len() / 256, 1_000_000).to_u32())
+    change_code(mut core, mut p, .Prepare { module, bytes: move bytes })
+}
+priv fn prepared_at(core: Core, h: Heap, t: Term) -> Option<u64> {
+    let _ = h.as_resource(t, PREPARED)?
+    let number = h.word(t, 1)
+    for i in 0..core.prepared.len() { if core.prepared[i].number == number { return .Some(i) } }
+    .None
+}
+priv fn native_has_on_load(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(core.prepared[prepared_at(core, p.heap, a.a)?].on_load.is_some())) }
+
+/// `{Why, Modules}`.
+priv fn about_modules(mut core: Core, mut h: Heap, why: str, modules: Vec<u32>) -> Option<Term> {
+    let all: Vec<Term> = []
+    for m in modules { all.push(atom(m)) }
+    let list = h.list(all, NIL)
+    .Some(h.tuple([atom(core.atoms.intern(why)), list]))
+}
+priv fn act_finish(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let numbers: Vec<u64> = []
+    let seen: Map<u32, bool> = Map.new()
+    let twice: Vec<u32> = []
+    let unpurged: Vec<u32> = []
+    let runs = false
+    for t in p.heap.items(a.a)? {
+        let m = core.prepared[prepared_at(core, p.heap, t)?]
+        numbers.push(m.number)
+        if m.on_load is .Some(_) { runs = true }
+        if seen.contains(m.module) { twice.push(m.module) }
+        let _ = seen.insert(m.module, true)
+        if world.module_index.contains(m.module) && world.old.contains(m.module) { unpurged.push(m.module) }
+    }
+    if runs && numbers.len() > 1 { return core.fail(atom(SYSTEM_LIMIT)) }
+    if !twice.is_empty() { return about_modules(mut core, mut p.heap, "duplicated", twice) }
+    if !unpurged.is_empty() { return about_modules(mut core, mut p.heap, "not_purged", unpurged) }
+    change_code(mut core, mut p, .Finish { numbers: move numbers })
+}
+priv fn settling_at(core: Core, module: u32) -> Option<u64> {
+    for i in 0..core.settling.len() { if core.settling[i].module == module { return .Some(i) } }
+    .None
+}
+/// Where the function begins that has to run before this module can be called.
+priv fn first_function(world: World, core: Core, t: Term) -> Option<u32> {
+    let f = core.settling[settling_at(core, t.as_atom()?)?].on_load?
+    .Some(world.functions[f].from + 1)
+}
+priv fn act_settle(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let well = as_truth(a.b)?
+    let module = a.a.as_atom()?
+    let _ = settling_at(core, module)?
+    change_code(mut core, mut p, .Settle { module, well })
+}
+priv fn act_delete_module(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let module = a.a.as_atom()?
+    if world.old.contains(module) {
+        let text = p.heap.string(std.bytes.of_str("Module ${core.atoms.name(module)} must be purged before deleting\n"), NIL)
+        let arguments = p.heap.list([text], NIL)
+        tell_logger(world, mut core, mut p.heap, mut cx, .Some((p.me, p.leader)), "~s~n", arguments)
+        return .None
+    }
+    if !world.module_index.contains(module) { return .Some(atom(UNDEFINED)) }
+    change_code(mut core, mut p, .Delete { module })
+}
+priv fn native_check_old(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(world.old.contains(a.a.as_atom()?))) }
+
+/// Only `erts_code_purger` calls this: first to prepare, and then to complete or to abort.
+priv fn act_purge(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let module = a.a.as_atom()?
+    match core.atoms.name(a.b.as_atom()?) {
+        "prepare" => .Some(truth(world.old.contains(module)))
+        // What was loaded only to run its first function, which has failed, is nowhere to be found once that has returned.
+        "prepare_on_load" => {
+            let there = settling_at(core, module)
+            core.settling.retain() { s => s.module != module }
+            .Some(truth(there.is_some() && false))
+        }
+        "abort" => .Some(truth(false))
+        "complete" => {
+            if !world.old.contains(module) { return .Some(truth(false)) }
+            change_code(mut core, mut p, .Purge { module })
+        }
+        _ => .None
+    }
+}
+/// Whether the calling process runs the old version of a module.
+priv fn native_check_own(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(runs_old(world, p, a.a.as_atom()?))) }
+priv fn runs_old(world: World, p: Process, module: u32) -> bool { if world.old.lookup(module) is .Some(unit) { runs_unit(world, p, unit) } else { false } }
+
+/// The modules that were there before the first process.
+priv fn native_pre_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let all: Vec<Term> = []
+    for m in world.preloaded { all.push(atom(m)) }
+    .Some(p.heap.list(all, NIL))
+}
+
+/// A chunk of a module's file by its name, a list of four characters.
+priv fn native_file_chunk(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes = p.heap.binary_bytes(a.a)?
+    let name = list_text(p.heap, a.b, 255)?
+    if name.len() != 4 { return .None }
+    let m = (try beam.Module.parse(bytes)).ok()
+    let .Some(m) = m else { return .Some(atom(UNDEFINED)) }
+    .Some(if m.chunk(bytes, name) is .Some(chunk) { p.heap.binary(chunk) } else { atom(UNDEFINED) })
+}
+priv fn native_file_md5(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes = p.heap.binary_bytes(a.a)?
+    let m = (try beam.Module.parse(bytes)).ok()
+    .Some(if m is .Some(m) { p.heap.binary(module_md5(m, bytes)) } else { atom(UNDEFINED) })
+}

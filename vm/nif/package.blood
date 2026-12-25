@@ -1,0 +1,10 @@
+// The half of the engine's interface to native libraries that is in C. Only a host that wants to load any needs it.
+Package {
+    name: "vm.nif"
+    caps: []
+    deps: [Dep { name: "vm" }]
+    ffi: Ffi {
+        symbols: ["vm_nif_*"]
+        common: Link { c_sources: ["seat.c", "terms.c", "resources.c", "threads.c", "text.c", "files.c", "driver_data.c", "drivers.c", "ram_file.c", "programs.c"], c_flags: ["-O2", "-Wall", "-Wextra"] }
+    }
+}

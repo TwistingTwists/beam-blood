@@ -1,0 +1,82 @@
+/// Modules that have to run a function of their own before anybody may call them: `on_load`.
+///
+/// Such a module is loaded but not yet reachable: its exports still lead to the version before it, or nowhere. A
+/// process of its own calls the function. Whoever wants the module waits until that has ended. If it answered `ok`,
+/// the module becomes reachable, and otherwise it is as if it had never been loaded.
+namespace vm
+
+/// A loaded module whose `on_load` function has not returned.
+priv struct Hatching {
+    module: u32,
+    /// Its number in [[World.modules]].
+    unit: u32,
+    /// The function, which takes no arguments.
+    entry: u32, name: u64,
+    /// Its exports, and where they will lead.
+    targets: Vec<(u32, u32)>,
+    /// The process that runs it. 0 if the host has not started it.
+    process: u64,
+    /// Whether it succeeded.
+    done: Option<bool>,
+    waiting: Vec<Waiter>,
+}
+
+/// A process that waits for a module, and the number of its request. 0 if it will make a call again.
+@derive(Copy)
+priv struct Waiter { process: u64, number: u64 }
+
+priv fn hatching_at(core: Core, module: u32) -> Option<u64> {
+    for i in 0..core.hatching.len() { if core.hatching[i].module == module { return .Some(i) } }
+    .None
+}
+
+/// A process that has to run before a module can be used, and the number to give [[Vm.hatched_by]] with its address.
+pub fn Vm.hatch(mut vm: Vm) -> Option<(u64, Process)> {
+    for i in 0..vm.core.hatching.len() {
+        let h = vm.core.hatching[i]
+        if h.process != 0 || h.done.is_some() { continue }
+        let entry = h.entry
+        let name = h.name
+        let p = process_new(vm.world, mut vm.core, entry)
+        p.cp = HATCHED
+        p.initial = name
+        p.leader = vm.core.console
+        return .Some((i, move p))
+    }
+    .None
+}
+pub fn Vm.hatched_by(mut vm: Vm, i: u64, process: actor.Pid) { vm.core.hatching[i].process = process.raw() }
+
+/// The process `me` has returned from a module's function, or ended.
+priv fn hatch_done(mut core: Core, me: u64, well: bool) {
+    for i in 0..core.hatching.len() { if core.hatching[i].process == me && core.hatching[i].done.is_none() { core.hatching[i].done = .Some(well) } }
+}
+
+/// Makes modules reachable whose functions have returned, and tells those who wait. Between turns.
+priv fn hatch_out(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
+    let i: u64 = 0
+    while i < vm.core.hatching.len() {
+        let .Some(well) = vm.core.hatching[i].done else {
+            i += 1
+            continue
+        }
+        let .Some(h) = vm.core.hatching.try_remove(i) else { return }
+        if well { make_reachable(mut vm, h.module, h.unit, h.targets) } else { vm.give_up(h.module) }
+        for w in h.waiting {
+            let m: Message = if w.number == 0 { .Wake } else { vm.loaded(w.number, if well { .Ok(h.module) } else { .Err(.OnLoad) }) }
+            signal(mut vm.core.blobs, mut cx, w.process, move m)
+        }
+    }
+}
+
+/// From now on calls from other modules reach this version.
+priv fn make_reachable(mut vm: Vm, module: u32, unit: u32, targets: Vec<(u32, u32)>) {
+    // Nothing leads to an earlier version any more, except from within it.
+    if vm.world.module_index.lookup(module) is .Some(before) {
+        unreach(mut vm.world, module)
+        let _ = vm.world.old.insert(module, before)
+    }
+    for t in targets { if vm.world.exports[t.0.to_u64()].target is .Unknown | .Code(_) { vm.world.exports[t.0.to_u64()].target = .Code(t.1) } }
+    let _ = vm.world.module_index.insert(module, unit)
+    let _ = vm.world.missing.remove(module)
+}

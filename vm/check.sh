@@ -1,0 +1,84 @@
+#!/bin/sh
+# Runs unmodified .beam files on this project's VM and compares with OTP. Two minutes, or four with two releases.
+#
+#   vm/check.sh      needs `erl` of OTP 28 or 29 and `elixir` on PATH, and compat/atomvm/setup.sh to have run once
+#
+# With OTHER_OTP=/path/to/bin of the other release everything is done with the modules of both.
+# In braces, so that the shell reads all of it before it starts. Otherwise a change to this file while it runs can end it early.
+{
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/vm-check.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export ERL_CRASH_DUMP=/dev/null
+(cd "$root" && scripts/blood --db "$work/db" build vm.cli.main -o "$work/vm" > "$work/build.log" 2>&1) || { cat "$work/build.log" >&2; exit 1; }
+export VM="$work/vm"
+
+# Every module of an installation is translated.
+load() { "$VM" --damage 1 0 "$@" && echo "$# modules"; }
+
+jobs=
+run() { name=$1; shift; jobs="$jobs $name"; ( if "$@" > "$work/$name.log" 2>&1; then echo 0; else echo 1; fi > "$work/$name.status" ) & }
+finish() {
+  wait
+  for name in $jobs; do
+    if [ "$(cat "$work/$name.status")" = 0 ]; then echo "$name: $(tail -1 "$work/$name.log")"; else status=1; echo "FAILED $name"; tail -20 "$work/$name.log"; fi
+  done
+  jobs=
+}
+damaged="test_bs.erl test_map.erl test_binary_match.erl test_funs0.erl floatmath.erl"
+
+status=0
+usual=$PATH
+export PATH
+for bin in "" ${OTHER_OTP:-}; do
+  PATH=${bin:+$bin:}$usual
+  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  library=$(erl -noshell -eval 'io:put_chars(code:lib_dir()), halt().')
+  run "tests-$release" "$root/compat/atomvm/run.py"
+  run "tests-collecting-$release" env HEAP=0 "$root/compat/atomvm/run.py"
+  run "load-$release" load "$library"/*/ebin/*.beam
+  run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms
+  run "regressions-$release" env OTHER_OTP= "$root/compat/regressions/run.py"
+  run "library-$release" "$root/compat/otp/compare.py" lists maps string binary trees small rand more
+  run "functions-$release" "$root/compat/otp/functions.py"
+  run "expressions-$release" "$root/compat/otp/regex.py" --vm "$VM" --count 100000 --jobs 2
+  run "calls-collecting-$release" env HEAP=0 "$root/compat/otp/compare.py" random binaries
+  run "steps-$release" "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes
+  run "steps-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes
+  run "steps-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" tables streams disk cells packets expressions ram mistakes
+done
+finish
+
+# OTP itself: programs that `erl` starts, and AtomVM's library tests on OTP's own libraries.
+for bin in "" ${OTHER_OTP:-}; do
+  PATH=${bin:+$bin:}$usual
+  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  run "otp-$release" "$root/compat/otp/boot.py"
+  run "native-$release" "$root/compat/otp/compare.py" native drivers programs secrets encodings
+  run "native-collecting-$release" env HEAP=0 ROOM=60 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings
+  run "native-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings
+  run "otp-compiler-$release" "$root/compat/otp/compile.py"
+  run "otp-tests-$release" env LIBRARIES=otp "$root/compat/atomvm/run.py"
+  run "otp-tests-short-turns-$release" env LIBRARIES=otp BUDGET=7 "$root/compat/atomvm/run.py"
+  run "otp-tests-collecting-$release" env LIBRARIES=otp HEAP=0 "$root/compat/atomvm/run.py"
+done
+finish
+PATH=$usual
+run library-collecting env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" lists maps string binary trees small rand more
+run load-elixir load "$(dirname "$(elixir -e 'IO.write(:code.lib_dir(:elixir))')")"/*/ebin/*.beam
+mkdir "$work/beams"
+(cd "$root/.cache/atomvm/src/tests/erlang_tests" && erlc -DAVM_DISABLE_JIT -o "$work/beams" $damaged)
+for seed in 1 2 3; do run "damage-$seed" "$VM" --damage $seed 1500 "$work"/beams/*.beam; done
+finish
+
+# Apart from the others: here programs wait some milliseconds for each other, and on a busy computer that is too short.
+for bin in "" ${OTHER_OTP:-}; do
+  PATH=${bin:+$bin:}$usual
+  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  run "processes-$release" "$root/compat/otp/compare.py" cases random binaries
+  run "short-turns-$release" env BUDGET=7 "$root/compat/otp/compare.py" cases random
+done
+finish
+exit $status
+}

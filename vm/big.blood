@@ -1,0 +1,400 @@
+/// Integers of any size: a sign and a magnitude, least significant word first.
+///
+/// `std.bigint` has the same arithmetic but keeps its words to itself, and here they come from a
+/// process's heap and go back to it with every operation. The tests hold the two against each other.
+namespace vm
+
+@derive(Eq)
+pub struct Big {
+    priv negative: bool,
+    /// Without leading zeros. Zero is empty and not negative.
+    priv words: Vec<u64>,
+}
+
+/// The largest integer, in words: 4 Mbit, as in OTP 28.
+priv const MAX_BIG_WORDS: u64 = 65_536
+
+fn Big.of(negative: bool, move words: Vec<u64>) -> Big {
+    let w = words
+    while w.len() > 0 && w[w.len() - 1] == 0 { w.truncate(w.len() - 1) }
+    Big { negative: negative && w.len() > 0, words: move w }
+}
+fn Big.from_u64(n: u64) -> Big { Big.of(false, [n]) }
+fn Big.from_i64(n: i64) -> Big { Big.of(n < 0, [n.unsigned_abs()]) }
+fn Big.is_zero(a: Big) -> bool { a.words.is_empty() }
+
+/// The value, if it fits.
+fn Big.as_i64(a: Big) -> Option<i64> {
+    if a.words.len() > 1 { return .None }
+    let w: u64 = if a.words.is_empty() { 0 } else { a.words[0] }
+    if a.negative { if w <= 1 << 63 { .Some(0i64.wrapping_sub(w.to_i64())) } else { .None } }
+    else if w < 1 << 63 { .Some(w.to_i64()) } else { .None }
+}
+
+// Magnitudes.
+
+@inline
+priv fn one_if(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn compare_words(a: Vec<u64>, b: Vec<u64>) -> std.Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
+}
+
+priv fn add_words(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let n = std.num.max(a.len(), b.len())
+    let sum: Vec<u64> = Vec.with_capacity(n + 1)
+    let carry = false
+    for i in 0..n {
+        let (s, c) = word_or_zero(a, i).carrying_add(word_or_zero(b, i), carry)
+        sum.push(s)
+        carry = c
+    }
+    if carry { sum.push(1) }
+    sum
+}
+
+/// `a - b`, for `a >= b`.
+priv fn subtract_words(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let rest: Vec<u64> = Vec.with_capacity(a.len())
+    let borrow = false
+    for i in 0..a.len() {
+        let (d, c) = a[i].borrowing_sub(word_or_zero(b, i), borrow)
+        rest.push(d)
+        borrow = c
+    }
+    rest
+}
+
+@inline
+priv fn word_or_zero(a: Vec<u64>, i: u64) -> u64 { if i < a.len() { a[i] } else { 0 } }
+
+priv fn multiply_words(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let product: Vec<u64> = std.Vec.filled(a.len() + b.len(), 0)
+    for i in 0..a.len() {
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let w = a[i].mul_wide(b[j])
+            // No overflow: (2^64 - 1)^2 + 2 (2^64 - 1) = 2^128 - 1.
+            let (low, c1) = w.lo.carrying_add(product[i + j], false)
+            let (low, c2) = low.carrying_add(carry, false)
+            product[i + j] = low
+            carry = w.hi + one_if(c1) + one_if(c2)
+        }
+        product[i + b.len()] = carry
+    }
+    product
+}
+
+/// Divides in place by one word and answers the remainder.
+priv fn divide_by_word(mut a: Vec<u64>, d: u64) -> u64 {
+    let rest: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let (q, r) = divide_wide(rest, a[i], d)
+        a[i] = q
+        rest = r
+    }
+    while a.len() > 0 && a[a.len() - 1] == 0 { a.truncate(a.len() - 1) }
+    rest
+}
+
+/// `(hi, lo) / d` for `hi < d`.
+@inline
+priv fn divide_wide(hi: u64, lo: u64, d: u64) -> (u64, u64) { std.u64.div_rem_wide(std.u64.Wide { hi, lo }, d) ?? (0, 0) }
+
+/// Knuth's algorithm D: quotient and remainder of two magnitudes, `b` not zero.
+priv fn divide_words(a: Vec<u64>, b: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    if compare_words(a, b) is .Less { return ([], a.clone()) }
+    if b.len() == 1 {
+        let q = a.clone()
+        let r = divide_by_word(mut q, b[0])
+        return (move q, if r == 0 { [] } else { [r] })
+    }
+    // With the highest bit of the divisor set, a digit guessed from the leading words is at most 2 too large.
+    let shift = b[b.len() - 1].leading_zeros()
+    let v = shift_words_left(b, shift)
+    let u = shift_words_left(a, shift)
+    while u.len() <= a.len() { u.push(0) }
+    let n = b.len()
+    let m = a.len() - n
+    let top = v[n - 1]
+    let next = v[n - 2]
+    let quotient: Vec<u64> = std.Vec.filled(m + 1, 0)
+    for k in 0..m + 1 {
+        let j = m - k
+        let guess: u64 = std.u64.MAX
+        if u[j + n] < top {
+            let (q, r) = divide_wide(u[j + n], u[j + n - 1], top)
+            guess = q
+            let rest = r
+            loop {
+                let w = guess.mul_wide(next)
+                if w.hi < rest || w.hi == rest && w.lo <= u[j + n - 2] { break }
+                guess -= 1
+                let (sum, over) = rest.carrying_add(top, false)
+                if over { break }
+                rest = sum
+            }
+        }
+        // u[j..] -= guess * v
+        let carry: u64 = 0
+        let borrow = false
+        for i in 0..n {
+            let w = guess.mul_wide(v[i])
+            let (low, c) = w.lo.carrying_add(carry, false)
+            carry = w.hi + one_if(c)
+            let (d, under) = u[i + j].borrowing_sub(low, borrow)
+            u[i + j] = d
+            borrow = under
+        }
+        let (d, under) = u[j + n].borrowing_sub(carry, borrow)
+        u[j + n] = d
+        // One or two too many: add the divisor back until the borrow is paid.
+        while under {
+            guess -= 1
+            let c = false
+            for i in 0..n {
+                let (s, over) = u[i + j].carrying_add(v[i], c)
+                u[i + j] = s
+                c = over
+            }
+            let (s, over) = u[j + n].carrying_add(0, c)
+            u[j + n] = s
+            if over { break }
+        }
+        quotient[j] = guess
+    }
+    u.truncate(n)
+    (move quotient, shift_words_right(u, shift))
+}
+
+/// By any number of bits. The result has no leading zeros unless `a` had some.
+priv fn shift_words_left(a: Vec<u64>, bits: u64) -> Vec<u64> {
+    let whole = bits / 64
+    let part = bits % 64
+    let out: Vec<u64> = Vec.with_capacity(a.len() + whole + 1)
+    for _ in 0..whole { out.push(0) }
+    if part == 0 {
+        for w in a { out.push(w) }
+        return out
+    }
+    let carry: u64 = 0
+    for w in a {
+        out.push(w << part | carry)
+        carry = w >> (64 - part)
+    }
+    if carry != 0 { out.push(carry) }
+    out
+}
+
+priv fn shift_words_right(a: Vec<u64>, bits: u64) -> Vec<u64> {
+    let whole = bits / 64
+    let part = bits % 64
+    let out: Vec<u64> = []
+    for i in whole..std.num.max(a.len(), whole) {
+        out.push(if part == 0 { a[i] } else { a[i] >> part | word_or_zero(a, i + 1) << (64 - part) })
+    }
+    while out.len() > 0 && out[out.len() - 1] == 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+// Signed arithmetic.
+
+fn Big.negate(move a: Big) -> Big {
+    let Big { negative, words } = move a
+    Big.of(!negative, move words)
+}
+
+fn Big.add(a: Big, b: Big) -> Big {
+    if a.negative == b.negative { return Big.of(a.negative, add_words(a.words, b.words)) }
+    match compare_words(a.words, b.words) {
+        .Less => Big.of(b.negative, subtract_words(b.words, a.words))
+        .Equal => Big.of(false, [])
+        .Greater => Big.of(a.negative, subtract_words(a.words, b.words))
+    }
+}
+
+fn Big.multiply(a: Big, b: Big) -> Big { Big.of(a.negative != b.negative, multiply_words(a.words, b.words)) }
+
+/// Rounds towards zero; the remainder has the sign of `a`. `b` must not be zero.
+fn Big.divide(a: Big, b: Big) -> (Big, Big) {
+    let (q, r) = divide_words(a.words, b.words)
+    (Big.of(a.negative != b.negative, move q), Big.of(a.negative, move r))
+}
+
+fn Big.compare(a: Big, b: Big) -> std.Ordering {
+    if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
+    if a.negative { compare_words(b.words, a.words) } else { compare_words(a.words, b.words) }
+}
+
+fn Big.shift_left(a: Big, bits: u64) -> Big { Big.of(a.negative, shift_words_left(a.words, bits)) }
+
+/// Rounds down, so that `-1 bsr 1` is `-1`.
+fn Big.shift_right(a: Big, bits: u64) -> Big {
+    let shifted = shift_words_right(a.words, bits)
+    if a.negative {
+        let lost = false
+        for i in 0..std.num.min(bits / 64, a.words.len()) { if a.words[i] != 0 { lost = true } }
+        if bits % 64 != 0 && word_or_zero(a.words, bits / 64) << (64 - bits % 64) != 0 { lost = true }
+        if lost { shifted = add_words(shifted, [1]) }
+    }
+    Big.of(a.negative, move shifted)
+}
+
+@derive(Copy)
+priv enum Bitwise { And, Or, Xor }
+
+/// Word `i` of the two's complement form. `carry` starts as true for a negative number.
+@inline
+priv fn complement_word(a: Big, i: u64, mut carry: bool) -> u64 {
+    let w = word_or_zero(a.words, i)
+    if !a.negative { return w }
+    let (s, c) = (w ^ std.u64.MAX).carrying_add(0, carry)
+    carry = c
+    s
+}
+
+fn Big.bitwise(a: Big, b: Big, op: Bitwise) -> Big {
+    // One more word than either, for the sign.
+    let n = std.num.max(a.words.len(), b.words.len()) + 1
+    let ca = true
+    let cb = true
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = complement_word(a, i, mut ca)
+        let y = complement_word(b, i, mut cb)
+        out.push(match op { .And => x & y, .Or => x | y, .Xor => x ^ y })
+    }
+    Big.from_complement(move out)
+}
+
+/// From two's complement words, least significant first.
+fn Big.from_complement(move words: Vec<u64>) -> Big {
+    let w = words
+    if w.is_empty() || w[w.len() - 1] >> 63 == 0 { return Big.of(false, move w) }
+    let carry = true
+    for i in 0..w.len() {
+        let (s, c) = (w[i] ^ std.u64.MAX).carrying_add(0, carry)
+        w[i] = s
+        carry = c
+    }
+    Big.of(true, move w)
+}
+
+// Other forms.
+
+/// Bits in the magnitude.
+fn Big.bit_length(a: Big) -> u64 {
+    let n = a.words.len()
+    if n == 0 { 0 } else { n * 64 - a.words[n - 1].leading_zeros() }
+}
+
+/// The nearest double, ties to even. `None` if it is too large.
+fn Big.to_float(a: Big) -> Option<f64> {
+    let bits = a.bit_length()
+    if bits > 1024 { return .None }
+    let x: f64 = 0.0
+    if bits <= 64 { x = word_or_zero(a.words, 0).to_f64() } else {
+        // The leading 64 bits, the lowest of which also stands for everything below.
+        let cut = bits - 64
+        let lead = shift_words_right(a.words, cut)[0]
+        let lost = word_or_zero(a.words, cut / 64) << (63 - cut % 64) << 1 != 0
+        for i in 0..cut / 64 { if a.words[i] != 0 { lost = true } }
+        // The conversion rounds to 53 bits, so the lowest of 64 can carry the news of a loss.
+        x = (lead | one_if(lost)).to_f64()
+        for _ in 0..cut { x *= 2.0 }
+    }
+    if !x.is_finite() { return .None }
+    .Some(if a.negative { -x } else { x })
+}
+
+/// The integer part of a finite double.
+fn Big.from_float(x: f64) -> Big {
+    let bits = x.abs().to_bits()
+    let exponent = bits >> 52
+    if exponent < 1023 { return Big.of(false, []) }
+    let mantissa = bits & 0xf_ffff_ffff_ffff | 1 << 52
+    let shift = exponent - 1023
+    let words = if shift >= 52 { shift_words_left([mantissa], shift - 52) } else { shift_words_right([mantissa], 52 - shift) }
+    Big.of(x < 0.0, move words)
+}
+
+/// The largest power of `base` in a word, and its exponent.
+priv fn chunk_of(base: u64) -> (u64, u64) {
+    let power = base
+    let digits: u64 = 1
+    while power <= std.u64.MAX / base {
+        power *= base
+        digits += 1
+    }
+    (power, digits)
+}
+
+priv const DIGITS: [u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// Digits in a base from 2 to 36, with a sign if negative.
+fn Big.to_digits(a: Big, base: u64) -> Vec<u8> {
+    if a.is_zero() { return [48] }
+    let (power, digits) = chunk_of(base)
+    let rest = a.words.clone()
+    // From the last digit to the first.
+    let out: Vec<u8> = []
+    while !rest.is_empty() {
+        let part = divide_by_word(mut rest, power)
+        for _ in 0..digits {
+            if part == 0 && rest.is_empty() { break }
+            out.push(DIGITS[part % base])
+            part /= base
+        }
+    }
+    if a.negative { out.push(45) }
+    out.reverse()
+    out
+}
+
+@inline
+priv fn digit_value(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { (c - 48).to_u64() } else if c >= 65 && c <= 90 { (c - 55).to_u64() }
+    else if c >= 97 && c <= 122 { (c - 87).to_u64() } else { 99 }
+}
+
+/// Digits with an optional sign, and nothing else.
+fn Big.parse(text: [u8], base: u64) -> Option<Big> {
+    let at: u64 = 0
+    let negative = false
+    if text.len() > 0 && (text[0] == 45 || text[0] == 43) {
+        negative = text[0] == 45
+        at = 1
+    }
+    if at == text.len() { return .None }
+    let (_, digits) = chunk_of(base)
+    let words: Vec<u64> = []
+    while at < text.len() {
+        let part: u64 = 0
+        let scale: u64 = 1
+        for _ in 0..std.num.min(digits, text.len() - at) {
+            let d = digit_value(text[at])
+            if d >= base { return .None }
+            part = part * base + d
+            scale *= base
+            at += 1
+        }
+        let carry = part
+        for i in 0..words.len() {
+            let w = words[i].mul_wide(scale)
+            let (low, c) = w.lo.carrying_add(carry, false)
+            words[i] = low
+            carry = w.hi + one_if(c)
+        }
+        if carry != 0 { words.push(carry) }
+        if words.len() > MAX_BIG_WORDS { return .None }
+    }
+    .Some(Big.of(negative, move words))
+}

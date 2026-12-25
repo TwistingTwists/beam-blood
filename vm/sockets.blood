@@ -1,0 +1,90 @@
+/// What `prim_socket` of OTP expects of machine code, as far as there is any: opening and closing.
+///
+/// A socket belongs to the host. Here it is a number in a reference, and the process that owns it, whose end closes it.
+/// Every other function of `prim_socket` answers as on a system without sockets.
+namespace vm
+
+priv struct Socket {
+    number: u64, owner: u64,
+    /// Closing takes two steps, because there others may still be at work with it.
+    closing: bool,
+}
+
+priv fn install_sockets(mut vm: Vm) {
+    let m = "prim_socket"
+    vm.host_module(m)
+    vm.act(m, "nif_open", 4, act_socket_open)
+    vm.native(m, "nif_close", 1, socket_close)
+    vm.act(m, "nif_finalize_close", 1, act_socket_finalize)
+    vm.native(m, "nif_supports", 1, socket_supports)
+}
+
+/// The protocols, as `{Names, Number}`. None of the options are there yet.
+priv fn socket_supports(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if core.atoms.name(a.a.as_atom()?) != "protocols" { return .Some(NIL) }
+    let all: Vec<Term> = []
+    for x in [("ip", "IP", 0u64), ("tcp", "TCP", 6), ("udp", "UDP", 17), ("ipv6", "IPV6", 41)] {
+        let names = p.heap.list([atom(core.atoms.intern(x.0)), atom(core.atoms.intern(x.1))], NIL)
+        all.push(p.heap.tuple([names, count(x.2)]))
+    }
+    .Some(p.heap.list(all, NIL))
+}
+
+priv fn act_socket_open(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let invalid = atom(core.atoms.intern("invalid"))
+    let six = match core.atoms.name(a.a.as_atom()?) {
+        "inet" => false
+        "inet6" => true
+        _ => return .Some(p.heap.tuple([invalid, atom(core.atoms.intern("domain"))]))
+    }
+    let datagram = match core.atoms.name(a.b.as_atom()?) {
+        "stream" => false
+        "dgram" => true
+        "raw" | "rdm" | "seqpacket" => return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("eprotonosupport"))]))
+        _ => return .Some(p.heap.tuple([invalid, atom(TYPE)]))
+    }
+    let protocol = a.c.as_count()?
+    if protocol != 0 && protocol != (if datagram { 17 } else { 6 }) { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("eprototype"))])) }
+    let number = new_request(mut core, mut p)?
+    core.sockets.push(Socket { number, owner: p.me, closing: false })
+    core.requests.push(Request { from: cx.self_pid(), what: .Socket { number, six, datagram } })
+    .None
+}
+
+/// Whether the host has opened the socket. If not it says why, with a name as in `errno.h` but in small letters.
+pub fn Vm.opened(mut vm: Vm, number: u64, problem: Option<str>) -> Message {
+    let h = Heap.new()
+    let t = if problem is .Some(name) {
+        vm.core.sockets.retain() { s => s.number != number }
+        h.tuple([atom(ERROR), atom(vm.core.atoms.intern(name))])
+    } else {
+        let r = h.reference(number, 0)
+        h.tuple([atom(OK), r])
+    }
+    .Answer { number, answer: h.export_flat(t) }
+}
+
+priv fn socket_close(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let number = p.heap.as_reference(a.a)?
+    for i in 0..core.sockets.len() { if core.sockets[i].number == number && !core.sockets[i].closing {
+        core.sockets[i].closing = true
+        return .Some(atom(OK))
+    } }
+    .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("closed"))]))
+}
+priv fn act_socket_finalize(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let number = p.heap.as_reference(a.a)?
+    for s in core.sockets { if s.number == number && s.closing {
+        core.sockets.retain() { s => s.number != number }
+        core.requests.push(Request { from: cx.self_pid(), what: .Close { socket: number } })
+        return .Some(atom(OK))
+    } }
+    .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("closed"))]))
+}
+
+/// Closes what an ending process owned.
+priv fn abandon_sockets(mut core: Core, me: u64, from: actor.Pid) {
+    for s in core.sockets { if s.owner == me { core.requests.push(Request { from, what: .Close { socket: s.number } }) } }
+    core.sockets.retain() { s => s.owner != me }
+}

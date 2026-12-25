@@ -1,0 +1,62 @@
+namespace vm
+
+/// Numbers of 0 to 9 words, with long runs of zeros and ones, where carries go wrong.
+priv fn sample(mut seed: u64) -> Big {
+    let words: Vec<u64> = []
+    for _ in 0..next(mut seed) % 10 {
+        let w = next(mut seed)
+        words.push(match next(mut seed) % 4 { 0 => 0, 1 => std.u64.MAX, 2 => w % 3, _ => w })
+    }
+    Big.of(next(mut seed) % 2 == 0, move words)
+}
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+priv fn text(a: Big, base: u64) -> str { std.text.from_utf8_lossy(a.to_digits(base)) }
+priv fn other(a: Big) -> std.bigint.BigInt { std.bigint.BigInt.parse_radix(text(a, 16), 16) ?? std.bigint.BigInt.zero() }
+priv fn same(a: Big, b: std.bigint.BigInt) -> bool { text(a, 10) == b.to_str() }
+
+test "big integers agree with the standard library" {
+    let seed: u64 = 1
+    for _ in 0..3000 {
+        let a = sample(mut seed)
+        let b = sample(mut seed)
+        let x = other(a)
+        let y = other(b)
+        let bits = next(mut seed) % 200
+        assert same(a, x)
+        assert same(a.add(b), x.add(y))
+        assert same(a.multiply(b), x.mul(y))
+        assert same(a.shift_left(bits), x.shl(bits))
+        assert same(a.shift_right(bits), x.shr(bits))
+        assert same(a.bitwise(b, .And), x.bit_and(y))
+        assert same(a.bitwise(b, .Or), x.bit_or(y))
+        assert same(a.bitwise(b, .Xor), x.bit_xor(y))
+        assert a.compare(b) == x.cmp(y)
+        if !b.is_zero() {
+            let (q, r) = a.divide(b)
+            assert same(q, x.div(y)?)
+            assert same(r, x.rem(y)?)
+        }
+        for base in [2u64, 7, 10, 36] {
+            let .Some(back) = Big.parse(a.to_digits(base), base) else { assert false; return }
+            assert back == a
+        }
+        if a.to_float() is .Some(f) { assert f == x.to_f64() }
+    }
+}
+
+test "a double and its integer part" {
+    for x in [0.0f64, 0.9, 1.0, -1.5, 4503599627370497.5, 9007199254740993.0, 1.0e22, -1.7976931348623157e308] {
+        assert Big.from_float(x).to_float() == .Some(x.trunc())
+    }
+    assert Big.from_u64(1).shift_left(1024).to_float().is_none()
+}

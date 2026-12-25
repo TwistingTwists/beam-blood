@@ -1,0 +1,118 @@
+/// Long binaries.
+///
+/// They live outside the heaps, so sending one or collecting a heap does not copy its bytes. Each scheduler has its own
+/// ones and counts how many chunks lead to each: chunks in the heaps of its processes, in messages on their way and in
+/// the rows of tables. Nobody else reaches them, so counting takes no atomic operations. What goes to another core takes
+/// the bytes along if nothing else leads to them, and a copy otherwise.
+///
+/// An [[Area]] lists what its chunks lead to. Whoever drops one has to say so here.
+namespace vm
+
+/// Binaries of this many bytes and more live here.
+priv const BLOB: u64 = 256
+/// Set in the first word of a chunk whose bytes are here. The rest of the word is the number.
+priv const OUTSIDE: u64 = 0x8000_0000_0000_0000
+priv const NO_BLOB: u32 = 4_294_967_295
+
+priv struct Blob {
+    bytes: Vec<u8>,
+    /// How many chunks lead here. Of an unused place, the next unused one.
+    count: u64,
+    /// [[ORDINARY]], or which kind of resource it is.
+    kind: u32,
+    /// Whether a library may know where the bytes are, so that they must stay there.
+    lent: bool,
+    /// The number of the reference that stands for a resource. For [[MEMORY_BYTES]], the resource that must not end before these bytes.
+    owner: u64,
+}
+
+/// Each turn moves this into the heap of the process and back, so it has to stay small.
+pub struct Blobs {
+    priv all: Vec<Blob>, priv free: u32, priv used: u32,
+    /// What only resources need, as a single entry once there has been any.
+    priv more: Vec<Owned>,
+}
+priv struct Owned {
+    /// Resources that nothing leads to any more.
+    ended: Vec<Ended>,
+    /// Where the resources are, by the numbers of their references.
+    numbers: Map<u64, u32>,
+}
+
+fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, used: 0, more: [] } }
+
+/// Makes room for what resources need.
+fn Blobs.expect(mut b: Blobs) { if b.more.is_empty() { b.more.push(Owned { ended: [], numbers: Map.new() }) } }
+
+/// Whether there are resources that nothing leads to any more.
+@inline
+fn Blobs.has_ended(b: Blobs) -> bool { !b.more.is_empty() && !b.more[0].ended.is_empty() }
+
+/// Where the resource with this number is.
+fn Blobs.place_of(b: Blobs, number: u64) -> Option<u32> { if b.more.is_empty() { .None } else { b.more[0].numbers.lookup(number) } }
+
+/// A new one that nothing leads to yet.
+fn Blobs.add(mut b: Blobs, move bytes: Vec<u8>) -> u32 {
+    b.used += 1
+    let new = Blob { bytes: move bytes, count: 0, kind: ORDINARY, lent: false, owner: 0 }
+    if b.free == NO_BLOB {
+        b.all.push(move new)
+        return (b.all.len() - 1).to_u32()
+    }
+    let i = b.free
+    b.free = b.all[i.to_u64()].count.to_u32()
+    b.all[i.to_u64()] = move new
+    i
+}
+
+@inline
+fn Blobs.hold(mut b: Blobs, i: u32) { b.all[i.to_u64()].count += 1 }
+
+@inline
+fn Blobs.release(mut b: Blobs, i: u32) {
+    let at = i.to_u64()
+    b.all[at].count -= 1
+    if b.all[at].count == 0 {
+        if b.all[at].kind != ORDINARY { b.end_resource(at) }
+        b.all[at] = Blob { bytes: [], count: b.free.to_u64(), kind: ORDINARY, lent: false, owner: 0 }
+        b.free = i
+        b.used -= 1
+    }
+}
+
+@cold
+priv fn Blobs.end_resource(mut b: Blobs, at: u64) {
+    b.expect()
+    let bytes: Vec<u8> = []
+    if b.all[at].kind == MEMORY_BYTES { bytes.push_u64_le(b.all[at].owner) } else {
+        std.mem.swap(mut bytes, mut b.all[at].bytes)
+        let _ = b.more[0].numbers.remove(b.all[at].owner)
+    }
+    b.more[0].ended.push(Ended { kind: b.all[at].kind, bytes: move bytes })
+}
+
+/// A term outside the heaps is no longer needed.
+fn Blobs.drop(mut b: Blobs, move f: Fragment) { for i in f.held() { b.release(i.to_u32()) } }
+
+/// The same term once more.
+fn Blobs.another(mut b: Blobs, f: Fragment) -> Fragment {
+    for i in f.held() { b.hold(i.to_u32()) }
+    f.clone()
+}
+
+/// A message is no longer needed.
+fn Blobs.drop_message(mut b: Blobs, move m: Message) {
+    match move m {
+        .Term(f) | .Result(f) => b.drop(move f)
+        .ToAlias { body, .. } => b.drop(move body)
+        .Exit { reason, .. } | .Down { reason, .. } => b.drop(move reason)
+        .Answer { answer, .. } => b.drop(move answer)
+        .Do { data, .. } => b.drop(move data)
+        .Inherit { message, .. } => b.drop(move message)
+        .Ask { what, .. } => if move what is .Info(items) { b.drop(move items) }
+        _ => {}
+    }
+}
+
+/// How many long binaries there are. Once all processes, tables and timers are gone this must be 0.
+pub fn Vm.long_binaries(vm: Vm) -> u32 { vm.core.blobs.used }

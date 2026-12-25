@@ -1,0 +1,646 @@
+/// Going through tables: step by step from key to key, or by a [match specification](specifications.blood) in one go.
+namespace vm
+
+/// In [[Process.tables]] the mark of a table that the process has fixed, but need not own.
+priv const FIXED: u64 = 0x8000_0000_0000_0000
+
+priv fn install_walks(mut vm: Vm) {
+    let m = "ets"
+    vm.native(m, "first", 1, ets_first)
+    vm.native(m, "first_lookup", 1, ets_first_lookup)
+    vm.native(m, "last", 1, ets_last)
+    vm.native(m, "last_lookup", 1, ets_last_lookup)
+    vm.native(m, "next", 2, ets_next)
+    vm.native(m, "next_lookup", 2, ets_next_lookup)
+    vm.native(m, "prev", 2, ets_prev)
+    vm.native(m, "prev_lookup", 2, ets_prev_lookup)
+    vm.native(m, "slot", 2, ets_slot)
+    vm.native(m, "safe_fixtable", 2, ets_safe_fixtable)
+    vm.native(m, "rename", 2, ets_rename)
+    vm.native(m, "internal_request_all", 0, ets_internal_request_all)
+    vm.act(m, "info", 1, act_ets_info)
+    vm.act(m, "info", 2, act_ets_info_of)
+    vm.act(m, "setopts", 2, act_ets_setopts)
+    vm.act(m, "give_away", 3, act_ets_give_away)
+    vm.act(m, "internal_delete_all", 2, act_ets_delete_all)
+    vm.act(m, "internal_select_delete", 2, act_ets_select_delete)
+    vm.act(m, "select", 1, act_ets_continue)
+    vm.act(m, "select", 2, act_ets_select)
+    vm.act(m, "select", 3, act_ets_select)
+    vm.act(m, "select_reverse", 1, act_ets_continue)
+    vm.act(m, "select_reverse", 2, act_ets_select_reverse)
+    vm.act(m, "select_reverse", 3, act_ets_select_reverse)
+    vm.act(m, "select_count", 2, act_ets_select_count)
+    vm.act(m, "select_replace", 2, act_ets_select_replace)
+    vm.act(m, "match", 1, act_ets_continue)
+    vm.act(m, "match", 2, act_ets_match)
+    vm.act(m, "match", 3, act_ets_match)
+    vm.act(m, "match_object", 1, act_ets_continue)
+    vm.act(m, "match_object", 2, act_ets_match_object)
+    vm.act(m, "match_object", 3, act_ets_match_object)
+}
+
+// ---- one after the other
+
+/// Between two rows, or at an end: of an ordered table a place in [[Table.order]], otherwise one in [[Table.rows]].
+@derive(Copy)
+priv struct Spot { piece: u64, at: u64 }
+
+/// The next row from here on, and the spot behind it.
+fn Table.after(t: Table, s: Spot) -> Option<(u32, Spot)> {
+    if t.kind is .OrderedSet {
+        let piece = s.piece
+        let at = s.at
+        while piece < t.order.len() {
+            if at < t.order[piece].len() { return .Some((t.order[piece][at].row, Spot { piece, at: at + 1 })) }
+            piece += 1
+            at = 0
+        }
+        return .None
+    }
+    let at = std.num.max(s.at, t.lowest)
+    while at < t.rows.len() {
+        if t.rows[at].state is .Live { return .Some((at.to_u32(), Spot { piece: 0, at: at + 1 })) }
+        at += 1
+    }
+    .None
+}
+/// The last row before this spot, and the spot before it. Only an ordered table has another way back.
+fn Table.before(t: Table, s: Spot) -> Option<(u32, Spot)> {
+    if !(t.kind is .OrderedSet) { return t.after(s) }
+    let piece = s.piece
+    let at = s.at
+    while at == 0 {
+        if piece == 0 { return .None }
+        piece -= 1
+        at = t.order[piece].len()
+    }
+    .Some((t.order[piece][at - 1].row, Spot { piece, at: at - 1 }))
+}
+fn Table.end(t: Table) -> Spot { if t.kind is .OrderedSet { Spot { piece: t.order.len(), at: 0 } } else { Spot { piece: 0, at: 0 } } }
+
+/// Whether this row is the one that stands for all rows with its key.
+priv fn is_first(world: World, atoms: Atoms, mut h: Heap, t: Table, row: u32) -> bool {
+    if t.kind is .Set | .OrderedSet { return true }
+    let .Some(chain) = t.chains.lookup(t.rows[row.to_u64()].hash) else { return true }
+    if chain.first == row { return true }
+    let before = h.mark()
+    let key = part(mut h, t.rows[row.to_u64()].data, t.key)
+    let first = find_row(world, atoms, mut h, t, key)
+    h.rewind(before)
+    first == row
+}
+
+/// Which way a step goes, and where it starts: at an end, or at a key.
+priv fn step_to(world: World, mut core: Core, mut p: Process, table: Term, from: Term, back: bool, with_objects: bool) -> Option<Term> {
+    let id = table_for(mut core, p, table, .Reading)?
+    let missing = false
+    let found = with_table(mut core, id) { atoms, mut t =>
+        let ordered = t.kind is .OrderedSet
+        let spot = if back { t.end() } else { Spot { piece: 0, at: 0 } }
+        if from.word != ABSENT.word {
+            if ordered {
+                let near = t.near
+                let is_near = near.piece < t.order.len() && near.at < t.order[near.piece].len() && t.key_order(world, atoms, mut p.heap, t.order[near.piece][near.at], from) is .Equal
+                spot = if is_near { Spot { piece: near.piece, at: if back { near.at } else { near.at + 1 } } } else {
+                    match locate(world, atoms, mut p.heap, t, from) {
+                        .Ok(at) => Spot { piece: at.0, at: if back { at.1 } else { at.1 + 1 } }
+                        .Err(at) => Spot { piece: at.0, at: at.1 }
+                    }
+                }
+            } else {
+                let row = find_place(world, atoms, mut p.heap, t, from)
+                if row == NO_ROW {
+                    missing = true
+                    return atom(END_OF_TABLE)
+                }
+                spot = Spot { piece: 0, at: row.to_u64() + 1 }
+            }
+        }
+        let at_start = from.word == ABSENT.word && !ordered
+        loop {
+            let next = if back { t.before(spot) } else { t.after(spot) }
+            let .Some(there) = next else { return atom(END_OF_TABLE) }
+            if at_start {
+                t.lowest = there.0.to_u64()
+                at_start = false
+            }
+            spot = there.1
+            if ordered { t.near = Spot { piece: spot.piece, at: if back { spot.at } else { spot.at - 1 } } }
+            if is_first(world, atoms, mut p.heap, t, there.0) {
+                let key = part(mut p.heap, t.rows[there.0.to_u64()].data, t.key)
+                if !with_objects { return key }
+                let all: Vec<Term> = []
+                let row = there.0
+                while row != NO_ROW {
+                    all.push(p.heap.import_copy(t.rows[row.to_u64()].data))
+                    row = find_next(world, atoms, mut p.heap, t, row, key)
+                }
+                let list = p.heap.list(all, NIL)
+                return p.heap.tuple([key, list])
+            }
+        }
+    }?
+    if missing { return .None }
+    .Some(found)
+}
+
+priv fn ets_first(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, ABSENT, false, false) }
+priv fn ets_first_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, ABSENT, false, true) }
+priv fn ets_last(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, ABSENT, true, false) }
+priv fn ets_last_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, ABSENT, true, true) }
+priv fn ets_next(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, a.b, false, false) }
+priv fn ets_next_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, a.b, false, true) }
+priv fn ets_prev(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, a.b, true, false) }
+priv fn ets_prev_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { step_to(world, mut core, mut p, a.a, a.b, true, true) }
+
+/// The objects at place `I` from 0.
+priv fn ets_slot(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Reading)?
+    let at = a.b.as_count()?
+    let t = core.tables.get(id)?
+    let row = NO_ROW
+    if t.kind is .OrderedSet {
+        // So OTP's ordered tables for many writers behave when they are empty.
+        if t.count == 0 && t.writers != FALSE && t.spread_counters { return .None }
+        for piece in t.order {
+            if at < piece.len() {
+                row = piece[at].row
+                break
+            }
+            at -= piece.len()
+        }
+    } else if at < t.rows.len() {
+        if !(t.rows[at].state is .Live) { return .Some(NIL) }
+        row = at.to_u32()
+    } else { at -= t.rows.len() }
+    if row == NO_ROW { return if at == 0 { .Some(atom(END_OF_TABLE)) } else { .None } }
+    let object = p.heap.import_copy(t.rows[row.to_u64()].data)
+    .Some(p.heap.list([object], NIL))
+}
+
+/// Ends that a process has the table fixed, once or altogether. When nobody has, the dead rows go.
+priv fn unfix(world: World, atoms: Atoms, mut h: Heap, mut t: Table, owner: u64, all: bool) {
+    for i in 0..t.fixes.len() {
+        if t.fixes[i].owner != owner { continue }
+        t.fixes[i].count -= 1
+        if all || t.fixes[i].count == 0 { let _ = t.fixes.try_remove(i) }
+        break
+    }
+    if !t.fixes.is_empty() { return }
+    for row in std.mem.take(mut t.dead) {
+        // It may have come back to life, and even died again.
+        if t.rows[row.to_u64()].state is .Dead { unlink_row(world, atoms, mut h, mut t, row, NIL) }
+    }
+    tidy(mut t)
+}
+priv fn ets_safe_fixtable(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Reading)?
+    let fix = as_truth(a.b)?
+    let now = core.clock.monotonic
+    let known = p.tables.contains(id | FIXED)
+    let still = with_table(mut core, id) { atoms, mut t =>
+        if !fix {
+            unfix(world, atoms, mut p.heap, mut t, p.me, false)
+            for f in t.fixes { if f.owner == p.me { return true } }
+            return false
+        }
+        if t.fixes.is_empty() { t.since = now }
+        for f in mut t.fixes {
+            if f.owner == p.me {
+                f.count += 1
+                return true
+            }
+        }
+        t.fixes.push(Fix { owner: p.me, count: 1 })
+        true
+    }?
+    if still && !known { p.tables.push(id | FIXED) }
+    if !still && known { p.tables.retain() { x => x != id | FIXED } }
+    .Some(truth(true))
+}
+
+// ---- about tables
+
+priv fn ets_rename(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let new = a.b.as_atom()?
+    let i = core.tables.place(id)?
+    if core.tables.all[i].named {
+        if core.tables.names.contains(new) { return .None }
+        let _ = core.tables.names.remove(core.tables.all[i].name)
+        let _ = core.tables.names.insert(new, id)
+    }
+    core.tables.all[i].name = new
+    .Some(if core.tables.all[i].named { a.b } else { p.heap.raw(KIND_REFERENCE, id) })
+}
+
+/// Each scheduler answers with its tables.
+priv fn ets_internal_request_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.unique += 1
+    let reference = p.heap.raw(KIND_REFERENCE, core.unique)
+    let all: Vec<Term> = []
+    for t in core.tables.all { all.push(if t.named { atom(t.name) } else { p.heap.raw(KIND_REFERENCE, t.id) }) }
+    let list = p.heap.list(all, NIL)
+    p.inbox.push(p.heap.tuple([reference, list]))
+    .Some(reference)
+}
+
+/// One thing about a table, or `None` if there is no such thing.
+priv fn table_info(core: Core, mut h: Heap, cx: actor.Context<Process, Message, Fragment>, t: Table, what: str) -> Option<Term> {
+    .Some(match what {
+        "id" => h.raw(KIND_REFERENCE, t.id)
+        "decentralized_counters" => truth(t.spread_counters)
+        "read_concurrency" => truth(t.frequent_reads)
+        "write_concurrency" => atom(t.writers)
+        "compressed" => truth(t.compressed)
+        "memory" => count(64 + t.rows.len() * 6 + t.words)
+        "owner" => h.address(t.owner)
+        "heir" => if t.heir != 0 && (cx.is_alive(pid_of(t.heir))) { h.address(t.heir) } else { atom(NONE) }
+        "name" => atom(t.name)
+        "size" => count(t.count)
+        "node" => atom(core.atoms.node)
+        "named_table" => truth(t.named)
+        "type" => atom(match t.kind { .Set => SET_TYPE, .OrderedSet => ORDERED_SET, .Bag => BAG, .DuplicateBag => DUPLICATE_BAG })
+        "keypos" => count(t.key + 1)
+        "protection" => atom(match t.access { .Public => PUBLIC, .Protected => PROTECTED, .Private => PRIVATE })
+        // Of each long binary in a row its number, its size and how many refer to it.
+        "binary" => {
+            let all: Vec<Term> = []
+            for r in t.rows {
+                if !(r.state is .Live) { continue }
+                for i in r.data.held() { all.push(h.tuple([count(i), count(h.blobs.all[i].bytes.len()), count(h.blobs.all[i].count)])) }
+            }
+            h.list(all, NIL)
+        }
+        "fixed" => truth(!t.fixes.is_empty())
+        "safe_fixed" | "safe_fixed_monotonic_time" => {
+            if t.fixes.is_empty() { return .Some(truth(false)) }
+            let who: Vec<Term> = []
+            for f in t.fixes {
+                let pid = h.address(f.owner)
+                who.push(h.tuple([pid, count(f.count)]))
+            }
+            let list = h.list(who, NIL)
+            let time = h.integer(t.since)
+            if what == "safe_fixed" {
+                let micros = ((t.since - core.clock.monotonic + core.clock.system) / 1000).to_u64()
+                time = h.tuple([count(micros / 1_000_000_000_000), count(micros / 1_000_000 % 1_000_000), count(micros % 1_000_000)])
+            }
+            h.tuple([time, list])
+        }
+        _ => return .None
+    })
+}
+priv fn act_ets_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(id) = table_named(mut core, p.heap, a.a)? else { return .Some(atom(UNDEFINED)) }
+    let all: Vec<Term> = []
+    for what in ["id", "decentralized_counters", "read_concurrency", "write_concurrency", "compressed", "memory", "owner", "heir", "name", "size", "node", "named_table", "type", "keypos", "protection"] {
+        let name = core.atoms.intern(what)
+        let value = table_info(core, mut p.heap, cx, core.tables.get(id)?, what)?
+        all.push(p.heap.tuple([atom(name), value]))
+    }
+    .Some(p.heap.list(all, NIL))
+}
+priv fn act_ets_info_of(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let .Some(id) = table_named(mut core, p.heap, a.a)? else { return .Some(atom(UNDEFINED)) }
+    let what = a.b.as_atom()?
+    table_info(core, mut p.heap, cx, core.tables.get(id)?, core.atoms.name(what))
+}
+
+/// The table, if it is the caller's own.
+priv fn own_table(mut core: Core, p: Process, t: Term) -> Option<u64> {
+    let id = table_for(mut core, p, t, .Writing)?
+    if core.tables.get(id)?.owner == p.me { .Some(id) } else { core.told("not_owner") }
+}
+priv fn act_ets_setopts(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let _ = table_for(mut core, p, a.a, .Writing)?
+    let options = if p.heap.is_tuple(a.b) { [a.b].to_vec() } else { p.heap.items(a.b)? }
+    let heir: Option<Term> = .None
+    let access: Option<Access> = .None
+    for o in options {
+        if !p.heap.is_tuple(o) || p.heap.size(o) < 2 { return .None }
+        let what = p.heap.field(o, 0)
+        if what.is(HEIR) && heir.is_none() {
+            let who = p.heap.field(o, 1)
+            if p.heap.size(o) > 3 || !(p.heap.size(o) == 2 && who.is(NONE)) && !p.heap.is_kind(who, KIND_PID) { return .None }
+            heir = .Some(o)
+        } else if core.atoms.name(what.as_atom()?) == "protection" && p.heap.size(o) == 2 && access.is_none() {
+            access = .Some(match p.heap.field(o, 1).as_atom()? {
+                PUBLIC => .Public
+                PROTECTED => .Protected
+                PRIVATE => .Private
+                _ => return .None
+            })
+        } else { return .None }
+    }
+    let id = table_for(mut core, p, a.a, .Writing)?
+    if core.tables.get(id)?.owner != p.me { return .None }
+    let i = core.tables.place(id)?
+    if access is .Some(x) { core.tables.all[i].access = x }
+    if heir is .Some(o) {
+        let t = std.mem.replace(mut core.tables.all[i], Table.new())
+        let _ = set_heir(mut core, mut p, cx, mut t, o)
+        core.tables.all[i] = move t
+    }
+    .Some(truth(true))
+}
+priv fn act_ets_give_away(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.b, KIND_PID) { return .None }
+    let to = p.heap.as_address(a.b)?
+    let id = own_table(mut core, p, a.a)?
+    if to == p.me { return core.told("owner") }
+    if !cx.is_alive(pid_of(to)) { return .None }
+    p.tables.retain() { x => x != id }
+    move_table(mut core, mut p, mut cx, id, to, a.c)
+    .Some(truth(true))
+}
+
+// ---- with match specifications
+
+/// What happens with the rows that a specification chooses.
+@derive(Copy, Eq)
+priv enum Purpose { Collect, Count, Delete, Replace }
+
+priv struct Walk {
+    purpose: Purpose,
+    /// Where it starts, and in which direction it goes.
+    from: Spot,
+    back: bool,
+    /// Stop after so many results.
+    most: u64,
+    /// The results, or how many rows it was.
+    found: Vec<Term>,
+    count: u64,
+    /// Rows it has looked at.
+    seen: u64,
+    /// Where to go on. If there is nothing left, nowhere.
+    left: Option<Spot>,
+    /// The last row it has looked at.
+    last: u32,
+}
+fn Walk.new(purpose: Purpose) -> Walk { Walk { purpose, from: Spot { piece: 0, at: 0 }, back: false, most: std.u64.MAX, found: [], count: 0, seen: 0, left: .None, last: NO_ROW } }
+
+/// The rows that can match, if the keys say it: every clause has a head with a key that is known.
+priv fn rows_by_key(world: World, atoms: Atoms, mut h: Heap, t: Table, s: Spec) -> Option<Vec<u32>> {
+    let rows: Vec<u32> = []
+    for c in s.clauses {
+        let .Tuple { at, n } = s.steps[c.head.to_u64()] else {
+            // A head that is a term as a whole.
+            let .Constant(x) = s.steps[c.head.to_u64()] else { return .None }
+            if h.is_tuple(x) && h.size(x) > t.key { for row in find_rows(world, atoms, mut h, t, h.field(x, t.key)) { if !rows.contains(row) { rows.push(row) } } }
+            continue
+        }
+        if n.to_u64() <= t.key { continue }
+        let .Constant(key) = s.steps[s.parts[at.to_u64() + t.key].to_u64()] else { return .None }
+        for row in find_rows(world, atoms, mut h, t, key) { if !rows.contains(row) { rows.push(row) } }
+    }
+    .Some(move rows)
+}
+
+/// Runs the specification on one row and does what is to be done with it.
+priv fn visit(world: World, mut core: Core, mut p: Process, mut t: Table, s: Spec, mut a: Attempt, mut w: Walk, row: u32) {
+    w.seen += 1
+    w.last = row
+    let before = p.heap.mark()
+    let .Some(answer) = run_spec(world, mut core, mut p, s, t.rows[row.to_u64()].data, mut a) else { return }
+    if w.purpose is .Collect {
+        w.found.push(answer)
+        return
+    }
+    if w.purpose is .Replace {
+        w.count += 1
+        replace_row(mut p.heap, mut t, row, answer)
+    } else if answer.is(TRUE) {
+        w.count += 1
+        if w.purpose is .Delete {
+            let key = part(mut p.heap, t.rows[row.to_u64()].data, t.key)
+            remove_row(world, core.atoms, mut p.heap, mut t, row, key)
+        }
+    }
+    p.heap.rewind(before)
+}
+
+/// Goes through a table as `w` says.
+priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64, s: Spec, mut w: Walk) -> Option<()> {
+    let i = core.tables.place(id)?
+    // The specification runs with the whole engine at hand, so the table must not be a part of that.
+    let t = std.mem.replace(mut core.tables.all[i], Table.new())
+    let a = Attempt.new(s)
+    let few: Option<Vec<u32>> = if w.most == std.u64.MAX || t.kind is .Set | .OrderedSet { rows_by_key(world, core.atoms, mut p.heap, t, s) } else { .None }
+    if few is .Some(rows) {
+        for row in rows { visit(world, mut core, mut p, mut t, s, mut a, mut w, row) }
+    } else {
+        let spot = w.from
+        // An ordered table moves together where a row is removed.
+        let going = !(w.purpose is .Delete && t.kind is .OrderedSet)
+        let doomed: Vec<u32> = []
+        if !going {
+            w.purpose = .Collect
+        }
+        loop {
+            let next = if w.back { t.before(spot) } else { t.after(spot) }
+            let .Some(there) = next else { break }
+            if w.found.len() >= w.most {
+                w.left = .Some(spot)
+                break
+            }
+            spot = there.1
+            let before = w.found.len()
+            visit(world, mut core, mut p, mut t, s, mut a, mut w, there.0)
+            if !going && w.found.len() > before && w.found[before].is(TRUE) { doomed.push(there.0) }
+        }
+        if !going {
+            for row in doomed {
+                let key = part(mut p.heap, t.rows[row.to_u64()].data, t.key)
+                remove_row(world, core.atoms, mut p.heap, mut t, row, key)
+            }
+            w.count = doomed.len()
+        }
+        // As OTP does: whether an ordered table has more is only found out by asking.
+        if t.kind is .OrderedSet && w.most != std.u64.MAX && w.found.len() == w.most { w.left = .Some(spot) }
+    }
+    if w.purpose is .Delete || !w.found.is_empty() && w.count > 0 { tidy(mut t) }
+    core.tables.all[i] = move t
+    cx.charge(std.num.min(w.seen, 1_000_000).to_u32())
+    .Some(())
+}
+
+/// Reads a specification that must be right.
+priv fn right_spec(world: World, core: Core, mut h: Heap, t: Term) -> Option<Spec> {
+    let r = read_spec(world, core, mut h, t, .Table)
+    if r.wrong.is_empty() { .Some(move r.spec) } else { .None }
+}
+
+/// Everything that matches, or up to `limit` of it and how to go on.
+priv fn select_rows(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, table: Term, spec: Term, limit: Term, back: bool) -> Option<Term> {
+    let id = table_for(mut core, p, table, .Reading)?
+    let w = Walk { back, ..Walk.new(.Collect) }
+    if back { w.from = core.tables.get(id)?.end() }
+    if !is_absent(limit) {
+        w.most = limit.as_count()?
+        if w.most == 0 { return .None }
+    }
+    // No clause at all: that matches nothing here, although it is no specification for `match_spec_compile/1`.
+    if spec.is_nil() { return .Some(if is_absent(limit) { NIL } else { atom(END_OF_TABLE) }) }
+    let s = right_spec(world, core, mut p.heap, spec)?
+    walk(world, mut core, mut p, mut cx, id, s, mut w)?
+    if is_absent(limit) { return .Some(p.heap.list(w.found, NIL)) }
+    let compiled = if w.left.is_some() { compiled_spec(mut core, mut p.heap, spec) } else { NIL }
+    found_so_far(core, mut p, id, table, w, compiled)
+}
+
+/// `{Results, Continuation}`. A continuation has the form that `ets:repair_continuation/2` knows: `{Table, Next, Limit, Spec, [], 0}`
+/// where the next row has a number, and `{Table, Last, [], Limit, Spec, [], Back, 0}` where it follows a key.
+priv fn found_so_far(core: Core, mut p: Process, id: u64, table: Term, w: Walk, spec: Term) -> Option<Term> {
+    if w.found.is_empty() { return .Some(atom(END_OF_TABLE)) }
+    let list = p.heap.list(w.found, NIL)
+    let .Some(spot) = w.left else { return .Some(p.heap.tuple([list, atom(END_OF_TABLE)])) }
+    let ordered = core.tables.get(id)?.kind is .OrderedSet
+    let next = if ordered {
+        let .Some(t) = core.tables.get(id) else { return .None }
+        let last = part(mut p.heap, t.rows[w.last.to_u64()].data, t.key)
+        let way = small(if w.back { 1 } else { 0 })
+        p.heap.tuple([table, last, NIL, count(w.most), spec, NIL, way, count(0)])
+    } else { p.heap.tuple([table, count(spot.at), count(w.most), spec, NIL, count(0)]) }
+    .Some(p.heap.tuple([list, next]))
+}
+
+/// More of what an earlier call began.
+priv fn act_ets_continue(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if a.a.is(END_OF_TABLE) { return .Some(a.a) }
+    if !p.heap.is_tuple(a.a) { return .None }
+    let ordered = p.heap.size(a.a) == 8
+    if !ordered && p.heap.size(a.a) != 6 { return .None }
+    let table = p.heap.field(a.a, 0)
+    let id = table_for(mut core, p, table, .Reading)?
+    if core.tables.get(id)?.kind is .OrderedSet != ordered { return .None }
+    let compiled = p.heap.field(a.a, if ordered { 4 } else { 3 })
+    let spec = spec_behind(mut p.heap, compiled)?
+    let s = right_spec(world, core, mut p.heap, spec)?
+    let most = p.heap.field(a.a, if ordered { 3 } else { 2 }).as_count()?
+    if most == 0 { return .None }
+    let back = ordered && p.heap.field(a.a, 6).is_small() && p.heap.field(a.a, 6).word >> 4 == 1
+    let last = p.heap.field(a.a, 1)
+    let from = Spot { piece: 0, at: if ordered { 0 } else { last.as_count()? } }
+    if ordered {
+        from = with_table(mut core, id) { atoms, mut t =>
+            match locate(world, atoms, mut p.heap, t, last) {
+                .Ok(at) => Spot { piece: at.0, at: if back { at.1 } else { at.1 + 1 } }
+                .Err(at) => Spot { piece: at.0, at: at.1 }
+            }
+        }?
+    }
+    let w = Walk { from, back, most, ..Walk.new(.Collect) }
+    walk(world, mut core, mut p, mut cx, id, s, mut w)?
+    found_so_far(core, mut p, id, table, w, compiled)
+}
+
+priv fn act_ets_select(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { select_rows(world, mut core, mut p, mut cx, a.a, a.b, a.c, false) }
+priv fn act_ets_select_reverse(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { select_rows(world, mut core, mut p, mut cx, a.a, a.b, a.c, true) }
+
+/// `[{Pattern, [], [Result]}]`
+priv fn simple_spec(mut h: Heap, pattern: Term, result: u32) -> Term {
+    let body = h.list([atom(result)], NIL)
+    let clause = h.tuple([pattern, NIL, body])
+    h.list([clause], NIL)
+}
+priv fn act_ets_match(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let spec = simple_spec(mut p.heap, a.b, ALL_VARIABLES)
+    select_rows(world, mut core, mut p, mut cx, a.a, spec, a.c, false)
+}
+priv fn act_ets_match_object(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let spec = simple_spec(mut p.heap, a.b, WHOLE_ROW)
+    select_rows(world, mut core, mut p, mut cx, a.a, spec, a.c, false)
+}
+
+priv fn act_ets_select_count(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Reading)?
+    if a.b.is_nil() { return .Some(count(0)) }
+    let s = right_spec(world, core, mut p.heap, a.b)?
+    let w = Walk.new(.Count)
+    walk(world, mut core, mut p, mut cx, id, s, mut w)?
+    .Some(count(w.count))
+}
+priv fn act_ets_select_delete(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    if a.b.is_nil() { return .Some(count(0)) }
+    let s = right_spec(world, core, mut p.heap, a.b)?
+    let w = Walk.new(.Delete)
+    walk(world, mut core, mut p, mut cx, id, s, mut w)?
+    .Some(count(w.count))
+}
+/// The new rows must have the keys of the old ones, and the specification has to show it.
+priv fn act_ets_select_replace(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let t = core.tables.get(id)?
+    if t.kind is .Bag { return core.told("table_type") }
+    if a.b.is_nil() { return .Some(count(0)) }
+    let s = right_spec(world, core, mut p.heap, a.b)?
+    for c in p.heap.items(a.b)? { if !keeps_key(core.atoms, p.heap, t.key, p.heap.field(c, 0), p.heap.field(c, 2)) { return .None } }
+    let w = Walk.new(.Replace)
+    walk(world, mut core, mut p, mut cx, id, s, mut w)?
+    .Some(count(w.count))
+}
+
+priv fn keeps_key(atoms: Atoms, h: Heap, key: u64, head: Term, body: Term) -> bool {
+    if !body.is_cons() || !h.tail(body).is_nil() { return false }
+    let result = h.head(body)
+    if result.is(WHOLE_ROW) { return true }
+    if !h.is_tuple(result) || !h.is_tuple(head) || h.size(head) <= key { return false }
+    let fixed = is_const(atoms, h, result)
+    if !fixed && h.size(result) != 1 { return false }
+    let new = h.field(result, if fixed { 1 } else { 0 })
+    if !h.is_tuple(new) || h.size(new) <= key { return false }
+    let x = h.field(new, key)
+    if makes_same(atoms, h, h.field(head, key), x, fixed) { return true }
+    // `{element, KeyPos, '$_'}`
+    !fixed && h.is_tuple(x) && h.size(x) == 3 && h.field(x, 0).as_atom() is .Some(f) && atoms.name(f) == "element" && h.field(x, 1).as_count() == .Some(key + 1) && h.field(x, 2).is(WHOLE_ROW)
+}
+priv fn is_const(atoms: Atoms, h: Heap, t: Term) -> bool { h.size(t) == 2 && h.field(t, 0).as_atom() is .Some(f) && atoms.name(f) == "const" }
+/// Whether the expression `b` always makes the term that the pattern `a` has matched.
+priv fn makes_same(atoms: Atoms, h: Heap, a: Term, b: Term, fixed: bool) -> bool {
+    if b.is_cons() { return a.is_cons() && makes_same(atoms, h, h.head(a), h.head(b), fixed) && makes_same(atoms, h, h.tail(a), h.tail(b), fixed) }
+    if !is_pointer(b.word) { return a.word == b.word && !a.is(ANY) && !a.is(ALL_VARIABLES) && !a.is(WHOLE_ROW) && !(fixed && variable_number(atoms, a) is .Some(_)) }
+    if h.is_map(b) { return false }
+    if !h.is_tuple(b) { return h.equal(a, b, true) }
+    let b = b
+    if !fixed {
+        if is_const(atoms, h, b) { return makes_same(atoms, h, a, h.field(b, 1), true) }
+        if h.size(b) != 1 || !h.is_tuple(h.field(b, 0)) { return false }
+        b = h.field(b, 0)
+    }
+    if !h.is_tuple(a) || h.size(a) != h.size(b) { return false }
+    for i in 0..h.size(a) { if !makes_same(atoms, h, h.field(a, i), h.field(b, i), fixed) { return false } }
+    true
+}
+
+/// Removes all rows, and answers how many there were.
+priv fn act_ets_delete_all(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let n = with_table(mut core, id) { _, mut t => empty_table(mut p.heap.blobs, mut t) }?
+    cx.charge(std.num.min(n / 4, 1_000_000).to_u32())
+    .Some(count(n))
+}
+priv fn empty_table(mut blobs: Blobs, mut t: Table) -> u64 {
+    let n = t.count
+    if !t.fixes.is_empty() && !(t.kind is .OrderedSet) {
+        for at in 0..t.rows.len() {
+            if t.rows[at].state is .Live {
+                t.rows[at].state = .Dead
+                t.dead.push(at.to_u32())
+            }
+        }
+    } else {
+        for r in mut t.rows { blobs.drop(std.mem.replace(mut r.data, Fragment.of(NIL))) }
+        t.rows = []
+        t.dead.clear()
+        t.chains = Map.new()
+        t.order = []
+        t.free = NO_ROW
+        t.lowest = 0
+        t.words = 0
+    }
+    t.count = 0
+    n
+}

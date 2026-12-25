@@ -1,0 +1,85 @@
+/// Starting OTP itself: what the BEAM does between `main` and the first instruction of `erl_init:start/2`.
+///
+/// Until then nothing but the modules that OTP calls preloaded is there. From then on its own code server loads modules, its
+/// `error_handler` is told of functions that are missing, and its processes print. So the functions of this
+/// engine that stand in for them have to go: [[Vm.boots]].
+namespace vm
+
+/// OTP is going to run here. To be called before anything is loaded.
+pub fn Vm.boots(mut vm: Vm) {
+    vm.world.booted = true
+    for m in ["code", "code_server", "crypto"] {
+        let module = vm.core.atoms.intern(m)
+        for i in 0..vm.world.exports.len() { if vm.world.exports[i].module == module { vm.world.exports[i].target = .Unknown } }
+    }
+    // These have functions in machine code, too, and are asked at the start to load it.
+    for m in ["erl_tracer", "zlib"] { vm.host_module(m) }
+}
+
+/// The modules that are there before the first process. The host has loaded them just now.
+pub fn Vm.preloaded(mut vm: Vm) { for m in newest(vm.world) { vm.world.preloaded.push(vm.world.modules[m.to_u64()].name) } }
+
+/// The first process. It has to become `<0.0.0>`. When it ends, all is over.
+pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let all: Vec<Term> = []
+    std.mem.swap(mut p.heap.blobs, mut vm.core.blobs)
+    for a in arguments { all.push(p.heap.binary(a)) }
+    std.mem.swap(mut p.heap.blobs, mut vm.core.blobs)
+    let list = p.heap.list(all, NIL)
+    let init = atom(vm.core.atoms.intern("init"))
+    call_first(mut vm.core, mut p, "erl_init", [init, list])
+    move p
+}
+
+/// The processes of the runtime system itself. They come right after the first one, in this order.
+pub fn Vm.helpers(mut vm: Vm, first: actor.Pid) -> Vec<Process> {
+    let all: Vec<Process> = []
+    let kinds = ["erts_code_purger", "erts_literal_area_collector", "erts_dirty_process_signal_handler", "erts_trace_cleaner"]
+    for (kind, priority) in [(0u64, HIGH), (1, HIGH), (2, NORMAL), (2, HIGH), (2, MAX), (3, NORMAL)] {
+        let m = kinds[kind]
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.parent = first.raw()
+        p.leader = first.raw()
+        p.priority = priority
+        call_first(mut vm.core, mut p, m, [])
+        all.push(move p)
+    }
+    all
+}
+
+/// Lets a new process begin with a call of `module:start`.
+priv fn call_first(mut core: Core, mut p: Process, module: str, arguments: [Term]) {
+    let m = core.atoms.intern(module)
+    let f = core.atoms.intern("start")
+    let list = p.heap.list(arguments, NIL)
+    p.saved = [atom(m).word, atom(f).word, list.word]
+    p.initial = export_key(m, f, arguments.len().to_u32())
+}
+
+priv fn native_nothing_collected(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
+priv fn native_nothing_traced(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
+
+/// Tells OTP's `logger` something, or if there is none the log of the host. `about` is the process it is about and its group leader.
+priv fn tell_logger(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, about: Option<(u64, u64)>, format: str, arguments: Term) {
+    let to = core.names.lookup(core.atoms.intern("logger")) ?? 0
+    if to == 0 || about is .Some(who) && to == who.0 {
+        core.log.push_bytes(std.bytes.of_str("$format "))
+        core.log.push_bytes(show(world, core, h, arguments, false))
+        core.log.push(10)
+        return
+    }
+    let unique = true
+    let old_kind = [Entry { key: atom(core.atoms.intern("emulator")), value: atom(TRUE) }, Entry { key: atom(core.atoms.intern("tag")), value: atom(ERROR) }].to_vec()
+    let kind = map_of(world, core, mut h, move old_kind, mut unique)
+    let more = [Entry { key: atom(core.atoms.intern("error_logger")), value: kind }, Entry { key: atom(core.atoms.intern("time")), value: h.integer(core.clock.system / 1000) }].to_vec()
+    if about is .Some(who) {
+        more.push(Entry { key: atom(core.atoms.intern("gl")), value: h.address(who.1) })
+        more.push(Entry { key: atom(core.atoms.intern("pid")), value: h.address(who.0) })
+    }
+    let data = map_of(world, core, mut h, move more, mut unique)
+    let text = h.string(std.bytes.of_str(format), NIL)
+    let m = h.tuple([atom(core.atoms.intern("log")), atom(ERROR), text, arguments, data])
+    let packed = pack(mut core, mut h, mut cx, m)
+    signal(mut h.blobs, mut cx, to, move packed)
+}

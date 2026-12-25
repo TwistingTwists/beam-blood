@@ -1,0 +1,1470 @@
+/// The interpreter: one loop over [[Vm.code]].
+///
+/// Every failure of a program is found by looking, before the operation that would trap. A failure is written
+/// to [[Process.failure]] and execution goes on at [[RAISE]], whose instruction finds the handler.
+namespace vm
+
+/// The engine met something that no valid module contains.
+pub const FAULT_CODE: u32 = 1
+
+/// The value of an operand.
+@inline
+priv fn get(world: World, core: Core, p: Process, o: u32) -> Term {
+    let i = (o >> 2).to_u64()
+    match o & 3 {
+        IN_X => Term { word: core.x[i & 1023] }
+        IN_Y => Term { word: p.stack[p.stack.len() - 1 - i] }
+        _ => Term { word: world.constants[i] }
+    }
+}
+
+@inline
+priv fn set(world: World, mut core: Core, mut p: Process, o: u32, t: Term) {
+    let i = (o >> 2).to_u64()
+    if o & 3 == IN_X { core.x[i & 1023] = t.word } else {
+        let at = p.stack.len() - 1 - i
+        p.stack[at] = t.word
+    }
+}
+
+impl actor.Engine<Process, Message, Fragment> for Vm {
+    fn execute(mut me: Self, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
+        if !begin_turn(mut me, mut process, mut cx) { return rest(mut me, mut process, mut cx) }
+        let outcome = run(me.world, mut me.core, mut process, mut cx) { _, mut core, mut p, mut cx, entry => .Raised }
+        end_turn(mut me, mut process, mut cx, move outcome)
+    }
+
+    fn terminate(mut me: Self, move process: Process) { process_end(mut me.core, move process) }
+}
+
+/// Gives the process what it needs from the scheduler.
+@inline
+priv fn arrange(mut me: Vm, mut process: Process, cx: actor.Context<Process, Message, Fragment>) {
+    std.mem.swap(mut me.core.literals, mut process.heap.literals)
+    std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
+    if process.me == 0 {
+        process.me = cx.self_pid().raw() | (if process.pc == RELAY { PORT } else { 0 })
+        if me.world.booted && process.leader == 0 { process.leader = process.me }
+    }
+    me.core.counted = 0
+    me.core.turns += 1
+}
+/// The same, and takes in what has arrived. Answers false if another has suspended it.
+@inline
+priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
+    arrange(mut me, mut process, cx)
+    // Also when nobody receives: a message left in the mailbox would keep the process running.
+    hear(me.world, mut me.core, mut process, mut cx)
+    // When everything ends, only ports still do something.
+    if me.core.halted is .Some(_) { return false }
+    if process.doom.is_some() { process.pc = PERISH } else if process.is_held() { return false }
+    take_saved(mut me.core, mut process)
+    true
+}
+
+/// Puts back what [[suspend]] has kept.
+@inline
+priv fn take_saved(mut core: Core, mut p: Process) {
+    for i in 0..p.saved.len() { core.x[i] = p.saved[i] }
+    p.saved.clear()
+}
+
+/// How a call gives the function: with the code, or by its name or as a fun in terms.
+@derive(Copy, Eq)
+priv enum Reached { Code, Name, Fun }
+priv fn reached_by(e: Export) -> Reached { match e.target { .Control(.Apply3) => .Name, .Control(.Apply2) => .Fun, _ => .Code } }
+
+/// The last call of a function has failed. If it had got as far as another function, the caller is not part of the story any more. Which
+/// functions there are for this is a matter of how OTP calls them: not those that the code names if they are built in, and not
+/// `erlang:error/1` and its like if somebody applies them by name.
+@cold
+priv fn forget_caller(mut core: Core, h: Heap, how: Reached) {
+    let f = core.failure
+    if f.trace.is_some() || f.top.is_nil() && !f.own { return }
+    if !f.top.is_nil() && h.field(f.top, 0).is(ERLANG) && h.field(f.top, 1).is(APPLY) { return }
+    if how == .Fun || !f.own && (how == .Name || f.reason.is(UNDEF)) { core.failure.from = 0 }
+}
+
+/// Takes back what belongs to the scheduler, and does what had to wait until the turn was over.
+@inline
+priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>, move outcome: actor.Execution<Fragment>) -> actor.Execution<Fragment> {
+    note_spent(mut me.core, mut process, cx)
+    let outcome = move outcome
+    if process.again {
+        process.again = false
+        if outcome is .Waiting { outcome = .Yielded }
+    }
+    process.waits = outcome is .Waiting
+    if !process.holds.is_empty() && outcome is .Waiting | .Yielded { tell_holders(mut process, mut cx) }
+    std.mem.swap(mut me.core.literals, mut process.heap.literals)
+    std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
+    if !me.core.hatching.is_empty() { hatch_out(mut me, mut cx) }
+    if !me.core.changes.is_empty() {
+        change_world(mut me, mut process)
+        return .Yielded
+    }
+    if !me.core.brought.is_empty() {
+        load_brought(mut me, mut process)
+        return .Yielded
+    }
+    move outcome
+}
+
+/// The turn of a process that another has suspended: it only takes in what has arrived.
+@cold
+priv fn rest(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
+    tell_holders(mut p, mut cx)
+    note_spent(mut me.core, mut p, cx)
+    std.mem.swap(mut me.core.literals, mut p.heap.literals)
+    std.mem.swap(mut me.core.blobs, mut p.heap.blobs)
+    .Waiting
+}
+
+/// Adds what the process has spent since the last time to what it knows of.
+priv fn note_spent(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>) {
+    let spent = cx.spent()
+    p.reductions += spent - core.counted
+    core.reductions += spent - core.counted
+    core.counted = spent
+}
+
+/// As [[suspend]], for a call of a fun. It may be in the register behind the arguments. If not, what is there is not a term that is
+/// still alive, and a collection must not follow it.
+@cold
+priv fn suspend_fun(world: World, mut core: Core, mut p: Process, pc: u32, fun: u32, arity: u32) {
+    if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
+    suspend(world, core, mut p, pc, arity.to_u64() + 1)
+}
+
+/// Keeps what a turn needs to go on later: the place, and the first `live` X registers.
+priv fn suspend(world: World, core: Core, mut p: Process, pc: u32, live: u64) {
+    p.pc = pc
+    p.saved.clear()
+    for i in 0..live { p.saved.push(core.x[i]) }
+}
+
+/// Collects if the heap has reached its limit.
+@inline
+priv fn make_room(world: World, mut core: Core, mut p: Process, live: u64) { if p.heap.used() >= p.limit { collect(world, mut core, mut p, live) } }
+
+@cold
+priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
+    // With no room at all, now and then the other kind of collection has its turn as well.
+    let whole = if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
+    p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[..], mut p.inbox[p.first..], mut p.kept[..])
+    p.collections += 1
+    core.collections += 1
+    // Who asks for a collection wants the memory back.
+    if p.limit == 0 { p.room = 0 }
+    // As much more as half of what was looked at, so that collecting costs a constant amount for each word allocated.
+    let used = p.heap.used()
+    p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + p.dictionary.len()) / 2)
+    p.limit = if world.first_heap == 0 { 0 } else { std.num.max(used + p.room, p.setting(MIN_HEAP_SIZE, 0)) }
+    if whole { p.full = 2 * std.num.max(used, 2 * world.first_heap) }
+    let most = p.setting(MAX_HEAP_SIZE, 0)
+    // It does not get another turn.
+    if most > 0 && p.memory() > most && p.setting(KILL, 1) == 1 { p.doom = .Some(atom(KILLED)) }
+}
+
+/// The arguments of a built-in that is called like any function.
+@inline
+priv fn arguments(world: World, core: Core, arity: u32) -> Args {
+    Args {
+        a: if arity > 0 { Term { word: core.x[0] } } else { ABSENT }, b: if arity > 1 { Term { word: core.x[1] } } else { ABSENT },
+        c: if arity > 2 { Term { word: core.x[2] } } else { ABSENT }, d: if arity > 3 { Term { word: core.x[3] } } else { ABSENT },
+    }
+}
+
+/// How a call goes on.
+priv enum Went {
+    /// Execute from here.
+    To(u32),
+    /// It is done and its result in x0.
+    Done,
+    /// The call cannot be made yet. It starts over at the next signal.
+    Pause,
+}
+
+/// Starts a call of an export whose arguments are in the X registers. `from` is the calling instruction.
+@inline
+priv fn enter(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, export: u32, from: u32) -> Went {
+    enter_export(world, mut core, mut p, mut cx, world.exports[export.to_u64()], from)
+}
+
+@inline
+priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: Export, from: u32) -> Went {
+    match e.target {
+        .Code(to) => .To(to)
+        .Native(n) => {
+            if core.has_to_look(world, world.natives[n.to_u64()].looks) { return .Pause }
+            if call_native(world, mut core, mut p, n, arguments(world, core, e.arity)) is .Some(t) {
+                // Everything ends. Until then the process stays in this call, whoever wakes it.
+                if core.halted is .Some(_) { return .Pause }
+                core.x[0] = t.word
+                return .Done
+            }
+            if core.failure.go is .Some(other) {
+                core.failure = NO_FAILURE
+                return enter_other(world, mut core, mut p, mut cx, other, from)
+            }
+            native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
+            .To(RAISE)
+        }
+        .Act(n) => enter_act(world, mut core, mut p, mut cx, n, e, from)
+        _ => enter_other(world, mut core, mut p, mut cx, e, from)
+    }
+}
+
+@inline
+priv fn call_native(world: World, mut core: Core, mut p: Process, n: u32, move args: Args) -> Option<Term> {
+    let run = world.natives[n.to_u64()].run
+    run(world, mut core, mut p, move args)
+}
+
+/// Notes which built-in failed with which arguments.
+@cold
+priv fn native_failed(world: World, mut core: Core, mut p: Process, e: Export, args: Args, from: u32) {
+    core.failure.from = from
+    if core.failure.own {
+        // `error/2` tells the arguments of the function it is called from.
+        if core.failure.arguments is .Some(list) { own_top(world, mut core, mut p, list) }
+        return
+    }
+    let all: Vec<Term> = [args.a, args.b, args.c, args.d]
+    all.truncate(e.arity.to_u64())
+    // What does not fit in `Args` is still where the call put it.
+    for i in 4..e.arity.to_u64() { all.push(Term { word: core.x[i] }) }
+    let list = p.heap.list(all, NIL)
+    let about = error_info(world, core, mut p.heap, e.module, core.failure.cause)
+    core.failure.top = p.heap.tuple([atom(e.module), atom(e.function), list, about])
+}
+
+/// `[{error_info, #{module => M}}]`, where M is the module of OTP that explains errors of built-in functions of
+/// `module` to people. A cause tells it more than the arguments can.
+@cold
+priv fn error_info(world: World, core: Core, mut h: Heap, module: u32, cause: Option<u32>) -> Term {
+    let explains = if module == ERLANG { ERL_ERTS_ERRORS } else {
+        match core.atoms.name(module) {
+            "binary" | "ets" | "lists" | "maps" | "math" | "re" | "unicode" => ERL_STDLIB_ERRORS
+            "atomics" | "counters" | "erts_internal" | "persistent_term" => ERL_ERTS_ERRORS
+            "code" | "os" => ERL_KERNEL_ERRORS
+            _ => return NIL
+        }
+    }
+    let unique = true
+    let entries = [Entry { key: atom(MODULE), value: atom(explains) }].to_vec()
+    if cause is .Some(c) { entries.push(Entry { key: atom(CAUSE), value: atom(c) }) }
+    let map = map_of(world, core, mut h, move entries, mut unique)
+    let item = h.tuple([atom(ERROR_INFO), map])
+    h.list([item], NIL)
+}
+
+/// A call of an [[Act]].
+priv fn enter_act(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, n: u32, e: Export, from: u32) -> Went {
+    p.pc = from
+    // It has asked for something, and only some other signal has come so far. The call must not start over yet, for what
+    // it did before it asked holds already: a file that is being closed is not open any more.
+    if p.asking != 0 && !p.keeps(0) { return .Pause }
+    if core.has_to_look(world, world.acts[n.to_u64()].looks) { return .Pause }
+    let run = world.acts[n.to_u64()].run
+    let answer = run(world, mut core, mut p, mut cx, arguments(world, core, e.arity))
+    if p.doom.is_some() || p.pause {
+        // Whatever it noted on its way here is nobody's failure.
+        core.failure = NO_FAILURE
+        if p.doom.is_some() { return .To(PERISH) }
+        p.pause = false
+        return .Pause
+    }
+    if answer is .Some(t) {
+        core.x[0] = t.word
+        return .Done
+    }
+    if core.failure.go is .Some(other) {
+        core.failure = NO_FAILURE
+        // While its module is fetched, this call is the one that starts over, with its own arguments.
+        if other.target is .Code(_) || world.booted { for i in 0..3u64 { core.x[i] = core.instead[i] } }
+        return enter_other(world, mut core, mut p, mut cx, other, from)
+    }
+    native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
+    .To(RAISE)
+}
+
+/// The list of the first `n` X registers. A call through `apply` that starts over later needs its arguments as they were.
+@cold
+priv fn relisted(core: Core, mut h: Heap, n: u64) -> Term {
+    let list = NIL
+    let i = n
+    while i > 0 {
+        i -= 1
+        list = h.cons(Term { word: core.x[i] }, list)
+    }
+    list
+}
+
+@cold
+priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: Export, from: u32) -> Went {
+    if e.target is .Control(what) {
+        match what {
+            .OnLoad => {
+                let t = Term { word: core.x[0] }
+                if first_function(world, core, t) is .Some(to) { return .To(to) }
+                native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
+                return .To(RAISE)
+            }
+            .Hibernate => {
+                let m = Term { word: core.x[0] }
+                let f = Term { word: core.x[1] }
+                if m.is_atom() && f.is_atom() && p.heap.length(Term { word: core.x[2] }) is .Some(_) { return .To(HIBERNATE) }
+                native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
+                return .To(RAISE)
+            }
+            .Apply2 => {
+                let f = Term { word: core.x[0] }
+                // If this was itself called as a fun, the one behind its arguments may be that fun.
+                let behind = core.x[2]
+                if spread(world, mut core, mut p, Term { word: core.x[1] }) is .Some(n) {
+                    return match enter_fun(world, mut core, mut p, mut cx, f, n, from) {
+                        .Pause => {
+                            core.x[1] = relisted(core, mut p.heap, n).word
+                            core.x[0] = f.word
+                            core.x[2] = behind
+                            .Pause
+                        }
+                        other => other
+                    }
+                }
+                native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
+                return .To(RAISE)
+            }
+            .Apply3 => {
+                let m = Term { word: core.x[0] }
+                let f = Term { word: core.x[1] }
+                let behind = core.x[3]
+                if m.as_atom() is .Some(module) && f.as_atom() is .Some(function) && spread(world, mut core, mut p, Term { word: core.x[2] }) is .Some(n) {
+                    return match enter_export(world, mut core, mut p, mut cx, world.named(module, function, n.to_u32()), from) {
+                        .Pause => {
+                            core.x[2] = relisted(core, mut p.heap, n).word
+                            core.x[0] = m.word
+                            core.x[1] = f.word
+                            core.x[3] = behind
+                            .Pause
+                        }
+                        other => other
+                    }
+                }
+                native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
+                return .To(RAISE)
+            }
+        }
+    }
+    if e.target is .Code(to) { return .To(to) }
+    if world.booted { return enter_missing(world, mut core, mut p, e, from) }
+    if hatching_at(core, e.module) is .Some(i) {
+        // The function that prepares a module cannot wait for itself.
+        if core.hatching[i].process != p.me && !world.module_index.contains(e.module) {
+            core.hatching[i].waiting.push(Waiter { process: p.me, number: 0 })
+            return .Pause
+        }
+    } else if !world.module_index.contains(e.module) && !world.missing.contains(e.module) {
+        core.requests.push(Request { from: cx.self_pid(), what: .Module(e.module) })
+        return .Pause
+    }
+    let items: Vec<Term> = []
+    for i in 0..e.arity.to_u64() { items.push(Term { word: core.x[i] }) }
+    let list = p.heap.list(items, NIL)
+    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([atom(e.module), atom(e.function), list, NIL]), from, ..NO_FAILURE }
+    .To(RAISE)
+}
+
+/// Where the module that this process has for such cases takes calls that lead nowhere.
+priv fn handler(world: World, core: Core, p: Process, function: str) -> Option<u32> {
+    let module = (p.setting(ERROR_HANDLER, atom(ERROR_HANDLER).word) >> 4).to_u32()
+    if world.named(module, core.atoms.find(function)?, 3).target is .Code(to) { .Some(to) } else { .None }
+}
+
+/// A call of a function that is not here, while OTP runs: its code server may have it.
+@cold
+priv fn enter_missing(world: World, mut core: Core, mut p: Process, e: Export, from: u32) -> Went {
+    let items: Vec<Term> = []
+    for i in 0..e.arity.to_u64() { items.push(Term { word: core.x[i] }) }
+    let list = p.heap.list(items, NIL)
+    if handler(world, core, p, "undefined_function") is .Some(to) {
+        core.x[0] = atom(e.module).word
+        core.x[1] = atom(e.function).word
+        core.x[2] = list.word
+        return .To(to)
+    }
+    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([atom(e.module), atom(e.function), list, NIL]), from, ..NO_FAILURE }
+    .To(RAISE)
+}
+
+/// Puts the items of a list into the X registers and answers how many there were.
+priv fn spread(world: World, mut core: Core, mut p: Process, list: Term) -> Option<u64> {
+    let items = p.heap.items(list)?
+    if items.len() > 255 { return .None }
+    for i in 0..items.len() { core.x[i] = items[i].word }
+    .Some(items.len())
+}
+
+/// Starts a call of a fun with `arity` arguments in the X registers.
+priv fn enter_fun(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, f: Term, arity: u64, from: u32) -> Went {
+    if p.heap.is_kind(f, KIND_FUN) {
+        if lambda_of(world, p.heap, f) is .Some(i) {
+            let l = world.lambdas[i]
+            if l.arity.to_u64() == arity {
+                for i in 0..l.free.to_u64() { core.x[arity + i] = p.heap.field(f, i + 1).word }
+                return .To(l.code)
+            }
+            if l.arity == arity.to_u32() | GONE { return enter_stranger(world, mut core, mut p, cx.self_pid(), f, l.module, arity, from) }
+        } else {
+            let it = identity(world, p.heap, f)
+            if it.arity.to_u64() == arity { return enter_stranger(world, mut core, mut p, cx.self_pid(), f, it.module, arity, from) }
+        }
+    } else if p.heap.is_kind(f, KIND_EXPORT) {
+        let e = world.named_by(p.heap, f)
+        if e.arity.to_u64() == arity { return enter_export(world, mut core, mut p, mut cx, e, from) }
+    } else {
+        core.failure = Failure { reason: p.heap.tuple([atom(BADFUN), f]), from, ..NO_FAILURE }
+        return .To(RAISE)
+    }
+    let items: Vec<Term> = []
+    for i in 0..arity { items.push(Term { word: core.x[i] }) }
+    let list = p.heap.list(items, NIL)
+    let call = p.heap.tuple([f, list])
+    core.failure = Failure { reason: p.heap.tuple([atom(BADARITY), call]), from, ..NO_FAILURE }
+    .To(RAISE)
+}
+
+/// A call of a fun whose code is not here. Loading its module may help, once.
+@cold
+priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.Pid, f: Term, module: u32, arity: u64, from: u32) -> Went {
+    if world.module_index.contains(module) {
+        core.failure = Failure { reason: p.heap.tuple([atom(BADFUN), f]), from, ..NO_FAILURE }
+        return .To(RAISE)
+    }
+    if world.booted {
+        let items: Vec<Term> = []
+        for i in 0..arity { items.push(Term { word: core.x[i] }) }
+        let list = p.heap.list(items, NIL)
+        if handler(world, core, p, "undefined_lambda") is .Some(to) {
+            core.x[0] = atom(module).word
+            core.x[1] = f.word
+            core.x[2] = list.word
+            return .To(to)
+        }
+    } else if !world.missing.contains(module) {
+        core.requests.push(Request { from: me, what: .Module(module) })
+        return .Pause
+    }
+    let items: Vec<Term> = []
+    for i in 0..arity { items.push(Term { word: core.x[i] }) }
+    let list = p.heap.list(items, NIL)
+    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([f, list, NIL]), from, ..NO_FAILURE }
+    .To(RAISE)
+}
+
+/// Sends a copy to this process.
+@inline
+priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
+    let m = pack(mut core, mut p.heap, mut cx, message)
+    signal(mut p.heap.blobs, mut cx, to, move m)
+}
+
+/// Whoever copies a large term has a shorter turn. A small one is part of the call.
+@inline
+priv fn pay_for(mut cx: actor.Context<Process, Message, Fragment>, f: Fragment) { if f.data.len() >= 64 { cx.charge(std.num.min(f.data.len() / 64, 1_000_000).to_u32()) } }
+
+/// Sends a copy to a process or a port. False if a port cannot take it yet.
+@inline
+priv fn post_to(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) -> bool {
+    if to & PORT != 0 && !core.doors.is_empty() { return tell_port(mut core, mut p, mut cx, to, message) }
+    post(mut core, mut p, mut cx, to, message)
+    true
+}
+
+/// Sends a copy. False if `to` cannot be an address, or is a name nobody has. Also if it is a port that cannot take it yet: then
+/// [[Process.pause]] is set, and the call has to start over. Only an alias can make it urgent.
+@inline
+priv fn send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term, urgent: bool) -> bool {
+    if p.heap.is_kind(to, KIND_PID) && p.heap.size(to) == 1 {
+        post(mut core, mut p, mut cx, p.heap.word(to, 1), message)
+        return true
+    }
+    send_elsewhere(world, mut core, mut p, mut cx, to, message, urgent)
+}
+
+priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term, urgent: bool) -> bool {
+    if to.as_atom() is .Some(name) {
+        let .Some(address) = core.names.lookup(name) else { return false }
+        return post_to(mut core, mut p, mut cx, address, message)
+    }
+    if !to.is_boxed() { return false }
+    match p.heap.kind(to) {
+        // What has no address here is on another node, and those cannot be reached yet.
+        KIND_PID | KIND_PORT => {
+            let .Some(address) = p.heap.as_address(to) else { return true }
+            post_to(mut core, mut p, mut cx, address, message)
+        }
+        // A reference that is no alias, or no longer, takes everything and does nothing.
+        KIND_REFERENCE => {
+            if p.heap.alias_of(to) is .Some(owner) {
+                let body = p.heap.export(message)
+                pay_for(mut cx, body)
+                let reference = p.heap.word(to, 1)
+                signal(mut p.heap.blobs, mut cx, owner, .ToAlias { reference, urgent, body: move body })
+            }
+            true
+        }
+        KIND_TUPLE => {
+            if p.heap.size(to) != 2 { return false }
+            let .Some(name) = p.heap.field(to, 0).as_atom() else { return false }
+            let .Some(node) = p.heap.field(to, 1).as_atom() else { return false }
+            if node != core.atoms.node { return true }
+            let .Some(address) = core.names.lookup(name) else { return true }
+            post_to(mut core, mut p, mut cx, address, message)
+        }
+        _ => false
+    }
+}
+
+/// Notes a failure of the instruction at `from`, with a term beside the reason.
+@cold
+priv fn blame(mut core: Core, mut p: Process, from: u32, reason: u32, about: Term) {
+    core.failure = Failure { reason: p.heap.tuple([atom(reason), about]), from, ..NO_FAILURE }
+}
+
+/// Where a failure leads: to the next clause of a guard, or to a handler.
+@cold
+priv fn refuse(mut core: Core, mut p: Process, from: u32, miss: u32, reason: u32, about: Term) -> u32 {
+    if miss == RAISE { blame(mut core, mut p, from, reason, about) }
+    miss
+}
+
+priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, foreign: (World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> Called) -> actor.Execution<Fragment> {
+    let pc = p.pc
+    loop {
+        match world.code[pc.to_u64()] {
+            // ---- calls
+            .Call { to, arity } => {
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, arity.to_u64())
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, arity.to_u64())
+                p.cp = pc + 1
+                pc = to
+            }
+            .CallLast { to, arity, words } => {
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, arity.to_u64())
+                    return .Yielded
+                }
+                leave_frame(mut p, words)
+                make_room(world, mut core, mut p, arity.to_u64())
+                pc = to
+            }
+            .CallOnly { to, arity } => {
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, arity.to_u64())
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, arity.to_u64())
+                pc = to
+            }
+            .CallExternal { export } => {
+                let arity = world.exports[export.to_u64()].arity.to_u64()
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, arity)
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, arity)
+                match enter(world, mut core, mut p, mut cx, export, pc) {
+                    .To(to) => {
+                        if to != RAISE { p.cp = pc + 1 }
+                        pc = to
+                    }
+                    .Done => pc += 1
+                    .Pause => {
+                        suspend(world, core, mut p, pc, arity)
+                        return .Waiting
+                    }
+                }
+            }
+            .CallExternalOnly { export } => {
+                let arity = world.exports[export.to_u64()].arity.to_u64()
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, arity)
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, arity)
+                match enter(world, mut core, mut p, mut cx, export, pc) {
+                    .To(to) => {
+                        if to == RAISE { forget_caller(mut core, p.heap, reached_by(world.exports[export.to_u64()])) }
+                        pc = to
+                    }
+                    .Done => pc = return_from(mut p)
+                    .Pause => {
+                        suspend(world, core, mut p, pc, arity)
+                        return .Waiting
+                    }
+                }
+            }
+            .Builtin { export } => {
+                match enter(world, mut core, mut p, mut cx, export, pc) {
+                    .To(to) => {
+                        // It is in the trace already, with its arguments.
+                        if to == RAISE { core.failure.from = 0 }
+                        pc = to
+                    }
+                    .Done => pc = return_from(mut p)
+                    .Pause => {
+                        suspend(world, core, mut p, pc, world.exports[export.to_u64()].arity.to_u64())
+                        return .Waiting
+                    }
+                }
+            }
+            .CallExternalLast { export, words } => {
+                let arity = world.exports[export.to_u64()].arity.to_u64()
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, arity)
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, arity)
+                match enter(world, mut core, mut p, mut cx, export, pc) {
+                    .To(to) => {
+                        // The frame stays if the call failed: the handler may be in it.
+                        if to != RAISE { leave_frame(mut p, words) } else { forget_caller(mut core, p.heap, reached_by(world.exports[export.to_u64()])) }
+                        pc = to
+                    }
+                    .Done => {
+                        leave_frame(mut p, words)
+                        pc = return_from(mut p)
+                    }
+                    .Pause => {
+                        suspend(world, core, mut p, pc, arity)
+                        return .Waiting
+                    }
+                }
+            }
+            .CallFun { fun, arity } => {
+                // The fun may be in the register behind the arguments.
+                let live = arity.to_u64() + 1
+                if !cx.spend(1) {
+                    suspend_fun(world, mut core, mut p, pc, fun, arity)
+                    return .Yielded
+                }
+                if p.heap.used() >= p.limit {
+                    if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
+                    // Another X register can only hold it if it is among the arguments.
+                    collect(world, mut core, mut p, live)
+                }
+                let f = get(world, core, p, fun)
+                match enter_fun(world, mut core, mut p, mut cx, f, arity.to_u64(), pc) {
+                    .To(to) => {
+                        if to != RAISE { p.cp = pc + 1 }
+                        pc = to
+                    }
+                    .Done => pc += 1
+                    .Pause => {
+                        suspend_fun(world, mut core, mut p, pc, fun, arity)
+                        return .Waiting
+                    }
+                }
+            }
+            .CallFunLast { fun, arity, words } => {
+                let live = arity.to_u64() + 1
+                if !cx.spend(1) {
+                    suspend_fun(world, mut core, mut p, pc, fun, arity)
+                    return .Yielded
+                }
+                if p.heap.used() >= p.limit {
+                    if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
+                    collect(world, mut core, mut p, live)
+                }
+                let f = get(world, core, p, fun)
+                match enter_fun(world, mut core, mut p, mut cx, f, arity.to_u64(), pc) {
+                    .To(to) => {
+                        if to != RAISE { leave_frame(mut p, words) } else { forget_caller(mut core, p.heap, .Fun) }
+                        pc = to
+                    }
+                    .Done => {
+                        leave_frame(mut p, words)
+                        pc = return_from(mut p)
+                    }
+                    .Pause => {
+                        suspend_fun(world, mut core, mut p, pc, fun, arity)
+                        return .Waiting
+                    }
+                }
+            }
+            .Apply { arity } => {
+                let n = arity.to_u64()
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, n + 2)
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, n + 2)
+                match enter_named(world, mut core, mut p, mut cx, n, pc) {
+                    .To(to) => {
+                        if to != RAISE { p.cp = pc + 1 }
+                        pc = to
+                    }
+                    .Done => pc += 1
+                    .Pause => {
+                        suspend(world, core, mut p, pc, n + 2)
+                        return .Waiting
+                    }
+                }
+            }
+            .ApplyLast { arity, words } => {
+                let n = arity.to_u64()
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, n + 2)
+                    return .Yielded
+                }
+                make_room(world, mut core, mut p, n + 2)
+                match enter_named(world, mut core, mut p, mut cx, n, pc) {
+                    .To(to) => {
+                        if to != RAISE { leave_frame(mut p, words) } else { forget_caller(mut core, p.heap, .Name) }
+                        pc = to
+                    }
+                    .Done => {
+                        leave_frame(mut p, words)
+                        pc = return_from(mut p)
+                    }
+                    .Pause => {
+                        suspend(world, core, mut p, pc, n + 2)
+                        return .Waiting
+                    }
+                }
+            }
+            .Return => pc = return_from(mut p)
+
+            // ---- built-in functions
+            .Native0 { native, to } => {
+                let args = Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }
+                pc = built_in_call(world, mut core, mut p, native, args, to, 0, pc)
+            }
+            .Native1 { native, a, to, miss } => {
+                let args = Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }
+                pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+            }
+            .Native2 { native, a, b, to, miss } => {
+                let args = Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }
+                pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+            }
+            .Native3 { native, a, b, c, to, miss } => {
+                let args = Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }
+                pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+            }
+            .Me { to } => {
+                let me = p.heap.raw(KIND_PID, p.me)
+                set(world, mut core, mut p, to, me)
+                pc += 1
+            }
+            .Add { a, b, to, miss } => {
+                let x = get(world, core, p, a)
+                let y = get(world, core, p, b)
+                if (x.word | y.word) & 15 == TAG_SMALL {
+                    // Both are shifted by 4, so this overflows exactly when 60 bits do.
+                    if sum_of(x.word, y.word) is .Some(sum) {
+                        set(world, mut core, mut p, to, Term { word: sum })
+                        pc += 1
+                        continue
+                    }
+                }
+                pc = calculate(world, mut core, mut p, .Add, "+", x, y, to, miss, pc)
+            }
+            .Subtract { a, b, to, miss } => {
+                let x = get(world, core, p, a)
+                let y = get(world, core, p, b)
+                if (x.word | y.word) & 15 == TAG_SMALL {
+                    if rest_of(x.word, y.word) is .Some(rest) {
+                        set(world, mut core, mut p, to, Term { word: rest })
+                        pc += 1
+                        continue
+                    }
+                }
+                pc = calculate(world, mut core, mut p, .Subtract, "-", x, y, to, miss, pc)
+            }
+            .Whole { what, native, a, b, to, miss } => {
+                let x = get(world, core, p, a)
+                let y = get(world, core, p, b)
+                if (x.word | y.word) & 15 == TAG_SMALL {
+                    if on_small(what, x.word, y.word) is .Some(word) {
+                        set(world, mut core, mut p, to, Term { word })
+                        pc += 1
+                        continue
+                    }
+                }
+                pc = built_in_call(world, mut core, mut p, native, Args { a: x, b: y, c: ABSENT, d: ABSENT }, to, miss, pc)
+            }
+            .Absent { export } => {
+                let e = world.exports[export.to_u64()]
+                core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([atom(e.module), atom(e.function), count(e.arity.to_u64()), NIL]), from: pc, ..NO_FAILURE }
+                pc = RAISE
+            }
+
+            // ---- tests
+            .Jump { to } => pc = to
+            .IsLess { a, b, miss } => {
+                let x = get(world, core, p, a)
+                let y = get(world, core, p, b)
+                let holds = if (x.word | y.word) & 15 == TAG_SMALL { x.word.to_i64() < y.word.to_i64() } else { compare(world, core.atoms, p.heap, x, y, false) is .Less }
+                pc = if holds { pc + 1 } else { miss }
+            }
+            .IsAtLeast { a, b, miss } => {
+                let x = get(world, core, p, a)
+                let y = get(world, core, p, b)
+                let holds = if (x.word | y.word) & 15 == TAG_SMALL { x.word.to_i64() >= y.word.to_i64() } else { !(compare(world, core.atoms, p.heap, x, y, false) is .Less) }
+                pc = if holds { pc + 1 } else { miss }
+            }
+            .IsEqual { a, b, miss } => pc = if equal_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
+            .IsNotEqual { a, b, miss } => pc = if equal_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { miss } else { pc + 1 }
+            .IsSame { a, b, miss } => pc = if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
+            .IsNotSame { a, b, miss } => pc = if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { miss } else { pc + 1 }
+            .IsNil { a, miss } => pc = if get(world, core, p, a).is_nil() { pc + 1 } else { miss }
+            .IsCons { a, miss } => pc = if get(world, core, p, a).is_cons() { pc + 1 } else { miss }
+            .IsAtom { a, miss } => pc = if get(world, core, p, a).is_atom() { pc + 1 } else { miss }
+            .IsTuple { a, miss } => pc = if p.heap.is_tuple(get(world, core, p, a)) { pc + 1 } else { miss }
+            .IsInteger { a, miss } => pc = if p.heap.is_integer(get(world, core, p, a)) { pc + 1 } else { miss }
+            .Is { what, a, miss } => pc = if has_type(p.heap, get(world, core, p, a), what) { pc + 1 } else { miss }
+            .IsFunctionOf { a, arity, miss } => pc = if get(world, core, p, arity).as_count() is .Some(n) && fun_arity(world, core, p.heap, get(world, core, p, a)) == .Some(n) { pc + 1 } else { miss }
+            .HasArity { a, size, miss } => pc = if p.heap.size(get(world, core, p, a)) == size.to_u64() { pc + 1 } else { miss }
+            .IsTagged { a, size, tag, miss } => {
+                let t = get(world, core, p, a)
+                let holds = t.is_boxed() && p.heap.word(t, 0) == header(KIND_TUPLE, size.to_u64()) && p.heap.word(t, 1) == get(world, core, p, tag).word
+                pc = if holds { pc + 1 } else { miss }
+            }
+            .Select { a, at, n, miss } => {
+                let word = get(world, core, p, a).word
+                pc = find_pair(world.constants, at.to_u64(), n.to_u64(), word) ?? miss
+            }
+            .SelectAny { a, at, n, miss } => {
+                let t = get(world, core, p, a)
+                let to = miss
+                for i in 0..n.to_u64() {
+                    if p.heap.equal(t, Term { word: world.constants[at.to_u64() + 2 * i] }, true) {
+                        to = world.constants[at.to_u64() + 2 * i + 1].to_u32()
+                        break
+                    }
+                }
+                pc = to
+            }
+            .SelectArity { a, at, n, miss } => {
+                let size = p.heap.size(get(world, core, p, a))
+                pc = find_pair(world.constants, at.to_u64(), n.to_u64(), size) ?? miss
+            }
+
+            // ---- moving and building
+            .Move { from, to } => {
+                let t = get(world, core, p, from)
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .Swap { a, b } => {
+                let x = get(world, core, p, a)
+                let y = get(world, core, p, b)
+                set(world, mut core, mut p, a, y)
+                set(world, mut core, mut p, b, x)
+                pc += 1
+            }
+            .Parts { list, head, tail } => {
+                let cell = get(world, core, p, list)
+                let h = p.heap.head(cell)
+                let t = p.heap.tail(cell)
+                set(world, mut core, mut p, head, h)
+                set(world, mut core, mut p, tail, t)
+                pc += 1
+            }
+            .Head { list, to } => {
+                let t = p.heap.head(get(world, core, p, list))
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .Tail { list, to } => {
+                let t = p.heap.tail(get(world, core, p, list))
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .Element { tuple, i, to } => {
+                let t = p.heap.field(get(world, core, p, tuple), i.to_u64())
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .Cons { head, tail, to } => {
+                let h = get(world, core, p, head)
+                let t = get(world, core, p, tail)
+                let cell = p.heap.cons(h, t)
+                set(world, mut core, mut p, to, cell)
+                pc += 1
+            }
+            .Tuple { at, n, to } => {
+                let t = p.heap.begin(KIND_TUPLE, n.to_u64())
+                for i in 0..n.to_u64() {
+                    let x = get(world, core, p, world.lists[at.to_u64() + i])
+                    p.heap.push(x)
+                }
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .SetElement { new, tuple, i } => {
+                let x = get(world, core, p, new)
+                let t = get(world, core, p, tuple)
+                p.heap.set_word(t, i.to_u64() + 1, x.word)
+                pc += 1
+            }
+            .Update { tuple, size, at, n, to } => {
+                let old = get(world, core, p, tuple)
+                let t = p.heap.begin(KIND_TUPLE, size.to_u64())
+                for i in 0..size.to_u64() {
+                    let x = p.heap.field(old, i)
+                    p.heap.push(x)
+                }
+                for k in 0..n.to_u64() {
+                    let i = world.lists[at.to_u64() + 2 * k].to_u64()
+                    let x = get(world, core, p, world.lists[at.to_u64() + 2 * k + 1])
+                    p.heap.set_word(t, i, x.word)
+                }
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .Fun { lambda, at, n, to } => {
+                let t = p.heap.begin(KIND_FUN, n.to_u64() + 1)
+                p.heap.push(count(lambda.to_u64()))
+                for i in 0..n.to_u64() {
+                    let x = get(world, core, p, world.lists[at.to_u64() + i])
+                    p.heap.push(x)
+                }
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+
+            // ---- the stack
+            .Allocate { words } => {
+                enter_frame(mut p, words)
+                pc += 1
+            }
+            .AllocateRoom { words, live } => {
+                enter_frame(mut p, words)
+                make_room(world, mut core, mut p, live.to_u64())
+                pc += 1
+            }
+            .Deallocate { words } => {
+                leave_frame(mut p, words)
+                pc += 1
+            }
+            .Trim { words } => {
+                p.stack.truncate(p.stack.len() - words.to_u64())
+                pc += 1
+            }
+            .Room { live } => {
+                make_room(world, mut core, mut p, live.to_u64())
+                pc += 1
+            }
+            .Clear { at, n } => {
+                for i in at.to_u64()..at.to_u64() + n.to_u64() { set(world, mut core, mut p, world.lists[i], NIL) }
+                pc += 1
+            }
+
+            .Foreign { entry } => {
+                if core.foreign[entry.to_u64()].address == 0 { pc += 1 } else {
+                    match foreign(world, mut core, mut p, mut cx, entry) {
+                        .Returned => pc = return_from(mut p)
+                        .Raised => pc = RAISE
+                        .Later { arguments } => {
+                            suspend(world, core, mut p, pc, arguments)
+                            return .Yielded
+                        }
+                    }
+                }
+            }
+
+            // ---- exceptions
+            .Entry { function } => {
+                let f = world.functions[function.to_u64()]
+                let items: Vec<Term> = []
+                for i in 0..f.arity.to_u64() { items.push(Term { word: core.x[i] }) }
+                let list = p.heap.list(items, NIL)
+                let place = location(world, core, mut p.heap, pc, NIL)
+                core.failure = Failure { reason: atom(FUNCTION_CLAUSE), top: p.heap.tuple([atom(f.module), atom(f.function), list, place]), from: 0, ..NO_FAILURE }
+                pc = RAISE
+            }
+            .Catch { y, handler } => {
+                set(world, mut core, mut p, y, Term { word: handler.to_u64() << 4 | TAG_CATCH })
+                pc += 1
+            }
+            .CatchEnd { y } => {
+                set(world, mut core, mut p, y, NIL)
+                if core.x[0] == TAG_MOVED { catch_value(world, mut core, mut p) }
+                pc += 1
+            }
+            .TryEnd { y } => {
+                set(world, mut core, mut p, y, NIL)
+                pc += 1
+            }
+            .TryCase { y } => {
+                set(world, mut core, mut p, y, NIL)
+                core.x[0] = core.x[1]
+                core.x[1] = core.x[2]
+                core.x[2] = core.x[3]
+                pc += 1
+            }
+            .TryCaseEnd { a } => {
+                blame(mut core, mut p, pc, TRY_CLAUSE, get(world, core, p, a))
+                pc = RAISE
+            }
+            .Trace => {
+                core.x[0] = stack_trace(world, core, mut p.heap, Term { word: core.x[0] }).word
+                pc += 1
+            }
+            .Reraise => {
+                let class = Term { word: core.x[0] }
+                if class.is(ERROR) || class.is(EXIT) || class.is(THROW) {
+                    core.failure = Failure { class: (class.word >> 4).to_u32(), reason: Term { word: core.x[1] }, trace: .Some(Term { word: core.x[2] }), from: pc, ..NO_FAILURE }
+                    pc = RAISE
+                } else {
+                    core.x[0] = atom(BADARG).word
+                    pc += 1
+                }
+            }
+            .RaiseAgain { trace, a } => {
+                let raw = get(world, core, p, trace)
+                let class = if p.heap.is_tuple(raw) && p.heap.size(raw) >= 2 { (p.heap.field(raw, 0).word >> 4).to_u32() } else { ERROR }
+                core.failure = Failure { class, reason: get(world, core, p, a), trace: .Some(raw), from: pc, ..NO_FAILURE }
+                pc = RAISE
+            }
+            .NoMatch { a } => {
+                blame(mut core, mut p, pc, BADMATCH, get(world, core, p, a))
+                pc = RAISE
+            }
+            .NoIf => {
+                core.failure = Failure { reason: atom(IF_CLAUSE), from: pc, ..NO_FAILURE }
+                pc = RAISE
+            }
+            .NoCase { a } => {
+                blame(mut core, mut p, pc, CASE_CLAUSE, get(world, core, p, a))
+                pc = RAISE
+            }
+            .NoRecord { a } => {
+                blame(mut core, mut p, pc, BADRECORD, get(world, core, p, a))
+                pc = RAISE
+            }
+            .Raise => {
+                pc = unwind(world, mut core, mut p)
+                if pc == RAISE { pc = uncaught(world, core, mut p) }
+            }
+
+            // ---- messages
+            .Send => {
+                if port_has_answered(mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false) {
+                    core.x[0] = core.x[1]
+                    pc += 1
+                } else if p.pause || p.asking != 0 {
+                    p.pause = false
+                    suspend(world, core, mut p, pc, 2)
+                    return .Waiting
+                } else {
+                    let e = Export { module: ERLANG, function: core.atoms.intern("send"), arity: 2, target: .Unknown }
+                    native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), pc)
+                    pc = RAISE
+                }
+            }
+            .Next { to, empty } => {
+                if p.look == p.inbox.len() {
+                    hear(world, mut core, mut p, mut cx)
+                    if p.doom.is_some() {
+                        pc = PERISH
+                        continue
+                    }
+                    if p.is_held() {
+                        suspend(world, core, mut p, pc, 0)
+                        return .Yielded
+                    }
+                }
+                if p.look < p.inbox.len() {
+                    set(world, mut core, mut p, to, p.inbox[p.look])
+                    pc += 1
+                } else { pc = empty }
+            }
+            .Skip { to } => {
+                p.look += 1
+                pc = to
+                if !cx.spend(1) {
+                    suspend(world, core, mut p, pc, 0)
+                    return .Yielded
+                }
+            }
+            .Take => {
+                p.take()
+                p.due = .None
+                pc += 1
+            }
+            .Wait { to } => {
+                suspend(world, core, mut p, to, 0)
+                return .Waiting
+            }
+            .WaitFor { to, time } => {
+                let due = match p.due {
+                    .Some(due) => due
+                    .None => {
+                        let t = get(world, core, p, time)
+                        if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff {
+                            if ms > 0 && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
+                            core.clock.monotonic + (ms * 1_000_000).to_i64()
+                        } else {
+                            core.failure = Failure { reason: atom(TIMEOUT_VALUE), from: pc, ..NO_FAILURE }
+                            pc = RAISE
+                            continue
+                        }
+                    }
+                }
+                if core.clock.monotonic >= due {
+                    p.due = .None
+                    pc += 1
+                } else {
+                    p.due = .Some(due)
+                    if due < p.alarm {
+                        p.alarm = due
+                        wake_at(mut core, mut p, cx, due)
+                    }
+                    suspend(world, core, mut p, to, 0)
+                    return .Waiting
+                }
+            }
+            .TimedOut => {
+                p.look = p.first
+                pc += 1
+            }
+            .MarkerReserve { to } => {
+                set(world, mut core, mut p, to, count(p.dropped + p.inbox.len()))
+                pc += 1
+            }
+            .MarkerBind { marker, reference } => {
+                if p.heap.as_reference(get(world, core, p, reference)) is .Some(r) && get(world, core, p, marker).as_count() is .Some(at) {
+                    if p.markers.len() >= 8 { let _ = p.markers.try_remove(0) }
+                    p.markers.push(Marker { reference: r, at })
+                }
+                pc += 1
+            }
+            .MarkerClear { reference } => {
+                if p.heap.as_reference(get(world, core, p, reference)) is .Some(r) { p.markers.retain() { m => m.reference != r } }
+                pc += 1
+            }
+            .MarkerUse { reference } => {
+                p.look_from(get(world, core, p, reference))
+                pc += 1
+            }
+
+            // ---- floats
+            .FloatLoad { from, to } => {
+                core.floats[to.to_u64()] = p.heap.float_value(get(world, core, p, from))
+                pc += 1
+            }
+            .FloatStore { from, to } => {
+                let t = p.heap.float(core.floats[from.to_u64()])
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
+            .FloatConvert { from, to } => {
+                if p.heap.as_float(get(world, core, p, from)) is .Some(x) {
+                    core.floats[to.to_u64()] = x
+                    pc += 1
+                } else {
+                    core.failure = Failure { reason: atom(BADARITH), from: pc, ..NO_FAILURE }
+                    pc = RAISE
+                }
+            }
+            .FloatDo { what, a, b, to } => {
+                let x = core.floats[a.to_u64()]
+                let y = core.floats[b.to_u64()]
+                let z = match what { .Add => x + y, .Subtract => x - y, .Multiply => x * y, .Divide => x / y, .Negate => -x }
+                if z.is_finite() {
+                    core.floats[to.to_u64()] = z
+                    pc += 1
+                } else {
+                    core.failure = Failure { reason: atom(BADARITH), from: pc, ..NO_FAILURE }
+                    pc = RAISE
+                }
+            }
+
+            // ---- bit strings
+            .BitsStart { a, to, miss } => {
+                let t = get(world, core, p, a)
+                if p.heap.is_bits(t) {
+                    let context = start_match(mut p.heap, t)
+                    set(world, mut core, mut p, to, context)
+                    pc += 1
+                } else if p.heap.is_kind(t, KIND_MATCH) {
+                    set(world, mut core, mut p, to, t)
+                    pc += 1
+                } else { pc = miss }
+            }
+            .BitsMatch { a, at, n, miss } => pc = if match_bits(world, mut core, mut p, get(world, core, p, a), at.to_u64(), n.to_u64()) { pc + 1 } else { miss }
+            .BitsTail { a, to } => {
+                let c = get(world, core, p, a)
+                let rest = p.heap.view_bits(remaining(p.heap, c))
+                set(world, mut core, mut p, to, rest)
+                pc += 1
+            }
+            .BitsPosition { a, to } => {
+                let c = get(world, core, p, a)
+                set(world, mut core, mut p, to, count((p.heap.field(c, 1).word >> 4) - (p.heap.field(c, 3).word >> 4)))
+                pc += 1
+            }
+            .BitsSetPosition { a, position } => {
+                let c = get(world, core, p, a)
+                let at = (get(world, core, p, position).word >> 4) + (p.heap.field(c, 3).word >> 4)
+                p.heap.set_word(c, 2, count(at).word)
+                pc += 1
+            }
+            .BitsLeft { a, bits, miss } => pc = if remaining(p.heap, get(world, core, p, a)).bits == bits.to_u64() { pc + 1 } else { miss }
+            .BitsUnit { a, unit, miss } => pc = if remaining(p.heap, get(world, core, p, a)).bits % unit.to_u64() == 0 { pc + 1 } else { miss }
+            .BitsField { a, field, miss } => pc = if match_field(world, mut core, mut p, get(world, core, p, a), world.fields[field.to_u64()]) { pc + 1 } else { miss }
+            .BitsText { a, at, bits, miss } => pc = if match_text(world, core, mut p.heap, get(world, core, p, a), at.to_u64(), bits.to_u64()) { pc + 1 } else { miss }
+            .BitsBuild { at, n, to, miss } => {
+                if build_bits(world, mut core, mut p, at.to_u64(), n.to_u64()) is .Some(t) {
+                    set(world, mut core, mut p, to, t)
+                    pc += 1
+                } else if miss != 0 {
+                    core.failure = NO_FAILURE
+                    pc = miss
+                } else {
+                    core.failure.from = pc
+                    if core.failure.about is .Some(_) { own_top(world, mut core, mut p, ABSENT) }
+                    pc = RAISE
+                }
+            }
+            .BitsWritable => {
+                core.x[0] = p.heap.binary([]).word
+                pc += 1
+            }
+
+            // ---- maps
+            .MapPut { map, at, n, to, miss } => {
+                let m = get(world, core, p, map)
+                if p.heap.is_map(m) {
+                    for i in 0..n.to_u64() {
+                        let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
+                        let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
+                        m = map_put(world, core, mut p.heap, m, k, v)
+                    }
+                    set(world, mut core, mut p, to, m)
+                    pc += 1
+                } else { pc = refuse(mut core, mut p, pc, miss, BADMAP, m) }
+            }
+            .MapPutExisting { map, at, n, to, miss } => {
+                let m = get(world, core, p, map)
+                if !p.heap.is_map(m) {
+                    pc = refuse(mut core, mut p, pc, miss, BADMAP, m)
+                    continue
+                }
+                let next = pc + 1
+                for i in 0..n.to_u64() {
+                    let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
+                    let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
+                    if map_get(world, core, p.heap, m, k) is .None {
+                        next = refuse(mut core, mut p, pc, miss, BADKEY, k)
+                        break
+                    }
+                    m = map_put(world, core, mut p.heap, m, k, v)
+                }
+                if next != miss { set(world, mut core, mut p, to, m) }
+                pc = next
+            }
+            .MapGet { map, at, n, miss } => {
+                let m = get(world, core, p, map)
+                let next = pc + 1
+                for i in 0..n.to_u64() {
+                    let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
+                    let .Some(v) = map_get(world, core, p.heap, m, k) else {
+                        next = miss
+                        break
+                    }
+                    set(world, mut core, mut p, world.lists[at.to_u64() + 2 * i + 1], v)
+                }
+                pc = next
+            }
+            .MapHas { map, at, n, miss } => {
+                let m = get(world, core, p, map)
+                let next = pc + 1
+                for i in 0..n.to_u64() {
+                    if map_get(world, core, p.heap, m, get(world, core, p, world.lists[at.to_u64() + i])) is .None {
+                        next = miss
+                        break
+                    }
+                }
+                pc = next
+            }
+
+            .Finish => {
+                if p.report {
+                    let answer = p.heap.export_flat(Term { word: core.x[0] })
+                    signal(mut p.heap.blobs, mut cx, HOST, .Result(move answer))
+                }
+                p.doom = .Some(atom(NORMAL))
+                pc = PERISH
+            }
+            .Hatched => {
+                hatch_done(mut core, p.me, Term { word: core.x[0] }.is(OK))
+                p.doom = .Some(atom(NORMAL))
+                pc = PERISH
+            }
+            .Perish => return perish(world, mut core, mut p, mut cx)
+            .Hibernate => {
+                p.stack.clear()
+                p.cp = FINISH
+                p.look = p.first
+                hear(world, mut core, mut p, mut cx)
+                if p.doom.is_some() { pc = PERISH } else if p.waiting() > 0 { pc = BEGIN } else {
+                    collect(world, mut core, mut p, 3)
+                    suspend(world, core, mut p, pc, 3)
+                    return .Waiting
+                }
+            }
+            .ConsoleLoop => {
+                let next = console(world, mut core, mut p, mut cx)
+                if next == CONSOLE_LOOP {
+                    suspend(world, core, mut p, pc, 0)
+                    return .Waiting
+                }
+                pc = next
+            }
+            .ConsoleCalled => {
+                console_called(world, mut core, mut p, mut cx)
+                pc = CONSOLE_LOOP
+            }
+            // Ports have turns of their own.
+            .Nothing | .Relay => {
+                p.pc = pc
+                core.fault = "no instruction at $pc"
+                return .Fault { code: FAULT_CODE }
+            }
+        }
+    }
+}
+
+/// `a =:= b` and `a == b`. Mostly one word is enough to tell.
+@inline
+priv fn same_term(h: Heap, a: Term, b: Term) -> bool { a.word == b.word || is_pointer(a.word) && is_pointer(b.word) && h.equal(a, b, true) }
+@inline
+priv fn equal_term(h: Heap, a: Term, b: Term) -> bool { a.word == b.word || (is_pointer(a.word) || is_pointer(b.word)) && h.equal(a, b, false) }
+
+@inline
+priv fn return_from(mut p: Process) -> u32 {
+    let to = p.cp
+    p.cp = 0
+    to
+}
+
+@inline
+priv fn enter_frame(mut p: Process, words: u32) {
+    p.stack.push(p.cp.to_u64() << 4 | TAG_RETURN)
+    for _ in 0..words.to_u64() { p.stack.push(TAG_NIL) }
+    p.cp = 0
+}
+
+@inline
+priv fn leave_frame(mut p: Process, words: u32) {
+    let bottom = p.stack.len() - 1 - words.to_u64()
+    p.cp = (p.stack[bottom] >> 4).to_u32()
+    p.stack.truncate(bottom)
+}
+
+/// The sum of two words that are signed numbers. `None` if it needs another bit.
+@inline
+priv fn sum_of(a: u64, b: u64) -> Option<u64> {
+    let sum = a.wrapping_add(b)
+    if ((a ^ sum) & (b ^ sum)) >> 63 == 0 { .Some(sum) } else { .None }
+}
+
+@inline
+priv fn rest_of(a: u64, b: u64) -> Option<u64> {
+    let rest = a.wrapping_sub(b)
+    if ((a ^ b) & (a ^ rest)) >> 63 == 0 { .Some(rest) } else { .None }
+}
+
+/// Runs a built-in function and answers where to go on.
+@inline
+priv fn built_in_call(world: World, mut core: Core, mut p: Process, native: u32, args: Args, to: u32, miss: u32, pc: u32) -> u32 {
+    if call_native(world, mut core, mut p, native, args) is .Some(t) {
+        set(world, mut core, mut p, to, t)
+        return pc + 1
+    }
+    if miss != 0 {
+        core.failure = NO_FAILURE
+        return miss
+    }
+    native_failed(world, mut core, mut p, world.exports[world.natives[native.to_u64()].export.to_u64()], args, pc)
+    RAISE
+}
+
+/// Arithmetic whose operands or result are not small.
+@cold
+priv fn calculate(world: World, mut core: Core, mut p: Process, op: Arithmetic, name: str, a: Term, b: Term, to: u32, miss: u32, pc: u32) -> u32 {
+    let r = arithmetic(mut p.heap, op, a, b)
+    if core.checked(r) is .Some(t) {
+        set(world, mut core, mut p, to, t)
+        return pc + 1
+    }
+    if miss != 0 {
+        core.failure = NO_FAILURE
+        return miss
+    }
+    let e = Export { module: ERLANG, function: core.atoms.intern(name), arity: 2, target: .Unknown }
+    native_failed(world, mut core, mut p, e, Args { a, b, c: ABSENT, d: ABSENT }, pc)
+    RAISE
+}
+
+/// `apply(M, F, Args)` with the names behind the arguments.
+priv fn enter_named(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, arity: u64, from: u32) -> Went {
+    let m = Term { word: core.x[arity] }
+    let f = Term { word: core.x[arity + 1] }
+    if m.as_atom() is .Some(module) && f.as_atom() is .Some(function) {
+        return enter_export(world, mut core, mut p, mut cx, world.named(module, function, arity.to_u32()), from)
+    }
+    let items: Vec<Term> = []
+    for i in 0..arity { items.push(Term { word: core.x[i] }) }
+    let list = p.heap.list(items, NIL)
+    let given = p.heap.list([m, f, list], NIL)
+    let about = error_info(world, core, mut p.heap, ERLANG, .None)
+    core.failure = Failure { top: p.heap.tuple([atom(ERLANG), atom(APPLY), given, about]), from, ..NO_FAILURE }
+    .To(RAISE)
+}
+
+priv fn has_type(h: Heap, t: Term, what: Type) -> bool {
+    match what {
+        .Float => h.is_float(t)
+        .Number => is_number(h, t)
+        .Pid => h.is_kind(t, KIND_PID)
+        .Reference => h.is_kind(t, KIND_REFERENCE)
+        .Port => h.is_kind(t, KIND_PORT)
+        .Binary => h.is_binary(t)
+        .Bits => h.is_bits(t)
+        .List => t.is_cons() || t.is_nil()
+        .Map => h.is_map(t)
+        .Boolean => t.is(TRUE) || t.is(FALSE)
+        .Function => h.is_fun(t)
+    }
+}
+
+/// How many arguments a fun takes. `None` if `t` is not a fun.
+priv fn fun_arity(world: World, core: Core, h: Heap, t: Term) -> Option<u64> {
+    if h.is_kind(t, KIND_FUN) { return .Some(identity(world, h, t).arity.to_u64()) }
+    if h.is_kind(t, KIND_EXPORT) { return .Some(h.word(t, 1) & 0xff) }
+    .None
+}
+
+/// Finds `word` among `n` ascending pairs from `at` on, and answers the place beside it.
+@inline
+priv fn find_pair(pairs: Vec<u64>, at: u64, n: u64, word: u64) -> Option<u32> {
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let middle = (low + high) / 2
+        let x = pairs[at + 2 * middle]
+        if x == word { return .Some(pairs[at + 2 * middle + 1].to_u32()) }
+        if x < word { low = middle + 1 } else { high = middle }
+    }
+    .None
+}

@@ -1,0 +1,798 @@
+/// Tables that processes share (`ets`).
+///
+/// A row is a copy with memory of its own, as a message is. So removing one frees it at once, and a large table never
+/// makes anybody wait for a collection. Each function is complete in one call, and with several cores each will hold
+/// a lock on its table for that long.
+namespace vm
+
+@derive(Copy, Eq)
+enum TableKind { Set, OrderedSet, Bag, DuplicateBag }
+
+@derive(Copy, Eq)
+enum Access { Public, Protected, Private }
+
+struct Tables {
+    all: Vec<Table>,
+    /// Where each is, by its number.
+    priv places: Map<u64, u64>,
+    /// The one that was asked for last, and where it is. Mostly it is asked for again.
+    recent: (u64, u64),
+    names: Map<u32, u64>,
+    /// Tables on their way to a new owner: who that is, and which one.
+    moving: Vec<(u64, u64)>,
+}
+
+struct Table {
+    /// The number of the reference to it.
+    id: u64,
+    name: u32,
+    named: bool,
+    owner: u64,
+    /// Who gets the table when its owner ends, or 0, and what it is told. Nothing if this is [[ABSENT]].
+    heir: u64,
+    heir_data: Fragment,
+    kind: TableKind,
+    access: Access,
+    /// Which element of a row is its key, from 0.
+    key: u64,
+    rows: Vec<Row>,
+    /// The first unused one of `rows`. They are linked by `next`.
+    free: u32,
+    /// None of the rows before this one is in use.
+    lowest: u64,
+    /// Rows that were removed while somebody had the table fixed.
+    dead: Vec<u32>,
+    fixes: Vec<Fix>,
+    /// Since when, as [[Clock.monotonic]].
+    since: i64,
+    count: u64,
+    /// The size of all rows.
+    words: u64,
+    /// How to lay it out for many cores. There is one way here, but programs may ask what they said.
+    compressed: bool, frequent_reads: bool, spread_counters: bool, writers: u32,
+    /// The first and the last row whose keys have this hash. Between them `next` leads on.
+    chains: Map<u64, Chain>,
+    /// Of an ordered table: all rows by their keys, in pieces of at most [[PIECE]].
+    order: Vec<Vec<InOrder>>,
+    /// Where the last step of a walk through an ordered table led. The next one mostly starts there.
+    near: Spot,
+}
+
+/// A row of an ordered table, and its key if that is a small number. Otherwise [[ABSENT]].
+@derive(Copy)
+struct InOrder { key: Term, row: u32 }
+
+struct Row { hash: u64, next: u32, state: RowState, data: Fragment }
+
+/// While a table is fixed a row that is removed stays as `Dead`, so that whoever walks through the table finds the next one.
+@derive(Copy, Eq)
+enum RowState { Free, Live, Dead }
+
+/// A process that keeps the table fixed, as many times as `count`.
+@derive(Copy)
+struct Fix { owner: u64, count: u64 }
+
+@derive(Copy)
+struct Chain { first: u32, last: u32 }
+
+priv const NO_ROW: u32 = 4_294_967_295
+priv const PIECE: u64 = 256
+
+fn Tables.new() -> Tables { Tables { all: [], places: Map.new(), recent: (0, 0), names: Map.new(), moving: [] } }
+
+fn Table.new() -> Table {
+    Table {
+        id: 0, name: UNDEFINED, named: false, owner: 0, heir: 0, heir_data: Fragment.of(ABSENT), kind: .Set, access: .Protected, key: 0,
+        rows: [], free: NO_ROW, lowest: 0, dead: [], fixes: [], since: 0, count: 0, words: 0, compressed: false, frequent_reads: false, spread_counters: false, writers: FALSE,
+        chains: Map.new(), order: [], near: Spot { piece: 0, at: 0 },
+    }
+}
+
+fn Tables.get(t: Tables, id: u64) -> Option<view Table> { if t.place(id) is .Some(i) { .Some(t.all[i]) } else { .None } }
+@inline
+fn Tables.place(t: Tables, id: u64) -> Option<u64> { if t.recent.0 == id { .Some(t.recent.1) } else { t.places.lookup(id) } }
+
+// ---- keys
+
+/// The same for terms that are exactly equal.
+priv fn hash_of(h: Heap, t: Term) -> u64 {
+    let sum: u64 = 0x9e37_79b9_7f4a_7c15
+    let todo: Vec<Term> = []
+    let t = t
+    loop {
+        if !is_pointer(t.word) { sum = stir(sum, t.word) } else if t.is_cons() {
+            sum = stir(sum, TAG_CONS)
+            todo.push(h.tail(t))
+            t = h.head(t)
+            continue
+        } else {
+            let kind = h.kind(t)
+            sum = stir(sum, kind)
+            match kind {
+                KIND_BITS => {
+                    let s = h.span(t)
+                    sum = stir(sum, s.bits)
+                    let bytes = h.span_bytes(s)
+                    let i: u64 = 0
+                    while i < bytes.len() {
+                        let w: u64 = 0
+                        for k in i..std.num.min(i + 8, bytes.len()) { w = w << 8 | bytes[k].to_u64() }
+                        sum = stir(sum, w)
+                        i += 8
+                    }
+                }
+                KIND_EXPORT | KIND_REFERENCE => sum = stir(sum, h.word(t, 1))
+                _ => {
+                    let n = h.size(t)
+                    sum = stir(sum, n)
+                    for i in 0..n { if kind >= KIND_RAW { sum = stir(sum, h.word(t, i + 1)) } else { todo.push(h.field(t, i)) } }
+                }
+            }
+        }
+        let .Some(next) = todo.try_pop() else { return sum }
+        t = next
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn stir(sum: u64, word: u64) -> u64 {
+    let x = (sum ^ word) * 0xbf58_476d_1ce4_e5b9
+    x ^ x >> 32
+}
+
+/// Element `i` of a row. A copy of it is put on the heap if it needs memory.
+priv fn part(mut h: Heap, row: Fragment, i: u64) -> Term {
+    if row.root.word & LITERAL != 0 { return h.field(row.root, i) }
+    h.import_part(row, Term { word: row.data[(row.root.word >> 4) + 1 + i] })
+}
+
+/// Whether the row has this key.
+priv fn has_key(world: World, atoms: Atoms, mut h: Heap, t: Table, row: u32, key: Term) -> bool {
+    let before = h.mark()
+    let same = h.equal(part(mut h, t.rows[row.to_u64()].data, t.key), key, true)
+    h.rewind(before)
+    same
+}
+
+/// How the key of a row in an ordered table compares with another.
+@inline
+fn Table.key_order(t: Table, world: World, atoms: Atoms, mut h: Heap, r: InOrder, key: Term) -> std.Ordering {
+    if r.key.is_small() && key.is_small() {
+        let a = r.key.word.to_i64()
+        let b = key.word.to_i64()
+        return if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let before = h.mark()
+    let order = compare(world, atoms, h, part(mut h, t.rows[r.row.to_u64()].data, t.key), key, false)
+    h.rewind(before)
+    order
+}
+
+/// Where the key is in an ordered table, or where it would have to be.
+priv fn locate(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term) -> Result<(u64, u64), (u64, u64)> {
+    // The last piece whose first key is not behind it.
+    let low: u64 = 0
+    let high = t.order.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.key_order(world, atoms, mut h, t.order[middle][0], key) is .Greater { high = middle } else { low = middle + 1 }
+    }
+    if low == 0 { return .Err((0, 0)) }
+    let piece = low - 1
+    low = 0
+    high = t.order[piece].len()
+    while low < high {
+        let middle = (low + high) / 2
+        match t.key_order(world, atoms, mut h, t.order[piece][middle], key) {
+            .Equal => return .Ok((piece, middle))
+            .Less => low = middle + 1
+            .Greater => high = middle
+        }
+    }
+    .Err((piece, low))
+}
+
+/// The first row with this key, or [[NO_ROW]].
+priv fn find_row(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term) -> u32 {
+    let row = find_place(world, atoms, mut h, t, key)
+    if row != NO_ROW && t.rows[row.to_u64()].state is .Dead { find_next(world, atoms, mut h, t, row, key) } else { row }
+}
+/// The same, even if it is dead.
+priv fn find_place(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term) -> u32 {
+    if t.kind is .OrderedSet { return match locate(world, atoms, mut h, t, key) { .Ok(at) => t.order[at.0][at.1].row, .Err(_) => NO_ROW } }
+    let .Some(chain) = t.chains.lookup(hash_of(h, key)) else { return NO_ROW }
+    let row = chain.first
+    while row != NO_ROW && !has_key(world, atoms, mut h, t, row, key) { row = t.rows[row.to_u64()].next }
+    row
+}
+
+/// The next row with the same key.
+priv fn find_next(world: World, atoms: Atoms, mut h: Heap, t: Table, row: u32, key: Term) -> u32 {
+    if t.kind is .Set | .OrderedSet { return NO_ROW }
+    let next = t.rows[row.to_u64()].next
+    while next != NO_ROW && (t.rows[next.to_u64()].state is .Dead || !has_key(world, atoms, mut h, t, next, key)) { next = t.rows[next.to_u64()].next }
+    next
+}
+
+/// All rows with this key, in the order they were inserted.
+priv fn find_rows(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let row = find_row(world, atoms, mut h, t, key)
+    while row != NO_ROW {
+        all.push(row)
+        row = find_next(world, atoms, mut h, t, row, key)
+    }
+    all
+}
+
+// ---- rows
+
+priv fn replace_row(mut h: Heap, mut t: Table, row: u32, object: Term) {
+    let new = h.export(object)
+    t.words = t.words + new.size() - t.rows[row.to_u64()].data.size()
+    h.blobs.drop(std.mem.replace(mut t.rows[row.to_u64()].data, move new))
+}
+
+/// Adds a row whose key is not there yet, or may be there more than once.
+priv fn add_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, object: Term) {
+    let key = h.field(object, t.key)
+    if t.kind is .OrderedSet {
+        if locate(world, atoms, mut h, t, key) is .Err(at) { add_row_at(mut h, mut t, object, at) }
+        return
+    }
+    let row = keep_row(mut h, mut t, object)
+    let hash = hash_of(h, key)
+    t.rows[row.to_u64()].hash = hash
+    if t.chains.lookup(hash) is .Some(chain) {
+        t.rows[chain.last.to_u64()].next = row
+        let _ = t.chains.insert(hash, Chain { first: chain.first, last: row })
+    } else { let _ = t.chains.insert(hash, Chain { first: row, last: row }) }
+}
+/// The same for an ordered table, once [[locate]] has found where.
+priv fn add_row_at(mut h: Heap, mut t: Table, object: Term, at: (u64, u64)) {
+    let key = h.field(object, t.key)
+    let row = keep_row(mut h, mut t, object)
+    if t.order.is_empty() { t.order.push([]) }
+    let _ = try t.order[at.0].insert(at.1, InOrder { key: if key.is_small() { key } else { ABSENT }, row })
+    if t.order[at.0].len() > PIECE {
+        // Rows that come in order fill each piece.
+        let half = if at.0 + 1 == t.order.len() && at.1 == PIECE { PIECE } else { PIECE / 2 }
+        let second = t.order[at.0][half..].to_vec()
+        t.order[at.0].truncate(half)
+        let _ = try t.order.insert(at.0 + 1, move second)
+    }
+}
+/// Puts a copy of the object among the rows.
+priv fn keep_row(mut h: Heap, mut t: Table, object: Term) -> u32 {
+    let row = t.free
+    let new = Row { hash: 0, next: NO_ROW, state: .Live, data: h.export(object) }
+    t.count += 1
+    t.words += new.data.size()
+    if row == NO_ROW {
+        row = t.rows.len().to_u32()
+        t.rows.push(move new)
+    } else {
+        t.free = t.rows[row.to_u64()].next
+        t.rows[row.to_u64()] = move new
+        t.lowest = std.num.min(t.lowest, row.to_u64())
+    }
+    row
+}
+
+/// Removes a row. Its key must still be on the heap for an ordered table.
+priv fn remove_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, row: u32, key: Term) {
+    t.count -= 1
+    if !t.fixes.is_empty() && !(t.kind is .OrderedSet) {
+        t.rows[row.to_u64()].state = .Dead
+        t.dead.push(row)
+        return
+    }
+    unlink_row(world, atoms, mut h, mut t, row, key)
+}
+priv fn unlink_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, row: u32, key: Term) {
+    t.words -= t.rows[row.to_u64()].data.size()
+    let next = t.rows[row.to_u64()].next
+    if t.kind is .OrderedSet {
+        if locate(world, atoms, mut h, t, key) is .Ok(at) {
+            let _ = t.order[at.0].try_remove(at.1)
+            if t.order[at.0].is_empty() { let _ = t.order.try_remove(at.0) }
+        }
+    } else if t.chains.lookup(t.rows[row.to_u64()].hash) is .Some(found) {
+        let chain = found
+        let hash = t.rows[row.to_u64()].hash
+        let before = NO_ROW
+        let i = chain.first
+        while i != row && i != NO_ROW {
+            before = i
+            i = t.rows[i.to_u64()].next
+        }
+        if before != NO_ROW { t.rows[before.to_u64()].next = next } else { chain.first = next }
+        if chain.last == row { chain.last = before }
+        if chain.first == NO_ROW { t.chains.remove(hash) } else { let _ = t.chains.insert(hash, chain) }
+    }
+    h.blobs.drop(std.mem.replace(mut t.rows[row.to_u64()].data, Fragment.of(NIL)))
+    t.rows[row.to_u64()].state = .Free
+    t.rows[row.to_u64()].next = t.free
+    t.free = row
+}
+
+/// Gives room back once most rows are unused, so that walking through the table takes no longer than it has to.
+/// The rows get other places.
+priv fn tidy(mut t: Table) {
+    if t.rows.len() < 64 || t.count * 4 > t.rows.len() || !t.fixes.is_empty() { return }
+    let to: Vec<u32> = std.Vec.filled(t.rows.len(), NO_ROW)
+    let rows: Vec<Row> = Vec.with_capacity(t.count)
+    for i in 0..t.rows.len() {
+        if !(t.rows[i].state is .Live) { continue }
+        to[i] = rows.len().to_u32()
+        rows.push(std.mem.replace(mut t.rows[i], Row { hash: 0, next: NO_ROW, state: .Free, data: Fragment.of(NIL) }))
+    }
+    for r in mut rows { if r.next != NO_ROW { r.next = to[r.next.to_u64()] } }
+    t.rows = move rows
+    t.free = NO_ROW
+    t.lowest = 0
+    let chains: Map<u64, Chain> = Map.new()
+    for hash in t.chains.keys_view() {
+        let .Some(c) = t.chains.lookup(hash) else { continue }
+        let _ = chains.insert(hash, Chain { first: to[c.first.to_u64()], last: to[c.last.to_u64()] })
+    }
+    t.chains = move chains
+    for piece in mut t.order { for r in mut piece { r.row = to[r.row.to_u64()] } }
+}
+
+/// Inserts as the kind of table demands.
+priv fn put_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, object: Term) {
+    let key = h.field(object, t.key)
+    match t.kind {
+        .OrderedSet => match locate(world, atoms, mut h, t, key) {
+            .Ok(at) => replace_row(mut h, mut t, t.order[at.0][at.1].row, object)
+            .Err(at) => add_row_at(mut h, mut t, object, at)
+        }
+        .Set => {
+            let row = find_place(world, atoms, mut h, t, key)
+            if row == NO_ROW { add_row(world, atoms, mut h, mut t, object) } else {
+                replace_row(mut h, mut t, row, object)
+                if t.rows[row.to_u64()].state is .Dead {
+                    t.rows[row.to_u64()].state = .Live
+                    t.count += 1
+                }
+            }
+        }
+        .Bag => {
+            for row in find_rows(world, atoms, mut h, t, key) {
+                let there = h.import_copy(t.rows[row.to_u64()].data)
+                if h.equal(there, object, true) { return }
+            }
+            add_row(world, atoms, mut h, mut t, object)
+        }
+        .DuplicateBag => add_row(world, atoms, mut h, mut t, object)
+    }
+}
+
+// ---- the functions
+
+priv fn install_tables(mut vm: Vm) {
+    let m = "ets"
+    vm.act(m, "new", 2, act_ets_new)
+    install_match_specs(mut vm)
+    install_walks(mut vm)
+    vm.native(m, "insert", 2, ets_insert)
+    vm.native(m, "insert_new", 2, ets_insert_new)
+    vm.native(m, "lookup", 2, ets_lookup)
+    vm.native(m, "lookup_element", 3, ets_lookup_element)
+    vm.native(m, "lookup_element", 4, ets_lookup_element)
+    vm.native(m, "member", 2, ets_member)
+    vm.native(m, "take", 2, ets_take)
+    vm.native(m, "delete", 1, ets_delete_table)
+    vm.native(m, "delete", 2, ets_delete)
+    vm.native(m, "delete_object", 2, ets_delete_object)
+    vm.native(m, "update_element", 3, ets_update_element)
+    vm.native(m, "update_element", 4, ets_update_element)
+    vm.native(m, "update_counter", 3, ets_update_counter)
+    vm.native(m, "update_counter", 4, ets_update_counter)
+    vm.native(m, "whereis", 1, ets_whereis)
+}
+
+@derive(Copy, Eq)
+priv enum Doing { Reading, Writing }
+
+/// The number of a table that this process may use so.
+priv fn table_for(mut core: Core, p: Process, t: Term, what: Doing) -> Option<u64> {
+    let .Some(id) = table_named(mut core, p.heap, t)? else { return core.told("id") }
+    if core.tables.recent.0 != id {
+        let .Some(i) = core.tables.places.lookup(id) else { return core.told("id") }
+        core.tables.recent = (id, i)
+    }
+    let table = core.tables.all[core.tables.recent.1]
+    let may = table.owner == p.me || table.access is .Public || table.access is .Protected && what is .Reading
+    if may { .Some(id) } else { core.told("access") }
+}
+/// The number that a table's name or its reference stands for, if there is one.
+priv fn table_named(mut core: Core, h: Heap, t: Term) -> Option<Option<u64>> {
+    if t.as_atom() is .Some(name) { return .Some(core.tables.names.lookup(name)) }
+    if h.as_reference(t) is .Some(id) { return .Some(if core.tables.place(id) is .Some(_) { Option.Some(id) } else { Option.None }) }
+    core.told("type")
+}
+/// Notes why a call fails.
+fn Core.told<T>(mut core: Core, cause: str) -> Option<T> {
+    core.failure.cause = .Some(core.atoms.intern(cause))
+    .None
+}
+
+priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let name = a.a.as_atom()?
+    let t = Table.new()
+    t.name = name
+    t.owner = p.me
+    let spread: Option<bool> = .None
+    for o in p.heap.items(a.b)? {
+        if o.as_atom() is .Some(x) {
+            match x {
+                SET_TYPE => {}
+                ORDERED_SET => {
+                    t.kind = .OrderedSet
+                    t.spread_counters = true
+                }
+                BAG => t.kind = .Bag
+                DUPLICATE_BAG => t.kind = .DuplicateBag
+                PUBLIC => t.access = .Public
+                PROTECTED => {}
+                PRIVATE => t.access = .Private
+                NAMED_TABLE => t.named = true
+                COMPRESSED => t.compressed = true
+                _ => return .None
+            }
+            continue
+        }
+        if !p.heap.is_tuple(o) || p.heap.size(o) < 2 { return .None }
+        let what = p.heap.field(o, 0)
+        if what.is(HEIR) {
+            set_heir(mut core, mut p, cx, mut t, o)?
+            continue
+        }
+        if p.heap.size(o) != 2 { return .None }
+        let value = p.heap.field(o, 1)
+        match core.atoms.name(what.as_atom()?) {
+            "keypos" => {
+                let n = value.as_count()?
+                if n == 0 { return .None }
+                t.key = n - 1
+            }
+            "read_concurrency" => t.frequent_reads = as_truth(value)?
+            "decentralized_counters" => spread = .Some(as_truth(value)?)
+            "write_concurrency" => {
+                if value.is(TRUE) && !(t.kind is .OrderedSet) { t.spread_counters = false } else if !value.is(FALSE) && !value.is(TRUE) {
+                    if core.atoms.name(value.as_atom()?) != "auto" { return .None }
+                    t.spread_counters = true
+                }
+                t.writers = value.as_atom()?
+            }
+            _ => return .None
+        }
+    }
+    if spread is .Some(x) { t.spread_counters = x }
+    // Nobody else reaches a private table, so nothing is laid out for them.
+    if t.access is .Private {
+        t.writers = FALSE
+        t.frequent_reads = false
+    }
+    if t.writers == FALSE { t.spread_counters = false }
+    if t.named && core.tables.names.contains(name) { return core.told("already_exists") }
+    core.unique += 1
+    let id = core.unique
+    if t.named { let _ = core.tables.names.insert(name, id) }
+    let named = t.named
+    t.id = id
+    let _ = core.tables.places.insert(id, core.tables.all.len())
+    core.tables.all.push(move t)
+    p.tables.push(id)
+    .Some(if named { a.a } else { p.heap.raw(KIND_REFERENCE, id) })
+}
+
+/// `{heir, none}`, `{heir, Pid}` or `{heir, Pid, Data}`. One that has ended is none.
+priv fn set_heir(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, mut t: Table, option: Term) -> Option<()> {
+    let n = p.heap.size(option)
+    let who = p.heap.field(option, 1)
+    p.heap.blobs.drop(std.mem.replace(mut t.heir_data, Fragment.of(ABSENT)))
+    t.heir = 0
+    if n == 2 && who.is(NONE) { return .Some(()) }
+    if n > 3 || !p.heap.is_kind(who, KIND_PID) { return .None }
+    let to = p.heap.as_address(who)?
+    if to != p.me && !cx.is_alive(pid_of(to)) { return .Some(()) }
+    t.heir = to
+    if n == 3 { t.heir_data = p.heap.export(p.heap.field(option, 2)) }
+    .Some(())
+}
+
+/// Calls `f` with the table and what else the functions above need.
+priv fn with_table<T>(mut core: Core, id: u64, f: (Atoms, mut Table) -> T) -> Option<T> {
+    let i = core.tables.place(id)?
+    .Some(f(core.atoms, mut core.tables.all[i]))
+}
+
+/// The rows to insert: one, or a list of them.
+priv fn objects_of(h: Heap, t: Term, key: u64) -> Option<Vec<Term>> {
+    let all = if h.is_tuple(t) { [t].to_vec() } else { h.items(t)? }
+    for o in all { if !h.is_tuple(o) || h.size(o) <= key { return .None } }
+    .Some(move all)
+}
+
+priv fn ets_insert(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let all = objects_of(p.heap, a.b, core.tables.get(id)?.key)?
+    with_table(mut core, id) { atoms, mut t => for o in all { put_row(world, atoms, mut p.heap, mut t, o) } }?
+    .Some(truth(true))
+}
+priv fn ets_insert_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let all = objects_of(p.heap, a.b, core.tables.get(id)?.key)?
+    let new = with_table(mut core, id) { atoms, mut t =>
+        let free = true
+        for o in all { if find_row(world, atoms, mut p.heap, t, p.heap.field(o, t.key)) != NO_ROW { free = false } }
+        if free { for o in all { put_row(world, atoms, mut p.heap, mut t, o) } }
+        free
+    }?
+    .Some(truth(new))
+}
+priv fn ets_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Reading)?
+    with_table(mut core, id) { atoms, mut t =>
+        let row = find_row(world, atoms, mut p.heap, t, a.b)
+        if row == NO_ROW { return NIL }
+        let first = p.heap.import_copy(t.rows[row.to_u64()].data)
+        row = find_next(world, atoms, mut p.heap, t, row, a.b)
+        if row == NO_ROW { return p.heap.cons(first, NIL) }
+        let all: Vec<Term> = [first]
+        while row != NO_ROW {
+            all.push(p.heap.import_copy(t.rows[row.to_u64()].data))
+            row = find_next(world, atoms, mut p.heap, t, row, a.b)
+        }
+        p.heap.list(all, NIL)
+    }
+}
+priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Reading)?
+    let n = a.c.as_count()?
+    if n == 0 { return .None }
+    let is_bag = core.tables.get(id)?.kind is .Bag | .DuplicateBag
+    let wrong = false
+    let found = with_table(mut core, id) { atoms, mut t =>
+        let all: Vec<Term> = []
+        let row = find_row(world, atoms, mut p.heap, t, a.b)
+        while row != NO_ROW {
+            let o = p.heap.import_copy(t.rows[row.to_u64()].data)
+            if n > p.heap.size(o) { wrong = true } else { all.push(p.heap.field(o, n - 1)) }
+            row = find_next(world, atoms, mut p.heap, t, row, a.b)
+        }
+        all
+    }?
+    if wrong { return .None }
+    if found.is_empty() { return if is_absent(a.d) { core.told("badkey") } else { .Some(a.d) } }
+    .Some(if is_bag { p.heap.list(found, NIL) } else { found[0] })
+}
+priv fn ets_member(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Reading)?
+    .Some(truth(with_table(mut core, id) { atoms, mut t => find_row(world, atoms, mut p.heap, t, a.b) != NO_ROW }?))
+}
+
+/// Removes the rows with this key, and answers copies of them.
+priv fn take_rows(world: World, mut core: Core, mut p: Process, id: u64, key: Term) -> Option<Vec<Term>> {
+    with_table(mut core, id) { atoms, mut t =>
+        let all: Vec<Term> = []
+        for row in find_rows(world, atoms, mut p.heap, t, key) {
+            all.push(p.heap.import_copy(t.rows[row.to_u64()].data))
+            remove_row(world, atoms, mut p.heap, mut t, row, key)
+        }
+        tidy(mut t)
+        all
+    }
+}
+priv fn ets_take(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let all = take_rows(world, mut core, mut p, id, a.b)?
+    .Some(p.heap.list(all, NIL))
+}
+priv fn ets_delete(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    let _ = take_rows(world, mut core, mut p, id, a.b)?
+    .Some(truth(true))
+}
+priv fn ets_delete_object(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    if !p.heap.is_tuple(a.b) { return .None }
+    let done = with_table(mut core, id) { atoms, mut t =>
+        if p.heap.size(a.b) <= t.key { return false }
+        let key = p.heap.field(a.b, t.key)
+        for row in find_rows(world, atoms, mut p.heap, t, key) {
+            let there = p.heap.import_copy(t.rows[row.to_u64()].data)
+            if p.heap.equal(there, a.b, true) { remove_row(world, atoms, mut p.heap, mut t, row, key) }
+        }
+        tidy(mut t)
+        true
+    }?
+    if done { .Some(truth(true)) } else { .None }
+}
+priv fn ets_delete_table(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    drop_table(mut core, mut p.heap.blobs, id)
+    p.tables.retain() { t => t != id }
+    .Some(truth(true))
+}
+priv fn drop_table(mut core: Core, mut blobs: Blobs, id: u64) {
+    let .Some(i) = core.tables.places.remove(id) else { return }
+    core.tables.recent = (0, 0)
+    if core.tables.all[i].named { let _ = core.tables.names.remove(core.tables.all[i].name) }
+    // The last one takes its place.
+    let last = core.tables.all.len() - 1
+    if i != last {
+        core.tables.all.swap(i, last)
+        let _ = core.tables.places.insert(core.tables.all[i].id, i)
+    }
+    let .Some(t) = core.tables.all.try_pop() else { return }
+    let Table { rows, heir_data, .. } = move t
+    blobs.drop(move heir_data)
+    for r in move rows { blobs.drop(std.mem.replace(mut r.data, Fragment.of(NIL))) }
+}
+
+/// The row to change, or if there is none and a default was given, that with this key.
+priv fn row_to_change(world: World, mut core: Core, mut p: Process, id: u64, key: Term, default: Term) -> Option<Option<Term>> {
+    let at = core.tables.get(id)?.key
+    let there = with_table(mut core, id) { atoms, mut t =>
+        let row = find_row(world, atoms, mut p.heap, t, key)
+        if row == NO_ROW { Option.None } else { Option.Some(p.heap.import_copy(t.rows[row.to_u64()].data)) }
+    }?
+    if there is .Some(_) || is_absent(default) { return .Some(there) }
+    if p.heap.size(default) <= at {
+        let _: Option<Term> = core.told("default")
+        return .None
+    }
+    .Some(.Some(with_field(mut p.heap, default, at, key)))
+}
+priv fn with_field(mut h: Heap, tuple: Term, at: u64, value: Term) -> Term {
+    let n = h.size(tuple)
+    let t = h.begin(KIND_TUPLE, n)
+    for i in 0..n { h.push(if i == at { value } else { h.field(tuple, i) }) }
+    t
+}
+
+/// The place of an element that may be changed, from 0.
+priv fn changeable(mut core: Core, h: Heap, object: Term, key: u64, i: Term) -> Option<u64> {
+    let n = i.as_small()?
+    if n == key.to_i64() + 1 {
+        let _: Option<Term> = core.told("keypos")
+        return .None
+    }
+    if n < 1 || n > h.size(object).to_i64() {
+        let _: Option<Term> = core.told("position")
+        return .None
+    }
+    .Some(n.to_u64() - 1)
+}
+
+priv fn ets_update_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
+    let key = core.tables.get(id)?.key
+    if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return .None }
+    let .Some(object) = row_to_change(world, mut core, mut p, id, a.b, a.d)? else { return .Some(truth(false)) }
+    let old = object
+    let list = if p.heap.is_tuple(a.c) { p.heap.cons(a.c, NIL) } else { a.c }
+    while list.is_cons() {
+        let c = p.heap.head(list)
+        if !p.heap.is_tuple(c) || p.heap.size(c) != 2 { return .None }
+        let at = changeable(mut core, p.heap, old, key, p.heap.field(c, 0))?
+        object = with_field(mut p.heap, object, at, p.heap.field(c, 1))
+        list = p.heap.tail(list)
+    }
+    if !list.is_nil() { return .None }
+    with_table(mut core, id) { atoms, mut t => put_row(world, atoms, mut p.heap, mut t, object) }?
+    .Some(truth(true))
+}
+
+/// The usual case, a small number that stays one, changed where it is. `change` is `N` or `{Position, N}`.
+priv fn count_in_place(world: World, atoms: Atoms, mut h: Heap, mut t: Table, key: Term, change: Term) -> Option<Term> {
+    let at = t.key + 1
+    let step = change
+    if h.is_tuple(change) {
+        if h.size(change) != 2 { return .None }
+        at = h.field(change, 0).as_count()?
+        if at == 0 || at == t.key + 1 { return .None }
+        at -= 1
+        step = h.field(change, 1)
+    }
+    let by = step.as_small()?
+    let row = find_row(world, atoms, mut h, t, key)
+    if row == NO_ROW { return .None }
+    t.rows[row.to_u64()].data.count_in(at, by)
+}
+
+/// The third argument is `N`, `{Position, N}`, `{Position, N, Limit, Instead}` or a list of such tuples.
+priv fn ets_update_counter(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let id = table_for(mut core, p, a.a, .Writing)?
+    if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
+    let key = core.tables.get(id)?.key
+    if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return core.told("table_type") }
+    let quick = with_table(mut core, id) { atoms, mut t => count_in_place(world, atoms, mut p.heap, mut t, a.b, a.c) }?
+    if quick is .Some(_) { return quick }
+    let .Some(object) = row_to_change(world, mut core, mut p, id, a.b, a.d)? else { return core.told("badkey") }
+    let alone = p.heap.is_integer(a.c) || p.heap.is_tuple(a.c)
+    let list = a.c
+    if alone {
+        let one = if p.heap.is_integer(a.c) { p.heap.tuple([count(key + 2), a.c]) } else { a.c }
+        list = p.heap.cons(one, NIL)
+    }
+    let results: Vec<Term> = []
+    while list.is_cons() {
+        let c = p.heap.head(list)
+        if !p.heap.is_tuple(c) || p.heap.size(c) != 2 && p.heap.size(c) != 4 { return .None }
+        if p.heap.size(c) == 4 && !(p.heap.is_integer(p.heap.field(c, 2)) && p.heap.is_integer(p.heap.field(c, 3))) { return .None }
+        let step = p.heap.field(c, 1)
+        if !p.heap.field(c, 0).is_small() || !p.heap.is_integer(step) { return .None }
+        let at = changeable(mut core, p.heap, object, key, p.heap.field(c, 0))?
+        let old = p.heap.field(object, at)
+        if !p.heap.is_integer(old) { return .None }
+        let .Ok(new) = arithmetic(mut p.heap, .Add, old, step) else { return .None }
+        if p.heap.size(c) == 4 {
+            let limit = p.heap.field(c, 2)
+            let down = p.heap.compare_numbers(step, count(0)) is .Less
+            let order = p.heap.compare_numbers(new, limit)
+            if down && order is .Less || !down && order is .Greater { new = p.heap.field(c, 3) }
+        }
+        object = with_field(mut p.heap, object, at, new)
+        results.push(new)
+        list = p.heap.tail(list)
+    }
+    if !list.is_nil() { return .None }
+    with_table(mut core, id) { atoms, mut t => put_row(world, atoms, mut p.heap, mut t, object) }?
+    .Some(if alone { results[0] } else { p.heap.list(results, NIL) })
+}
+
+priv fn ets_whereis(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = a.a.as_atom()?
+    let .Some(i) = table_named(mut core, p.heap, a.a)? else { return .Some(atom(UNDEFINED)) }
+    .Some(p.heap.raw(KIND_REFERENCE, i))
+}
+
+/// Gives a table away, with a word to the new owner unless `data` is [[ABSENT]].
+priv fn move_table(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64, to: u64, data: Term) {
+    let .Some(i) = core.tables.place(id) else { return }
+    core.tables.all[i].owner = to
+    core.tables.moving.push((to, id))
+    let message = Fragment.of(ABSENT)
+    if data.word != ABSENT.word {
+        let who = if core.tables.all[i].named { atom(core.tables.all[i].name) } else { p.heap.raw(KIND_REFERENCE, id) }
+        let me = p.heap.address(p.me)
+        let m = p.heap.tuple([atom(core.atoms.intern("ETS-TRANSFER")), who, me, data])
+        message = p.heap.export(m)
+    }
+    signal(mut p.heap.blobs, mut cx, to, .Inherit { table: id, message: move message })
+}
+
+/// The table has arrived.
+priv fn table_moved(mut core: Core, mut p: Process, id: u64) {
+    core.tables.moving.retain() { x => x.0 != p.me || x.1 != id }
+    p.tables.push(id)
+}
+
+/// The owner of some tables ends. Each goes to its heir, or goes. What it had fixed no longer is.
+priv fn abandon_tables(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    let mine = p.tables.clone()
+    for x in core.tables.moving { if x.0 == p.me { mine.push(x.1) } }
+    core.tables.moving.retain() { x => x.0 != p.me }
+    for id in mine {
+        if id & FIXED != 0 {
+            let _ = with_table(mut core, id & ~FIXED) { atoms, mut t => unfix(world, atoms, mut p.heap, mut t, p.me, true) }
+            continue
+        }
+        let .Some(t) = core.tables.get(id) else { continue }
+        if t.owner != p.me { continue }
+        let heir = t.heir
+        if heir == 0 || heir == p.me || !cx.is_alive(pid_of(heir)) {
+            drop_table(mut core, mut p.heap.blobs, id)
+            continue
+        }
+        let data = if t.heir_data.root.word == ABSENT.word { ABSENT } else { p.heap.import_copy(t.heir_data) }
+        move_table(mut core, mut p, mut cx, id, heir, data)
+    }
+}

@@ -1,0 +1,123 @@
+namespace vm
+
+/// The number that [[mixed]] makes this of.
+@overflow(wrap)
+priv fn unmixed(x: u64) -> u64 {
+    // The inverse of the factor, by Newton's method.
+    let inverse: u64 = 0xd6e8_feb8_6659_fd93
+    for _ in 0..6 { inverse *= 2 - 0xd6e8_feb8_6659_fd93 * inverse }
+    let y = (x ^ x >> 32) * inverse
+    y = (y ^ y >> 32) * inverse
+    y ^ y >> 32
+}
+
+/// Small integers whose hash is this one.
+priv fn with_hash(hash: u64) -> Vec<Term> {
+    let found: Vec<Term> = []
+    for low in 0..256u64 {
+        let word = unmixed(hash << 8 | low)
+        if word & 15 == TAG_SMALL { found.push(Term { word }) }
+    }
+    found
+}
+
+/// Checks that the map has exactly these entries, and the shape it always has with these keys.
+priv fn check_map(vm: Vm, mut h: Heap, m: Term, model: [Entry], mut seed: u64) {
+    assert h.map_size(m) == model.len()
+    assert h.is_tree(m) == (model.len() > FLAT_MOST)
+    let all = h.entries(m)
+    assert all.len() == model.len()
+    for e in model {
+        assert map_get(vm.world, vm.core, h, m, e.key) is .Some(v) && v.word == e.value.word
+        // An equal key from elsewhere finds the same.
+        let copy = h.import_copy(h.export_flat(e.key))
+        assert map_get(vm.world, vm.core, h, m, copy) is .Some(v) && v.word == e.value.word
+    }
+    let shuffled = model.to_vec()
+    for i in 1..shuffled.len() { shuffled.swap(i, next(mut seed) % (i + 1)) }
+    let unique = true
+    let other = map_of(vm.world, vm.core, mut h, shuffled, mut unique)
+    assert unique
+    assert h.equal(m, other, true) && h.equal(m, other, false)
+    assert compare(vm.world, vm.core.atoms, h, m, other, true) is .Equal
+    assert term_hash(h, m) == term_hash(h, other)
+    let first = h.export_flat(m)
+    assert first == h.export_flat(other)
+    let sorted = sorted_entries(vm.world, vm.core.atoms, h, m, 0)
+    for i in 1..sorted.len() { assert compare(vm.world, vm.core.atoms, h, sorted[i - 1].key, sorted[i].key, true) is .Less }
+    if !h.is_tree(m) { return }
+    // In portions, each from where the last one ended.
+    let least: u64 = 0
+    let i: u64 = 0
+    let more = true
+    while more {
+        let some: Vec<Entry> = []
+        more = !gather(h, h.field(m, 1), FIRST_SHIFT, least, 1 + next(mut seed) % 9, mut some)
+        for e in some {
+            assert e.key.word == all[i].key.word && e.value.word == all[i].value.word
+            i += 1
+        }
+        if more { least = term_hash(h, some[some.len() - 1].key) + 1 }
+    }
+    assert i == all.len()
+}
+
+test "a map has what was put and not removed, whichever way it got there" {
+    let seed: u64 = 11
+    assert unmixed(mixed(12_345)) == 12_345
+    for round in 0..24u64 {
+        let vm = Vm.new()
+        let h = Heap.new()
+        let keys: Vec<Term> = []
+        // Some that no level of the tree can tell apart, and some that only the last levels can.
+        let hash = next(mut seed) >> 8
+        for t in with_hash(hash) { keys.push(t) }
+        for t in with_hash(hash ^ 1 + round % 7) { keys.push(t) }
+        for t in with_hash(hash ^ 0x100) { keys.push(t) }
+        assert keys.len() > 20
+        for k in keys { assert term_hash(h, k) >> 12 == hash >> 12 }
+        for i in 0..60u64 {
+            keys.push(match i % 6 {
+                0 => count(i)
+                1 => atom(i.to_u32())
+                2 => h.float(i.to_f64())
+                3 => h.tuple([keys[next(mut seed) % keys.len()], count(i)])
+                4 => h.binary(std.bytes.of_str("a key that is longer than a word $i"))
+                _ => h.cons(count(i), NIL)
+            })
+        }
+        let unique = true
+        let m = map_of(vm.world, vm.core, mut h, [], mut unique)
+        let model: Vec<Entry> = []
+        // Grows and shrinks, so that it is flat and a tree in turns.
+        for step in 0..600u64 {
+            let key = keys[next(mut seed) % keys.len()]
+            let at: Option<u64> = .None
+            for i in 0..model.len() { if h.equal(model[i].key, key, true) { at = .Some(i) } }
+            if next(mut seed) % 100 < (if step / 150 % 2 == 0 { 85 } else { 15 }) {
+                let value = count(next(mut seed) % 5)
+                m = map_put(vm.world, vm.core, mut h, m, key, value)
+                if at is .Some(i) { model[i].value = value } else { model.push(Entry { key, value }) }
+            } else {
+                m = map_remove(vm.world, vm.core, mut h, m, key)
+                if at is .Some(i) { let _ = model.try_remove(i) }
+            }
+            if step % 20 == 19 { check_map(vm, mut h, m, model, mut seed) } else { assert h.map_size(m) == model.len() }
+        }
+        // Of two, the second one counts.
+        let (some, others) = (Vec.with_capacity<Entry>(100), Vec.with_capacity<Entry>(100))
+        for i in 0..keys.len() {
+            if i % 97 < 1 + 4 * round { some.push(Entry { key: keys[i], value: count(1) }) }
+            if i % 3 == 0 { others.push(Entry { key: keys[i], value: count(2) }) }
+        }
+        let a = map_of(vm.world, vm.core, mut h, some.clone(), mut unique)
+        let b = map_of(vm.world, vm.core, mut h, others.clone(), mut unique)
+        for turned in [false, true] {
+            let (x, y) = if turned { (b, a) } else { (a, b) }
+            let both = if turned { some.clone() } else { others.clone() }
+            for e in if turned { others.clone() } else { some.clone() } { if map_get(vm.world, vm.core, h, y, e.key) is .None { both.push(e) } }
+            let merged = map_merge(vm.world, vm.core, mut h, x, y)
+            check_map(vm, mut h, merged, both, mut seed)
+        }
+    }
+}

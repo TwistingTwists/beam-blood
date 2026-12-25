@@ -1,0 +1,324 @@
+/// One Erlang process: plain data between its turns. A scheduler that has its turn needs nothing else of it, so a
+/// process can continue on another core.
+namespace vm
+
+pub struct Process {
+    priv heap: Heap,
+    /// Grows upwards. A frame is where to return to, and then the Y registers, the first of them on top.
+    priv stack: Vec<u64>,
+    /// The next instruction.
+    priv pc: u32,
+    /// Where to return to, while that is not in a frame. Otherwise 0.
+    priv cp: u32,
+    /// The X registers that matter, between turns.
+    priv saved: Vec<u64>,
+    /// Collect when the heap has grown to this many words. 0 asks for everything to be collected.
+    priv limit: u64,
+    /// How many words more than there were after the last collection that is.
+    priv room: u64,
+    /// Collect everything, not only what is new, when this many words have survived.
+    priv full: u64,
+    /// Keys and values by turns.
+    priv dictionary: Vec<Term>,
+
+    /// Messages that arrived and were not taken yet: those from `first` on.
+    priv inbox: Vec<Term>,
+    priv first: u64,
+    /// How many of them are urgent. Those come before all others.
+    priv urgent: u64,
+    /// Which of them `receive` looks at next.
+    priv look: u64,
+    /// How many messages were dropped from the front of `inbox` so far. With this a [[Marker]] keeps its meaning.
+    priv dropped: u64,
+    priv markers: Vec<Marker>,
+    /// When the `receive` in progress gives up.
+    priv due: Option<i64>,
+    /// When the next [[Message.Alarm]] comes.
+    priv alarm: i64,
+
+    /// Its own address, known from its first turn on.
+    priv me: u64,
+    /// The name it has given itself, unless somebody else has taken it away: see [[own_name]].
+    priv name: u32,
+    priv parent: u64,
+    priv leader: u64,
+    /// The function it started with, as [[export_key]] writes it.
+    priv initial: u64,
+    priv links: Links,
+    priv watching: Vec<Watch>,
+    priv watched: Vec<Watcher>,
+    priv aliases: Vec<Alias>,
+    /// Those it has suspended, and those that have suspended it.
+    priv holds: Vec<Hold>,
+    /// Other terms it needs, as pairs of a number and the term: the tag of a monitor by its reference, and an
+    /// answer by 0.
+    priv kept: Vec<Term>,
+    /// The tables it owns.
+    priv tables: Vec<u64>,
+    /// The number of the question whose answer it waits for, or 0.
+    priv asking: u64,
+
+    priv traps_exits: bool,
+    priv priority: u32,
+    /// Flags other than their defaults.
+    priv settings: Vec<Setting>,
+    /// It has to end, and why.
+    priv doom: Option<Term>,
+    /// It ends because of an exception.
+    priv crashed: bool,
+    /// The function that was called needs more time. The call starts over at the next signal.
+    priv pause: bool,
+    /// It needs no signal for that, only another turn.
+    priv again: bool,
+    /// The search of `re:run/3` that goes on then.
+    priv searches: Vec<Matching>,
+    /// A function of a native library that goes on in the next turn: its address and how many arguments it takes. Otherwise 0.
+    priv later: (u64, u64),
+    /// Whether its last turn ended because it waits.
+    priv waits: bool,
+    /// Whether the host gets what the first function returns.
+    priv report: bool,
+    pub collections: u64,
+    priv reductions: u64,
+}
+
+/// A value of `process_flag/2` that is not the default.
+@derive(Copy)
+priv struct Setting { name: u32, value: u64 }
+
+/// Messages before this place arrived before the reference was made, so none of them can contain it.
+@derive(Copy)
+priv struct Marker { reference: u64, at: u64 }
+
+/// An exception on its way to a handler.
+@derive(Copy)
+priv struct Failure {
+    class: u32,
+    reason: Term,
+    /// The call that failed, if it has no frame: a tuple as in a stack trace. Otherwise `[]`.
+    top: Term,
+    /// A stack trace the program brought itself.
+    trace: Option<Term>,
+    /// The program raised this itself, so the call that did it is not part of the story.
+    own: bool,
+    /// The arguments `error/2` gives for the function that raises.
+    arguments: Option<Term>,
+    /// The `error_info` that `error/3` was given.
+    about: Option<Term>,
+    /// What a built-in adds to its `error_info`.
+    cause: Option<u32>,
+    /// Not a failure: the built-in leaves its arguments to this export.
+    go: Option<Export>,
+    /// The instruction that failed.
+    from: u32,
+}
+
+priv const NO_FAILURE: Failure = Failure { class: ERROR, reason: Term { word: 113 }, top: NIL, trace: .None, own: false, arguments: .None, about: .None, cause: .None, go: .None, from: 0 }
+
+/// A process that starts at `pc`, in memory that an earlier one may have used.
+priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
+    let heap = Heap.new()
+    let stack: Vec<u64> = []
+    let saved: Vec<u64> = []
+    if core.spares.try_pop() is .Some(s) {
+        let Spare { heap: h, stack: s, saved: x } = move s
+        heap.own.words = move h
+        stack = move s
+        saved = move x
+    }
+    core.processes += 1
+    Process {
+        heap: move heap, stack: move stack, pc, cp: FINISH, saved: move saved, limit: std.num.min(world.first_heap, SMALL_HEAP), room: SMALL_HEAP, full: 4 * world.first_heap, dictionary: [],
+        inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
+        me: 0, name: NO_NAME, parent: 0, leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], aliases: [], holds: [], kept: [], asking: 0,
+        traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), waits: false,
+        report: false, collections: 0, reductions: 0,
+    }
+}
+
+/// Words a new process may use before its first collection. Each one after that may double this, up to
+/// [[World.first_heap]]: most processes are small and there may be many.
+priv const SMALL_HEAP: u64 = 512
+
+/// The memory of a process that has ended, for the next one.
+priv struct Spare { heap: Vec<u64>, stack: Vec<u64>, saved: Vec<u64> }
+
+/// Keeps the memory of an ended process if it is not much.
+priv fn process_end(mut core: Core, move p: Process) {
+    core.processes -= 1
+    for i in p.heap.own.held { core.blobs.release(i) }
+    if core.spares.len() >= 256 || p.heap.own.words.cap() > 1024 || p.stack.cap() > 256 { return }
+    let Process { heap, stack, saved, .. } = move p
+    let Heap { own, .. } = move heap
+    let Area { words, .. } = move own
+    let s = Spare { heap: move words, stack: move stack, saved: move saved }
+    s.heap.clear()
+    s.stack.clear()
+    s.saved.clear()
+    core.spares.push(move s)
+}
+
+/// Words the process holds.
+pub fn Process.memory(p: Process) -> u64 { p.heap.used() + p.stack.len() }
+
+/// Messages that wait to be received.
+fn Process.waiting(p: Process) -> u64 { p.inbox.len() - p.first }
+
+/// Takes the message `receive` has looked at out of the inbox.
+@inline
+fn Process.take(mut p: Process) {
+    if p.look < p.first + p.urgent { p.urgent -= 1 }
+    if p.look == p.first { p.first += 1 } else if p.look < p.inbox.len() {
+        // Those that were skipped move up, which keeps their order. They are the ones that were looked at just now.
+        let i = p.look
+        while i > p.first {
+            p.inbox[i] = p.inbox[i - 1]
+            i -= 1
+        }
+        p.first += 1
+    }
+    if p.first == p.inbox.len() {
+        p.dropped += p.first
+        p.inbox.clear()
+        p.first = 0
+    } else if p.first >= 64 && 2 * p.first >= p.inbox.len() {
+        let n = p.inbox.len() - p.first
+        p.inbox.copy_within(0, p.first, n)
+        p.inbox.truncate(n)
+        p.dropped += p.first
+        p.first = 0
+    }
+    p.look = p.first
+}
+
+/// Adds a message in front of all that are not urgent.
+fn Process.add_urgent(mut p: Process, t: Term) {
+    if p.first == 0 {
+        // Makes places in front, and more of them if there is more to move.
+        let n = p.inbox.len()
+        let places = 8 + n / 2
+        for _ in 0..places { p.inbox.push(NIL) }
+        p.inbox.copy_within(places, 0, n)
+        p.first = places
+        p.look += places
+    }
+    for i in p.first..p.first + p.urgent { p.inbox[i - 1] = p.inbox[i] }
+    p.first -= 1
+    let at = p.first + p.urgent
+    p.inbox[at] = t
+    p.urgent += 1
+    // A `receive` that has passed this place has to look at it. What it knew of the others no longer holds.
+    p.look = std.num.min(p.look - 1, at)
+    p.markers.clear()
+}
+
+/// Whether another process has suspended this one.
+@inline
+fn Process.is_held(p: Process) -> bool { !p.holds.is_empty() && p.held_by_somebody() }
+fn Process.held_by_somebody(p: Process) -> bool {
+    for h in p.holds { if !h.mine { return true } }
+    false
+}
+
+/// Starts looking at the first message, or at the first that can contain the reference in `r`.
+fn Process.look_from(mut p: Process, r: Term) {
+    let .Some(reference) = p.heap.as_reference(r) else { return }
+    if p.look != p.first { return }
+    for m in p.markers { if m.reference == reference && m.at > p.dropped { p.look = std.num.max(p.first, std.num.min(m.at - p.dropped, p.inbox.len())) } }
+}
+
+/// Keeps a term where collections find it.
+fn Process.keep(mut p: Process, number: u64, t: Term) {
+    p.kept.push(count(number))
+    p.kept.push(t)
+}
+
+fn Process.keeps(p: Process, number: u64) -> bool {
+    let i: u64 = 0
+    while i < p.kept.len() {
+        if p.kept[i].word == count(number).word { return true }
+        i += 2
+    }
+    false
+}
+
+/// A term that was kept, and stays so.
+fn Process.recall(p: Process, number: u64) -> Option<Term> {
+    let i: u64 = 0
+    while i < p.kept.len() {
+        if p.kept[i].word == count(number).word { return .Some(p.kept[i + 1]) }
+        i += 2
+    }
+    .None
+}
+
+/// Takes a term that was kept.
+fn Process.forget(mut p: Process, number: u64) -> Option<Term> {
+    let i: u64 = 0
+    while i < p.kept.len() {
+        if p.kept[i].word == count(number).word {
+            let t = p.kept[i + 1]
+            let last = p.kept.len() - 2
+            p.kept[i] = p.kept[last]
+            p.kept[i + 1] = p.kept[last + 1]
+            p.kept.truncate(last)
+            return .Some(t)
+        }
+        i += 2
+    }
+    .None
+}
+
+fn Process.setting(p: Process, name: u32, default: u64) -> u64 {
+    for s in p.settings { if s.name == name { return s.value } }
+    default
+}
+
+fn Process.set(mut p: Process, name: u32, value: u64) {
+    for i in 0..p.settings.len() {
+        if p.settings[i].name == name {
+            p.settings[i].value = value
+            return
+        }
+    }
+    p.settings.push(Setting { name, value })
+}
+
+/// Makes a built-in function fail with an error other than `badarg`.
+fn Core.fail(mut core: Core, reason: Term) -> Option<Term> {
+    core.failure.reason = reason
+    .None
+}
+
+fn Core.fail_with(mut core: Core, class: u32, reason: Term) -> Option<Term> {
+    core.failure.class = class
+    core.failure.reason = reason
+    core.failure.own = true
+    .None
+}
+
+/// The result of an arithmetic function, or its failure.
+fn Core.checked(mut core: Core, r: Result<Term, Trouble>) -> Option<Term> {
+    match r {
+        .Ok(t) => .Some(t)
+        .Err(.Badarith) => core.fail(atom(BADARITH))
+        .Err(.SystemLimit) => core.fail(atom(SYSTEM_LIMIT))
+    }
+}
+
+/// A process about to call `module:function` with these arguments. Its result goes to the host, as a
+/// [[Message.Result]].
+pub fn Vm.start(mut vm: Vm, module: str, function: str, arguments: [Fragment]) -> Process {
+    let m = vm.core.atoms.intern(module)
+    let f = vm.core.atoms.intern(function)
+    // `apply` finds the function, and loads the module first if it must.
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let items: Vec<Term> = []
+    for a in arguments { items.push(p.heap.import_copy(a)) }
+    let list = p.heap.list(items, NIL)
+    p.saved = [atom(m).word, atom(f).word, list.word]
+    p.initial = export_key(m, f, arguments.len().to_u32())
+    p.report = true
+    p.leader = vm.core.console
+    move p
+}

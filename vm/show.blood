@@ -1,0 +1,219 @@
+/// Terms as text, as the BEAM itself writes them.
+namespace vm
+
+/// Something still to be written.
+priv enum Piece { Value(Term), Text(str), Rest(Term) }
+
+/// A message or a reason as text.
+pub fn Vm.text(vm: Vm, f: Fragment) -> Vec<u8> {
+    let h = Heap { literals: vm.core.literals.clone(), ..Heap.new() }
+    let t = h.import_copy(f)
+    show(vm.world, vm.core, h, t, false)
+}
+
+/// `display` is for `erlang:display/1`, which writes floats with six decimals. Otherwise they are written in full.
+priv fn show(world: World, core: Core, h: Heap, t: Term, display: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let todo: Vec<Piece> = [.Value(t)]
+    while todo.try_pop() is .Some(piece) {
+        match move piece {
+            .Text(s) => out.push_bytes(std.bytes.of_str(s))
+            .Value(t) => if display && h.is_float(t) { out.push_bytes(scientific(h.float_value(t), 6)) } else { show_one(world, core, h, t, mut out, mut todo) }
+            .Rest(t) => {
+                if t.is_cons() {
+                    out.push(44)
+                    todo.push(.Rest(h.tail(t)))
+                    todo.push(.Value(h.head(t)))
+                } else if t.is_nil() { out.push(93) } else {
+                    out.push(124)
+                    todo.push(.Text("]"))
+                    todo.push(.Value(t))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn show_one(world: World, core: Core, h: Heap, t: Term, mut out: Vec<u8>, mut todo: Vec<Piece>) {
+    if t.is_small() || h.is_big(t) {
+        out.push_bytes(h.big_value(t).to_digits(10))
+        return
+    }
+    if t.is_atom() {
+        show_atom(core.atoms.name((t.word >> 4).to_u32()), mut out)
+        return
+    }
+    if t.is_nil() {
+        out.push_bytes(b"[]")
+        return
+    }
+    if t.is_cons() {
+        if as_text(h, t) is .Some(text) {
+            out.push_bytes(text)
+            return
+        }
+        out.push(91)
+        todo.push(.Rest(h.tail(t)))
+        todo.push(.Value(h.head(t)))
+        return
+    }
+    if !t.is_boxed() {
+        out.push_bytes(b"?")
+        return
+    }
+    match h.kind(t) {
+        KIND_FLOAT => out.push_bytes(shortest(h.float_value(t)))
+        KIND_TUPLE => {
+            out.push(123)
+            todo.push(.Text("}"))
+            let i = h.size(t)
+            while i > 0 {
+                i -= 1
+                todo.push(.Value(h.field(t, i)))
+                if i > 0 { todo.push(.Text(",")) }
+            }
+        }
+        KIND_MAP => {
+            out.push_bytes(b"#{")
+            todo.push(.Text("}"))
+            let all = h.entries(t)
+            let i = all.len()
+            while i > 0 {
+                i -= 1
+                todo.push(.Value(all[i].value))
+                todo.push(.Text("=>"))
+                todo.push(.Value(all[i].key))
+                if i > 0 { todo.push(.Text(",")) }
+            }
+        }
+        KIND_BITS => show_bits(h, h.span(t), mut out)
+        KIND_FUN | KIND_EXPORT => out.push_bytes(fun_text(world, core, h, t))
+        KIND_PID | KIND_PORT => out.push_bytes(address_text(core, h, t))
+        KIND_REFERENCE => out.push_bytes(reference_text(core, h, t))
+        _ => out.push_bytes(b"?")
+    }
+}
+
+/// The text of a list that is nothing but printable characters of Latin-1, quoted. The BEAM writes them as they
+/// are, one byte each, and escapes only the quote and the end of a line.
+priv fn as_text(h: Heap, list: Term) -> Option<Vec<u8>> {
+    let text: Vec<u8> = [34]
+    let t = list
+    while t.is_cons() {
+        let c = h.head(t).as_count()?
+        if c > 255 || !(is_printable(c) || c >= 160 || c == 9 || c == 10 || c == 13) { return .None }
+        if c == 34 { text.push(92) }
+        if c == 10 { text.push_bytes(b"\\n") } else { text.push(c.to_u8()) }
+        t = h.tail(t)
+    }
+    text.push(34)
+    if t.is_nil() { .Some(move text) } else { .None }
+}
+
+priv fn is_printable(c: u64) -> bool { c >= 32 && c < 127 }
+
+priv fn show_atom(name: str, mut out: Vec<u8>) {
+    let bytes = std.bytes.of_str(name)
+    let codes: Vec<u64> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at].to_u64()
+        let more: u64 = if c < 0x80 { 0 } else if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+        let code = if more == 0 { c } else { c & (0x3f >> more) }
+        for i in 0..more { code = code << 6 | bytes[at + 1 + i].to_u64() & 0x3f }
+        codes.push(code)
+        at += more + 1
+    }
+    let plain = codes.len() > 0 && is_lower(codes[0])
+    for c in codes { if !(is_lower(c) || is_upper(c) || c >= 48 && c <= 57 || c == 95) { plain = false } }
+    if plain {
+        out.push_bytes(bytes)
+        return
+    }
+    out.push(39)
+    for c in codes {
+        match c {
+            8 => out.push_bytes(b"\\b"), 9 => out.push_bytes(b"\\t"), 10 => out.push_bytes(b"\\n"), 11 => out.push_bytes(b"\\v"), 12 => out.push_bytes(b"\\f"), 13 => out.push_bytes(b"\\r")
+            39 | 92 => {
+                out.push(92)
+                out.push(c.to_u8())
+            }
+            _ => if c < 32 || c >= 128 && c < 160 {
+                out.push(92)
+                for i in 0..3u64 { out.push((48 + (c >> (6 - 3 * i) & 7)).to_u8()) }
+            } else { push_character(mut out, c) }
+        }
+    }
+    out.push(39)
+}
+
+/// Letters of Latin-1. The names of atoms know no others.
+priv fn is_lower(c: u64) -> bool { c >= 97 && c <= 122 || c >= 0xdf && c <= 0xff && c != 0xf7 }
+priv fn is_upper(c: u64) -> bool { c >= 65 && c <= 90 || c >= 0xc0 && c <= 0xde && c != 0xd7 }
+
+priv fn show_bits(h: Heap, s: Span, mut out: Vec<u8>) {
+    out.push_bytes(b"<<")
+    let bytes = h.span_bytes(s)
+    let text = s.bits % 8 == 0 && bytes.len() > 0
+    for c in bytes { if !is_printable(c.to_u64()) { text = false } }
+    if text {
+        out.push(34)
+        for c in bytes {
+            if c == 34 { out.push(92) }
+            out.push(c)
+        }
+        out.push(34)
+    } else {
+        for i in 0..bytes.len() {
+            if i > 0 { out.push(44) }
+            let left = s.bits - 8 * i
+            if left >= 8 { out.push_bytes(Big.from_u64(bytes[i].to_u64()).to_digits(10)) } else {
+                out.push_bytes(Big.from_u64(bytes[i].to_u64() >> (8 - left)).to_digits(10))
+                out.push(58)
+                out.push_bytes(Big.from_u64(left).to_digits(10))
+            }
+        }
+    }
+    out.push_bytes(b">>")
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// How the text of a term of a node starts: 0 is this one. The BEAM numbers the others by a table of its own. Here it
+/// is the number of the atom that is the name.
+priv fn channel(core: Core, h: Heap, t: Term, own: u64) -> u64 { if h.size(t) <= own || h.word(t, 2) == core.atoms.node.to_u64() { 0 } else { h.word(t, 2) } }
+
+priv fn pid_text(address: u64) -> Vec<u8> { text_bytes("<0.${address.wrapping_sub(1) & 0x7fff_ffff}.${(address >> 32) - 1}>") }
+
+/// A pid or a port.
+priv fn address_text(core: Core, h: Heap, t: Term) -> Vec<u8> {
+    let n = address_number(h, t)
+    if h.is_kind(t, KIND_PORT) { text_bytes("#Port<${channel(core, h, t, 1)}.$n>") } else { text_bytes("<${channel(core, h, t, 1)}.${n & 0xffff_ffff}.${n >> 32}>") }
+}
+
+priv fn reference_text(core: Core, h: Heap, t: Term) -> Vec<u8> {
+    let text = text_bytes("#Ref<${channel(core, h, t, 2)}")
+    let all = reference_numbers(h, t)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        text.push_bytes(text_bytes(".${all[i]}"))
+    }
+    text.push(62)
+    text
+}
+
+priv fn fun_text(world: World, core: Core, h: Heap, f: Term) -> Vec<u8> {
+    if h.is_kind(f, KIND_EXPORT) {
+        let e = world.named_by(h, f)
+        let out: Vec<u8> = text_bytes("fun ")
+        show_atom(core.atoms.name(e.module), mut out)
+        out.push(58)
+        show_atom(core.atoms.name(e.function), mut out)
+        out.push_bytes(text_bytes("/${e.arity}"))
+        return out
+    }
+    let l = identity(world, h, f)
+    text_bytes("#Fun<${core.atoms.name(l.module)}.${l.old_index.small_value()}.${l.uniq.small_value()}>")
+}

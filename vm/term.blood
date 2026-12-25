@@ -1,0 +1,739 @@
+/// Every value a program can hold, and the memory it lives in.
+///
+/// A [[Term]] is one tagged word. Small integers, atoms and `[]` are in the word; the rest is an offset
+/// into an [[Area]]. A process has two of them: its own, which it collects, and the literals of all
+/// loaded modules, which nobody does. One bit of the word says which.
+///
+/// Offsets instead of addresses cost a bounds check for each read. For that this package needs no
+/// `Unsafe`, a wrong word cannot reach memory outside the area, and an area can grow at any time
+/// without a collection, because nothing points into it from outside.
+namespace vm
+
+priv const TAG_SMALL: u64 = 0
+priv const TAG_ATOM: u64 = 1
+priv const TAG_NIL: u64 = 2
+/// Offset of two words: head, tail.
+priv const TAG_CONS: u64 = 3
+/// Offset of a header and its body.
+priv const TAG_BOXED: u64 = 4
+/// A place in the code, on the stack only: where to return to, or where an exception goes.
+priv const TAG_RETURN: u64 = 5
+priv const TAG_CATCH: u64 = 6
+/// Left behind by [[Heap.collect]] where an object used to be. In a register it is no value at all.
+priv const TAG_MOVED: u64 = 14
+/// First word of a boxed object: kind in bits 4 to 7, body length in words above.
+priv const TAG_HEADER: u64 = 15
+/// Set in a pointer to the literals.
+priv const LITERAL: u64 = 8
+
+// Kinds whose body is terms. Plain numbers in it are written as small integers, so that a collection
+// needs to know nothing about them.
+priv const KIND_TUPLE: u64 = 0
+/// The keys, a tuple in ascending order, and then the values.
+priv const KIND_MAP: u64 = 1
+/// Which lambda, and then what it captured.
+priv const KIND_FUN: u64 = 2
+/// A [[KIND_CHUNK]], the first bit and the number of bits.
+priv const KIND_BITS: u64 = 3
+/// A match in progress: the chunk, the next bit, the end and where it started.
+priv const KIND_MATCH: u64 = 4
+// Kinds whose body is raw words, from here on.
+priv const KIND_RAW: u64 = 8
+/// The address of a process. Of another node: its number and serial in one word, the node and its creation.
+priv const KIND_PID: u64 = 8
+/// An integer that needs more than 60 bits, least significant word first.
+priv const KIND_POSITIVE: u64 = 9
+priv const KIND_NEGATIVE: u64 = 10
+priv const KIND_FLOAT: u64 = 11
+/// `fun m:f/a`: its key as [[export_key]] makes it, and where it was in the export table when the fun was made,
+/// from 1 on. 0 if nobody had named it before.
+priv const KIND_EXPORT: u64 = 12
+/// Its number, and if it is also an alias the process behind it, or if it leads to a resource [[OUTSIDE]] and where that is. Of another node: how many numbers of 32 bits there
+/// are, the node, its creation and the numbers, two to a word.
+priv const KIND_REFERENCE: u64 = 13
+/// Bytes: where they start, how many are in use, and how many are set aside for appending. If the first word has
+/// [[OUTSIDE]] set they are in [[Blobs]], and the other two words mean nothing.
+priv const KIND_CHUNK: u64 = 14
+/// As [[KIND_PID]].
+priv const KIND_PORT: u64 = 15
+
+@derive(Copy, Eq, Hash)
+pub struct Term { priv word: u64 }
+
+/// Terms, the bytes of short binaries, and which long ones they lead to.
+pub struct Area {
+    priv words: Vec<u64>,
+    priv bytes: Vec<u8>,
+    /// Numbers of [[Blobs]]: one entry for each chunk here that leads to one.
+    priv held: Vec<u32>,
+}
+
+pub fn Area.new() -> Area { Area { words: [], bytes: [], held: [] } }
+
+/// Where an area ends at some time.
+@derive(Copy)
+priv struct Mark { words: u64, bytes: u64, held: u64 }
+
+priv const EMPTY: Mark = Mark { words: 0, bytes: 0, held: 0 }
+
+pub struct Heap {
+    priv own: Area,
+    /// Up to here is what has survived a collection.
+    priv old: Mark,
+    /// Bytes of the long binaries it has got since then.
+    priv fresh: u64,
+    /// The literals of all modules, and the long binaries. They belong to the [[Vm]], which puts them here for as long
+    /// as the process runs. So a turn costs one exchange of pointers, a literal is never copied and a long binary is not
+    /// either.
+    priv literals: Literals,
+    priv blobs: Blobs,
+}
+
+/// Terms that every process can read and nobody collects.
+pub struct Literals { priv words: Vec<u64>, priv bytes: Vec<u8> }
+
+fn Literals.new() -> Literals { Literals { words: [], bytes: [] } }
+
+pub fn Heap.new() -> Heap { Heap { own: Area.new(), old: EMPTY, fresh: 0, literals: Literals.new(), blobs: Blobs.new() } }
+
+/// Words in use, and what counts as such towards the next collection. A long binary counts for a sixteenth of its size,
+/// because a collection does not copy it.
+@inline
+pub fn Heap.used(h: Heap) -> u64 { h.own.words.len() + h.own.bytes.len() / 8 + h.fresh / 128 }
+
+/// Where to go back to with [[Heap.rewind]].
+fn Heap.mark(h: Heap) -> Mark { Mark { words: h.own.words.len(), bytes: h.own.bytes.len(), held: h.own.held.len() } }
+
+/// Drops all that was put on the heap since `m`, to which nothing must refer.
+fn Heap.rewind(mut h: Heap, m: Mark) {
+    h.own.words.truncate(m.words)
+    h.own.bytes.truncate(m.bytes)
+    while h.own.held.len() > m.held { if h.own.held.try_pop() is .Some(i) { h.blobs.release(i) } }
+}
+
+/// Notes that a chunk just made leads to a long binary.
+fn Heap.hold(mut h: Heap, i: u32) {
+    h.own.held.push(i)
+    h.blobs.hold(i)
+    h.fresh += h.blobs.all[i.to_u64()].bytes.len()
+}
+
+priv const NIL: Term = Term { word: TAG_NIL }
+
+@inline
+priv fn atom(index: u32) -> Term { Term { word: index.to_u64() << 4 | TAG_ATOM } }
+
+@inline
+priv fn truth(b: bool) -> Term { atom(if b { TRUE } else { FALSE }) }
+
+priv const SMALL_MAX: i64 = 576_460_752_303_423_487
+priv const SMALL_MIN: i64 = -576_460_752_303_423_488
+
+/// For an integer known to fit in 60 bits.
+@inline
+priv fn small(n: i64) -> Term { Term { word: n.to_u64() << 4 | TAG_SMALL } }
+
+/// For a count, which always fits.
+@inline
+priv fn count(n: u64) -> Term { Term { word: n << 4 | TAG_SMALL } }
+
+@inline
+priv fn fits(n: i64) -> bool { n <= SMALL_MAX && n >= SMALL_MIN }
+
+@inline
+fn Term.is_small(t: Term) -> bool { t.word & 15 == TAG_SMALL }
+@inline
+fn Term.is_atom(t: Term) -> bool { t.word & 15 == TAG_ATOM }
+@inline
+fn Term.is_nil(t: Term) -> bool { t.word == TAG_NIL }
+@inline
+fn Term.is_cons(t: Term) -> bool { t.word & 7 == TAG_CONS }
+@inline
+fn Term.is_boxed(t: Term) -> bool { t.word & 7 == TAG_BOXED }
+/// A cons cell or a boxed object, wherever it is.
+@inline
+priv fn is_pointer(word: u64) -> bool { word & 7 == TAG_CONS || word & 7 == TAG_BOXED }
+/// A pointer a collection has to follow.
+@inline
+priv fn is_own(word: u64) -> bool { word & 15 == TAG_CONS || word & 15 == TAG_BOXED }
+
+@inline
+fn Term.small_value(t: Term) -> i64 { t.word.to_i64() >> 4 }
+@inline
+fn Term.as_small(t: Term) -> Option<i64> { if t.is_small() { .Some(t.word.to_i64() >> 4) } else { .None } }
+/// A small integer that is not negative.
+@inline
+fn Term.as_count(t: Term) -> Option<u64> { if t.is_small() && t.word >> 63 == 0 { .Some(t.word >> 4) } else { .None } }
+@inline
+fn Term.as_atom(t: Term) -> Option<u32> { if t.is_atom() { .Some((t.word >> 4).to_u32()) } else { .None } }
+@inline
+fn Term.is(t: Term, atom: u32) -> bool { t.word == atom.to_u64() << 4 | TAG_ATOM }
+
+/// Word `i` of the object `t` points to.
+@inline
+fn Heap.word(h: Heap, t: Term, i: u64) -> u64 {
+    let at = (t.word >> 4) + i
+    if t.word & LITERAL == 0 { h.own.words[at] } else { h.literals.words[at] }
+}
+
+@inline
+fn Heap.set_word(mut h: Heap, t: Term, i: u64, word: u64) { h.own.words[(t.word >> 4) + i] = word }
+
+@inline
+fn Heap.head(h: Heap, cell: Term) -> Term { Term { word: h.word(cell, 0) } }
+@inline
+fn Heap.tail(h: Heap, cell: Term) -> Term { Term { word: h.word(cell, 1) } }
+/// Word `i` of the body, from 0.
+@inline
+fn Heap.field(h: Heap, t: Term, i: u64) -> Term { Term { word: h.word(t, i + 1) } }
+/// Words in the body.
+@inline
+fn Heap.size(h: Heap, t: Term) -> u64 { h.word(t, 0) >> 8 }
+@inline
+fn Heap.is_kind(h: Heap, t: Term, kind: u64) -> bool { t.is_boxed() && h.word(t, 0) & 0xff == kind << 4 | TAG_HEADER }
+/// The kind of a boxed object.
+@inline
+fn Heap.kind(h: Heap, t: Term) -> u64 { (h.word(t, 0) >> 4) & 15 }
+
+@inline
+fn Heap.is_tuple(h: Heap, t: Term) -> bool { h.is_kind(t, KIND_TUPLE) }
+@inline
+fn Heap.is_map(h: Heap, t: Term) -> bool { h.is_kind(t, KIND_MAP) }
+@inline
+fn Heap.is_float(h: Heap, t: Term) -> bool { h.is_kind(t, KIND_FLOAT) }
+fn Heap.is_big(h: Heap, t: Term) -> bool { h.is_kind(t, KIND_POSITIVE) || h.is_kind(t, KIND_NEGATIVE) }
+@inline
+fn Heap.is_integer(h: Heap, t: Term) -> bool { t.is_small() || h.is_big(t) }
+@inline
+fn Heap.is_bits(h: Heap, t: Term) -> bool { h.is_kind(t, KIND_BITS) }
+fn Heap.is_binary(h: Heap, t: Term) -> bool { h.is_bits(t) && h.field(t, 2).word >> 4 & 7 == 0 }
+fn Heap.is_fun(h: Heap, t: Term) -> bool { h.is_kind(t, KIND_FUN) || h.is_kind(t, KIND_EXPORT) }
+
+@inline
+priv fn header(kind: u64, size: u64) -> u64 { size << 8 | kind << 4 | TAG_HEADER }
+
+@inline
+fn Heap.cons(mut h: Heap, head: Term, tail: Term) -> Term {
+    let at = h.own.words.len()
+    h.own.words.push(head.word)
+    h.own.words.push(tail.word)
+    Term { word: at << 4 | TAG_CONS }
+}
+
+/// Starts an object whose `size` words the caller pushes next.
+@inline
+fn Heap.begin(mut h: Heap, kind: u64, size: u64) -> Term {
+    let at = h.own.words.len()
+    h.own.words.push(header(kind, size))
+    Term { word: at << 4 | TAG_BOXED }
+}
+@inline
+fn Heap.push(mut h: Heap, t: Term) { h.own.words.push(t.word) }
+
+fn Heap.tuple(mut h: Heap, items: [Term]) -> Term {
+    let t = h.begin(KIND_TUPLE, items.len())
+    for i in items { h.push(i) }
+    t
+}
+
+/// An object with one raw word.
+fn Heap.raw(mut h: Heap, kind: u64, word: u64) -> Term {
+    let t = h.begin(kind, 1)
+    h.own.words.push(word)
+    t
+}
+
+/// The process or port with this address.
+fn Heap.address(mut h: Heap, word: u64) -> Term { h.raw(if word & PORT == 0 { KIND_PID } else { KIND_PORT }, word) }
+
+/// The address of a process or port of this node.
+@inline
+fn Heap.as_address(h: Heap, t: Term) -> Option<u64> { if (h.is_kind(t, KIND_PID) || h.is_kind(t, KIND_PORT)) && h.size(t) == 1 { .Some(h.word(t, 1)) } else { .None } }
+
+/// A process, port or reference of another node.
+fn Heap.is_foreign(h: Heap, t: Term) -> bool { (h.is_kind(t, KIND_PID) || h.is_kind(t, KIND_PORT) || h.is_kind(t, KIND_REFERENCE)) && h.size(t) >= 3 }
+
+/// The number of a pid or port that others see: a serial number and an identifier of 32 bits each for a pid.
+///
+/// The address of a process of this node has the generation of its slot instead of the serial number, which starts
+/// at 0 and not at 1, and its slot, which also counts from 1.
+priv fn address_number(h: Heap, t: Term) -> u64 {
+    let w = h.word(t, 1)
+    if h.size(t) >= 3 { w } else if w & PORT != 0 { port_number(w) } else { ((w >> 32).wrapping_sub(1) & 0xffff_ffff) << 32 | w.wrapping_sub(1) & 0x7fff_ffff }
+}
+
+/// The numbers of 32 bits a reference consists of. One of this node has three, and five if it is an alias.
+priv fn reference_numbers(h: Heap, t: Term) -> Vec<u64> {
+    let n = h.size(t)
+    if n >= 3 {
+        let all: Vec<u64> = []
+        for i in 0..h.word(t, 1) { all.push(h.word(t, 4 + i / 2) >> (32 * (i % 2)) & 0xffff_ffff) }
+        return all
+    }
+    let w = h.word(t, 1)
+    let all = [w & 0x3_ffff, w >> 18 & 0xffff_ffff, w >> 50].to_vec()
+    if n == 2 && h.word(t, 2) & OUTSIDE == 0 {
+        all.push(h.word(t, 2) & 0xffff_ffff)
+        all.push(h.word(t, 2) >> 32)
+    }
+    all
+}
+
+/// The pid or port that has this number on that node.
+priv fn addressed(core: Core, mut h: Heap, kind: u64, number: u64, node: u32, creation: u64) -> Term {
+    if node == core.atoms.node && (creation == core.atoms.creation || creation == 0) {
+        // Beyond this there can be none on this node.
+        if kind == KIND_PORT && number >> 63 == 0 { return h.raw(kind, ((number >> 31) + 1 & 0xffff_ffff) << 32 | PORT | number + 1 & 0x7fff_ffff) }
+        if kind == KIND_PID && number & PORT == 0 { return h.raw(kind, ((number >> 32) + 1 & 0xffff_ffff) << 32 | number + 1 & 0x7fff_ffff) }
+    }
+    h.foreign(kind, number, node, creation, [])
+}
+
+/// The reference that consists of these numbers on that node.
+priv fn referenced(core: Core, mut h: Heap, move numbers: Vec<u64>, node: u32, creation: u64) -> Option<Term> {
+    if node == core.atoms.node && (creation == core.atoms.creation || creation == 0) {
+        // Its own ones have three, and two more if they are aliases. Missing ones are zero.
+        if numbers.is_empty() || numbers[0] >= 0x4_0000 { return .None }
+        while numbers.len() < 3 { numbers.push(0) }
+        if numbers.len() == 4 { numbers.truncate(3) }
+        if numbers[2] < 0x4000 {
+            let number = numbers[0] | numbers[1] << 18 | numbers[2] << 50
+            // While a resource is there, this leads to it again.
+            if numbers.len() == 3 { if h.blobs.place_of(number) is .Some(i) { return .Some(h.to_resource(number, i)) } }
+            return .Some(h.reference(number, if numbers.len() == 5 { numbers[3] | numbers[4] << 32 } else { 0 }))
+        }
+    }
+    let n = numbers.len()
+    let words: Vec<u64> = std.Vec.filled((n + 1) / 2, 0)
+    for i in 0..n { words[i / 2] |= numbers[i] << (32 * (i % 2)) }
+    .Some(h.foreign(KIND_REFERENCE, n, node, creation, words))
+}
+
+/// The process behind an alias of this node.
+fn Heap.alias_of(h: Heap, t: Term) -> Option<u64> { if h.is_kind(t, KIND_REFERENCE) && h.size(t) == 2 && h.word(t, 2) & OUTSIDE == 0 { .Some(h.word(t, 2)) } else { .None } }
+
+/// A reference of this node, for `owner` an alias.
+fn Heap.reference(mut h: Heap, number: u64, owner: u64) -> Term {
+    if owner == 0 { return h.raw(KIND_REFERENCE, number) }
+    let t = h.begin(KIND_REFERENCE, 2)
+    h.own.words.push(number)
+    h.own.words.push(owner)
+    t
+}
+
+/// The number of a reference of this node.
+fn Heap.as_reference(h: Heap, t: Term) -> Option<u64> { if h.is_kind(t, KIND_REFERENCE) && h.size(t) <= 2 { .Some(h.word(t, 1)) } else { .None } }
+
+/// Something of another node: three words and what follows.
+fn Heap.foreign(mut h: Heap, kind: u64, first: u64, node: u32, creation: u64, more: [u64]) -> Term {
+    let t = h.begin(kind, 3 + more.len())
+    h.own.words.push(first)
+    h.own.words.push(node.to_u64())
+    h.own.words.push(creation)
+    for w in more { h.own.words.push(w) }
+    t
+}
+
+fn Heap.external_fun(mut h: Heap, key: u64, at: u64) -> Term {
+    let t = h.begin(KIND_EXPORT, 2)
+    h.own.words.push(key)
+    h.own.words.push(at)
+    t
+}
+
+@inline
+fn Heap.float(mut h: Heap, x: f64) -> Term { h.raw(KIND_FLOAT, x.to_bits()) }
+@inline
+fn Heap.float_value(h: Heap, t: Term) -> f64 { std.f64.from_bits(h.word(t, 1)) }
+
+/// Any 64-bit integer.
+fn Heap.integer(mut h: Heap, n: i64) -> Term {
+    if fits(n) { small(n) } else { h.raw(if n < 0 { KIND_NEGATIVE } else { KIND_POSITIVE }, n.unsigned_abs()) }
+}
+fn Heap.unsigned(mut h: Heap, n: u64) -> Term { if n <= SMALL_MAX.to_u64() { count(n) } else { h.raw(KIND_POSITIVE, n) } }
+
+/// The items as a list, before `tail`.
+fn Heap.list(mut h: Heap, items: [Term], tail: Term) -> Term {
+    let t = tail
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        t = h.cons(items[i], t)
+    }
+    t
+}
+
+/// Each byte as an integer of a list.
+fn Heap.string(mut h: Heap, bytes: [u8], tail: Term) -> Term {
+    let t = tail
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        t = h.cons(count(bytes[i].to_u64()), t)
+    }
+    t
+}
+
+/// The items of a proper list. `None` for anything else.
+fn Heap.items(h: Heap, list: Term) -> Option<Vec<Term>> {
+    let found: Vec<Term> = []
+    let t = list
+    while t.is_cons() {
+        found.push(h.head(t))
+        t = h.tail(t)
+    }
+    if t.is_nil() { .Some(move found) } else { .None }
+}
+
+/// How long a proper list is.
+fn Heap.length(h: Heap, list: Term) -> Option<u64> {
+    let n: u64 = 0
+    let t = list
+    while t.is_cons() {
+        n += 1
+        t = h.tail(t)
+    }
+    if t.is_nil() { .Some(n) } else { .None }
+}
+
+/// Room for `n` more, without growing often if this is called often.
+@inline
+priv fn make_space<T: std.Copy>(mut v: Vec<T>, n: u64) { if v.cap() - v.len() < n { v.reserve(std.num.max(n, v.len())) } }
+
+/// Appends `from[at..at + n]`. Most objects are a few words, for which a loop is quicker than a call.
+@inline
+priv fn append(mut to: Vec<u64>, from: [u64], at: u64, n: u64) {
+    if n <= 8 { for i in at..at + n { to.push(from[i]) } } else {
+        let end = to.len()
+        make_space(mut to, n)
+        to.items.copy_from_slice(end, from, at, n)
+    }
+}
+
+/// A pointer to something a collection moves.
+@inline(always)
+priv fn is_young(word: u64, old: Mark) -> bool { is_own(word) && word >> 4 >= old.words }
+
+/// Moves the object `pointer` leads to, unless it already went, and answers the new pointer. What moves will be behind
+/// `old`.
+@inline(always)
+priv fn evacuate(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, pointer: u64) -> u64 {
+    let at = pointer >> 4
+    let first = from.words[at]
+    if first & 15 == TAG_MOVED { return first >> 4 << 4 | pointer & 15 }
+    let new = old.words + to.words.len()
+    if pointer & 15 == TAG_CONS {
+        to.words.push(first)
+        to.words.push(from.words[at + 1])
+    } else { evacuate_boxed(mut to, from, mut blobs, old, at, first) }
+    from.words[at] = new << 4 | TAG_MOVED
+    new << 4 | pointer & 15
+}
+
+@inline(never)
+priv fn evacuate_boxed(mut to: Area, from: Area, mut blobs: Blobs, old: Mark, at: u64, first: u64) {
+    let new = to.words.len()
+    append(mut to.words, from.words, at, 1 + (first >> 8))
+    if first >> 4 & 15 != KIND_CHUNK {
+        if first == header(KIND_REFERENCE, 2) { if from.words[at + 2] & OUTSIDE != 0 { to.held.push((from.words[at + 2] & 0xffff_ffff).to_u32()) } }
+        return
+    }
+    let start = from.words[at + 1]
+    if start & OUTSIDE != 0 {
+        to.held.push((start & 0xffff_ffff).to_u32())
+        return
+    }
+    let used = from.words[at + 2]
+    if used >= BLOB {
+        // It has grown here. From now on it does not have to move again.
+        let i = blobs.add(from.bytes[start..start + used].to_vec())
+        to.held.push(i)
+        to.words[new + 1] = OUTSIDE | i.to_u64()
+        return
+    }
+    to.words[new + 1] = old.bytes + to.bytes.len()
+    // Room for appending is given up. The next append makes some again.
+    to.words[new + 3] = used
+    to.bytes.push_bytes(from.bytes[start..start + used])
+}
+
+priv fn move_words(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, mut roots: [u64]) {
+    for i in 0..roots.len() { if is_young(roots[i], old) { roots[i] = evacuate(mut to, mut from, mut blobs, old, roots[i]) } }
+}
+priv fn move_terms(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, mut roots: [Term]) {
+    for i in 0..roots.len() { if is_young(roots[i].word, old) { roots[i] = Term { word: evacuate(mut to, mut from, mut blobs, old, roots[i].word) } } }
+}
+
+/// Drops what the roots do not reach, by copying what they do (Cheney). Only this process's heap is touched, so a
+/// collection never stops another process.
+///
+/// Terms are never changed, so nothing that is older leads to something newer. Unless `whole`, only what is newer than the
+/// last collection moves, and what is older stays, whether anything reaches it or not.
+fn Heap.collect(mut h: Heap, whole: bool, mut registers: [u64], mut stack: [u64], mut dictionary: [Term], mut inbox: [Term], mut kept: [Term]) {
+    let old = if whole { EMPTY } else { h.old }
+    let from = std.mem.replace(mut h.own, Area.new())
+    let to = Area { words: Vec.with_capacity(if whole { from.words.len() / 2 + 64 } else { (from.words.len() - old.words) / 8 + 64 }), bytes: [], held: [] }
+    move_words(mut to, mut from, mut h.blobs, old, mut registers)
+    move_words(mut to, mut from, mut h.blobs, old, mut stack)
+    move_terms(mut to, mut from, mut h.blobs, old, mut dictionary)
+    move_terms(mut to, mut from, mut h.blobs, old, mut inbox)
+    move_terms(mut to, mut from, mut h.blobs, old, mut kept)
+    let scan: u64 = 0
+    while scan < to.words.len() {
+        let w = to.words[scan]
+        if is_young(w, old) {
+            let moved = evacuate(mut to, mut from, mut h.blobs, old, w)
+            to.words[scan] = moved
+        } else if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW { scan += w >> 8 }
+        scan += 1
+    }
+    for i in to.held { h.blobs.hold(i) }
+    for i in from.held[old.held..] { h.blobs.release(i) }
+    if whole { h.own = move to } else {
+        from.words.truncate(old.words)
+        from.bytes.truncate(old.bytes)
+        from.held.truncate(old.held)
+        make_space(mut from.words, to.words.len())
+        from.words.append_copy(to.words)
+        from.bytes.push_bytes(to.bytes)
+        from.held.append_copy(to.held)
+        h.own = move from
+    }
+    h.old = h.mark()
+    h.fresh = 0
+}
+
+/// A term outside any process: a message on its way, a reason for ending, a row of a table.
+/// It refers to literals and long binaries but not to a heap.
+///
+/// A copy lays a term out in one way only, so without long binaries equal fragments mean equal terms.
+@derive(Eq, Hash)
+pub struct Fragment {
+    /// The words of the term, then the bytes of its short binaries, eight to a word, and then the numbers of its long
+    /// ones, as [[Area.held]]. So a message takes one piece of memory.
+    priv data: Vec<u64>,
+    priv words: u32,
+    priv bytes: u32,
+    priv root: Term,
+}
+
+fn Fragment.of(t: Term) -> Fragment { Fragment { data: [], words: 0, bytes: 0, root: t } }
+
+/// Words it carries, which is what a send copied.
+pub fn Fragment.size(f: Fragment) -> u64 { f.data.len() }
+
+@inline
+priv fn packed_words(bytes: u64) -> u64 { (bytes + 7) / 8 }
+
+/// Adds `by` to element `at` of a tuple, if that is a small number and stays one, and answers the sum.
+fn Fragment.count_in(mut f: Fragment, at: u64, by: i64) -> Option<Term> {
+    if f.root.word & LITERAL != 0 || !f.root.is_boxed() { return .None }
+    let tuple = f.root.word >> 4
+    if at >= f.data[tuple] >> 8 { return .None }
+    let sum = Term { word: f.data[tuple + 1 + at] }.as_small()? + by
+    if !fits(sum) { return .None }
+    f.data[tuple + 1 + at] = small(sum).word
+    .Some(small(sum))
+}
+
+/// The long binaries it leads to.
+@inline
+fn Fragment.held(f: Fragment) -> [u64] { f.data[f.words.to_u64() + packed_words(f.bytes.to_u64())..] }
+
+/// Appends the bytes and what is held to the words of the same area.
+@inline
+priv fn pack_rest(mut data: Vec<u64>, bytes: [u8], held: [u32]) {
+    let i: u64 = 0
+    while i + 8 <= bytes.len() {
+        data.push(std.bytes.load_u64_le(bytes, i))
+        i += 8
+    }
+    if i < bytes.len() {
+        let last: u64 = 0
+        for k in i..bytes.len() { last |= bytes[k].to_u64() << (8 * (k - i)) }
+        data.push(last)
+    }
+    for h in held { data.push(h.to_u64()) }
+}
+
+/// Appends bytes `from..to` of packed ones.
+priv fn unpack(mut bytes: Vec<u8>, packed: [u64], from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let w = packed[i / 8] >> (8 * (i % 8))
+        if i % 8 == 0 && i + 8 <= to {
+            bytes.push_u64_le(w)
+            i += 8
+        } else {
+            bytes.push((w & 0xff).to_u8())
+            i += 1
+        }
+    }
+}
+
+priv fn fragment_of(move a: Area, root: Term) -> Fragment {
+    let Area { words, bytes, held } = move a
+    let n = words.len().to_u32()
+    if !bytes.is_empty() || !held.is_empty() { pack_rest(mut words, bytes, held) }
+    Fragment { data: move words, words: n, bytes: bytes.len().to_u32(), root }
+}
+
+/// A copy of a term that owns all it needs. A loop over the copied words, never a recursion: a long
+/// list must not overflow the native stack. A subterm reached twice is copied twice, as on the BEAM.
+/// Of a binary only the part in view is copied, and a long one not at all.
+fn Heap.export(mut h: Heap, t: Term) -> Fragment {
+    let to = Area.new()
+    let root = h.copy_to(mut to, t)
+    fragment_of(move to, root)
+}
+
+/// A copy that has the bytes of long binaries, too. It means the same everywhere.
+fn Heap.export_flat(mut h: Heap, t: Term) -> Fragment {
+    let to = Area.new()
+    let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    fragment_of(move to, root)
+}
+
+/// Appends such a copy to an area.
+fn Heap.copy_to(mut h: Heap, mut to: Area, t: Term) -> Term { copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false) }
+
+/// Puts a copy of a part of a fragment's term on the heap.
+fn Heap.import_part(mut h: Heap, f: Fragment, t: Term) -> Term {
+    let n = f.words.to_u64()
+    copy_term(f.data[0..n], [], f.data[n..], mut h.own, mut h.blobs, t, false)
+}
+
+/// The same term among the literals, where it stays.
+fn Heap.literal(mut h: Heap, t: Term) -> Term {
+    if !is_own(t.word) { return t }
+    let to = Area.new()
+    let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    let base = h.literals.words.len()
+    append(mut h.literals.words, to.words, 0, to.words.len())
+    let there = relocate(mut h.literals.words, base, h.literals.bytes.len(), root.word, LITERAL)
+    h.literals.bytes.push_bytes(to.bytes)
+    there
+}
+
+/// Appends a copy of `t` to an area. The bytes of short binaries are in `bytes`, or packed in `packed`.
+priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, t: Term, flat: bool) -> Term {
+    if !is_own(t.word) { return t }
+    let scan = to.words.len()
+    let root = copy_object(mut to, words, t.word)
+    while scan < to.words.len() {
+        let w = to.words[scan]
+        if is_own(w) {
+            let copied = copy_object(mut to, words, w)
+            to.words[scan] = copied
+        } else if w & 15 == TAG_HEADER {
+            if w >> 4 & 15 >= KIND_RAW {
+                if w == header(KIND_REFERENCE, 2) { if to.words[scan + 2] & OUTSIDE != 0 {
+                    let i = (to.words[scan + 2] & 0xffff_ffff).to_u32()
+                    to.held.push(i)
+                    blobs.hold(i)
+                } }
+                scan += w >> 8
+            } else if w == header(KIND_BITS, 3) && is_own(to.words[scan + 1]) {
+                copy_view(words, bytes, packed, mut to, mut blobs, scan, flat)
+                scan += 3
+            }
+        }
+        scan += 1
+    }
+    Term { word: root }
+}
+
+@inline(always)
+priv fn copy_object(mut to: Area, words: [u64], pointer: u64) -> u64 {
+    let at = pointer >> 4
+    let new = to.words.len()
+    if pointer & 15 == TAG_CONS {
+        to.words.push(words[at])
+        to.words.push(words[at + 1])
+    } else { append(mut to.words, words, at, 1 + (words[at] >> 8)) }
+    new << 4 | pointer & 15
+}
+
+/// Gives the bit string whose header is at `scan` a chunk of its own.
+priv fn copy_view(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, scan: u64, flat: bool) {
+    let chunk = to.words[scan + 1] >> 4
+    let first = to.words[scan + 2] >> 4
+    let bits = to.words[scan + 3] >> 4
+    let start = words[chunk + 1]
+    let used = (first % 8 + bits + 7) / 8
+    let new = to.words.len()
+    to.words.push(header(KIND_CHUNK, 3))
+    to.words[scan + 1] = new << 4 | TAG_BOXED
+    if start & OUTSIDE != 0 && used >= BLOB && !flat {
+        let i = (start & 0xffff_ffff).to_u32()
+        to.words.push(start)
+        to.words.push(0)
+        to.words.push(0)
+        to.held.push(i)
+        blobs.hold(i)
+        return
+    }
+    to.words.push(to.bytes.len())
+    to.words.push(used)
+    to.words.push(used)
+    to.words[scan + 2] = first % 8 << 4
+    let from = first / 8
+    if start & OUTSIDE != 0 { to.bytes.push_bytes(blobs.all[start & ~OUTSIDE].bytes[from..from + used]) } else if packed.is_empty() {
+        to.bytes.push_bytes(bytes[start + from..start + from + used])
+    } else { unpack(mut to.bytes, packed, start + from, start + from + used) }
+}
+
+/// Appends the words of a small message, which lead to no bytes.
+@inline
+fn Area.adopt_few(mut to: Area, words: [u64; 6], n: u64, root: u64) -> Term {
+    let base = to.words.len()
+    for i in 0..n { to.words.push(words[i]) }
+    relocate(mut to.words, base, 0, root, 0)
+}
+
+/// Makes offsets right in words that were just put at `base`, with their bytes about to be put at `bytes`, and sets
+/// `mark` in each pointer. Answers the new root.
+@inline
+priv fn relocate(mut words: Vec<u64>, base: u64, bytes: u64, root: u64, mark: u64) -> Term {
+    let by = base << 4 | mark
+    if by == 0 && bytes == 0 { return Term { word: root } }
+    let new = words.slice_mut(base, words.len())
+    let i: u64 = 0
+    while i < new.len() {
+        let w = new[i]
+        if is_own(w) { new[i] = w + by } else if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+            if w >> 4 & 15 == KIND_CHUNK && new[i + 1] & OUTSIDE == 0 { new[i + 1] += bytes }
+            i += w >> 8
+        }
+        i += 1
+    }
+    Term { word: if is_own(root) { root + by } else { root } }
+}
+
+/// Puts a fragment's term on the heap.
+fn Heap.import(mut h: Heap, move f: Fragment) -> Term {
+    let t = h.unpacked(f)
+    for i in f.held() {
+        h.own.held.push(i.to_u32())
+        h.fresh += h.blobs.all[i].bytes.len()
+    }
+    t
+}
+
+/// Puts a copy of a fragment's term on the heap.
+fn Heap.import_copy(mut h: Heap, f: Fragment) -> Term {
+    let t = h.unpacked(f)
+    for i in f.held() { h.hold(i.to_u32()) }
+    t
+}
+
+@inline
+priv fn Heap.unpacked(mut h: Heap, f: Fragment) -> Term {
+    let base = h.own.words.len()
+    let start = h.own.bytes.len()
+    let n = f.words.to_u64()
+    let bytes = f.bytes.to_u64()
+    append(mut h.own.words, f.data, 0, n)
+    if bytes > 0 { unpack(mut h.own.bytes, f.data[n..], 0, bytes) }
+    relocate(mut h.own.words, base, start, f.root.word, 0)
+}

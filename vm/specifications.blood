@@ -1,0 +1,631 @@
+/// Match specifications: small programs, written as terms, that choose rows of a table and say what to answer for each.
+///
+/// `[{Head, Guards, Body}, …]`. The first clause whose head fits and whose guards are all `true` decides. The heads,
+/// guards and bodies become [[Step]]s once, and these run on each row. A row is only copied as far as the steps
+/// look at it, so that passing over one costs little.
+namespace vm
+
+/// What the program is for. Not everything is allowed everywhere.
+@derive(Copy, Eq)
+priv enum Dialect { Table, Calls }
+
+@derive(Copy)
+priv enum Step {
+    /// `'_'`
+    Any,
+    Constant(Term),
+    /// `'$N'`, by its place in [[Clause.names]]. In a head the first one gives it its value.
+    Variable(u32),
+    /// `'$_'`: the row.
+    Whole,
+    /// `'$$'`: the values of all variables.
+    All,
+    /// `n` steps from [[Spec.parts]] on. A map has pairs, a key as a constant and then its value.
+    Tuple { at: u32, n: u32 },
+    Cons { head: u32, tail: u32 },
+    Map { at: u32, n: u32 },
+    /// A built-in function of `erlang`.
+    Call { native: u32, at: u32, n: u32 },
+    Me,
+    /// `and`, `or`: they look at everything. `andalso`, `orelse`: they stop as soon as they know, and do not look what the last one is.
+    Both { at: u32, n: u32, stop: bool, lazy: bool },
+    /// What only does something while calls are traced: remember this, and answer that.
+    Note { what: Noted, answer: u32 },
+}
+
+/// What a program for traced calls asked for.
+@derive(Copy, Eq)
+priv enum Noted { Nothing, ReturnTrace, ExceptionTrace, Message }
+
+priv struct Clause { head: u32, guards: Vec<u32>, body: Vec<u32>, names: Vec<u64> }
+
+priv struct Spec {
+    steps: Vec<Step>,
+    parts: Vec<u32>,
+    clauses: Vec<Clause>,
+    /// How many variables the clause with most of them has.
+    variables: u64,
+}
+
+/// Reads a specification.
+priv struct Reader {
+    spec: Spec,
+    /// The variables of the clause that is read now.
+    names: Vec<u64>,
+    dialect: Dialect,
+    in_guard: bool,
+    /// What is wrong with it.
+    wrong: Vec<str>,
+}
+
+/// `N` of an atom `'$N'`.
+priv fn variable_number(atoms: Atoms, t: Term) -> Option<u64> {
+    let name = std.bytes.of_str(atoms.name(t.as_atom()?))
+    if name.len() < 2 || name.len() > 12 || name[0] != 36 || name[1] == 48 && name.len() > 2 { return .None }
+    let n: u64 = 0
+    for c in name[1..] {
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+fn Reader.step(mut r: Reader, s: Step) -> u32 {
+    r.spec.steps.push(s)
+    (r.spec.steps.len() - 1).to_u32()
+}
+/// Notes the steps of a composite term, and where they are.
+fn Reader.together(mut r: Reader, all: Vec<u32>) -> u32 {
+    let at = r.spec.parts.len().to_u32()
+    for i in all { r.spec.parts.push(i) }
+    at
+}
+fn Reader.bad(mut r: Reader, text: str) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    // Longer ones are cut.
+    r.wrong.push(if bytes.len() > 99 { std.text.from_utf8(bytes[0..99].to_vec()) ?? text.clone() } else { text.clone() })
+    r.step(.Constant(NIL))
+}
+
+/// Reads the whole program. It is one only if nothing is [[Reader.wrong]].
+priv fn read_spec(world: World, core: Core, mut h: Heap, t: Term, dialect: Dialect) -> Reader {
+    let r = Reader { spec: Spec { steps: [], parts: [], clauses: [], variables: 0 }, names: [], dialect, in_guard: false, wrong: [] }
+    if !t.is_cons() {
+        let _ = r.bad("Match programs are not in a list.")
+        return r
+    }
+    let .Some(all) = h.items(t) else {
+        let _ = r.bad("Match programs are not in a proper list.")
+        return r
+    }
+    // First the form of all clauses.
+    let heads: Vec<Term> = []
+    for c in all {
+        if !h.is_tuple(c) || h.size(c) != 3 {
+            let _ = r.bad("Match program part is not a tuple of arity 3.")
+            return r
+        }
+        let head = h.field(c, 0)
+        if dialect == .Calls && (head.is_cons() || head.is_nil()) {
+            let .Some(items) = h.items(head) else {
+                let _ = r.bad("Match expression part ${term_text(world, core, h, head)} is not a proper list.")
+                return r
+            }
+            head = h.tuple(items)
+        }
+        heads.push(head)
+    }
+    for i in 0..all.len() {
+        r.names.clear()
+        let head = read_head(core.atoms, h, mut r, heads[i])
+        if dialect == .Calls && !(r.spec.steps[head.to_u64()] is .Any | .Variable(_)) && !h.is_tuple(heads[i]) { let _ = r.bad("Match head is invalid in this context.") }
+        r.in_guard = true
+        let guards = read_list(world, core, h, mut r, h.field(all[i], 1))
+        r.in_guard = false
+        let body = h.field(all[i], 2)
+        if dialect == .Table && !body.is_cons() { let _ = r.bad("Body clause does not return anything.") }
+        let body = read_list(world, core, h, mut r, body)
+        r.spec.variables = std.num.max(r.spec.variables, r.names.len())
+        r.spec.clauses.push(Clause { head, guards, body, names: r.names.clone() })
+    }
+    r
+}
+
+priv fn term_text(world: World, core: Core, h: Heap, t: Term) -> str { std.text.from_utf8(show(world, core, h, t, false)) ?? "?" }
+
+priv fn is_open(steps: Vec<Step>, i: u32) -> bool { !(steps[i.to_u64()] is .Constant(_)) }
+
+/// A term that a part of the row has to look like.
+priv fn read_head(atoms: Atoms, h: Heap, mut r: Reader, t: Term) -> u32 {
+    if t.is_atom() {
+        if t.is(ANY) { return r.step(.Any) }
+        let .Some(n) = variable_number(atoms, t) else { return r.step(.Constant(t)) }
+        for i in 0..r.names.len() { if r.names[i] == n { return r.step(.Variable(i.to_u32())) } }
+        r.names.push(n)
+        return r.step(.Variable((r.names.len() - 1).to_u32()))
+    }
+    if t.is_cons() {
+        // From the end, so that a long list does not nest.
+        let items: Vec<Term> = []
+        let rest = t
+        while rest.is_cons() {
+            items.push(h.head(rest))
+            rest = h.tail(rest)
+        }
+        let all: Vec<u32> = []
+        for i in items { all.push(read_head(atoms, h, mut r, i)) }
+        let last = read_head(atoms, h, mut r, rest)
+        let open = is_open(r.spec.steps, last)
+        for i in all { if is_open(r.spec.steps, i) { open = true } }
+        if !open { return r.step(.Constant(t)) }
+        while all.try_pop() is .Some(head) { last = r.step(.Cons { head, tail: last }) }
+        return last
+    }
+    if h.is_tuple(t) {
+        let all: Vec<u32> = []
+        let open = false
+        for i in 0..h.size(t) {
+            let s = read_head(atoms, h, mut r, h.field(t, i))
+            if is_open(r.spec.steps, s) { open = true }
+            all.push(s)
+        }
+        if !open { return r.step(.Constant(t)) }
+        let at = r.together(all)
+        return r.step(.Tuple { at, n: all.len().to_u32() })
+    }
+    if h.is_map(t) {
+        // Other keys do not matter, so even a map without variables is not a constant.
+        let all: Vec<u32> = []
+        for e in h.entries(t) {
+            if e.key.is(ANY) { return r.bad("Underscore found in map key.") }
+            if variable_number(atoms, e.key) is .Some(_) { return r.bad("Variable found in map key.") }
+            all.push(r.step(.Constant(e.key)))
+            all.push(read_head(atoms, h, mut r, e.value))
+        }
+        let at = r.together(all)
+        return r.step(.Map { at, n: all.len().to_u32() })
+    }
+    r.step(.Constant(t))
+}
+
+/// Guards, or a body.
+priv fn read_list(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> Vec<u32> {
+    let all: Vec<u32> = []
+    if t.is_nil() { return all }
+    if !t.is_cons() {
+        let _ = r.bad("Match expression is not a list.")
+        return all
+    }
+    let t = t
+    while t.is_cons() {
+        all.push(read_expression(world, core, h, mut r, h.head(t)))
+        t = h.tail(t)
+    }
+    if !t.is_nil() { let _ = r.bad("Match expression is not a proper list.") }
+    all
+}
+
+priv fn read_all(world: World, core: Core, h: Heap, mut r: Reader, t: Term, from: u64) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in from..h.size(t) { all.push(read_expression(world, core, h, mut r, h.field(t, i))) }
+    all
+}
+
+/// A term that says what to compute.
+priv fn read_expression(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> u32 {
+    if t.is_atom() {
+        if t.is(WHOLE_ROW) { return r.step(.Whole) }
+        if t.is(ALL_VARIABLES) { return r.step(.All) }
+        let .Some(n) = variable_number(core.atoms, t) else { return r.step(.Constant(t)) }
+        for i in 0..r.names.len() { if r.names[i] == n { return r.step(.Variable(i.to_u32())) } }
+        return r.bad("Variable $$${n} is unbound.")
+    }
+    if t.is_cons() {
+        if plain_list(core.atoms, h, t) { return r.step(.Constant(t)) }
+        let all: Vec<u32> = []
+        let rest = t
+        while rest.is_cons() {
+            all.push(read_expression(world, core, h, mut r, h.head(rest)))
+            rest = h.tail(rest)
+        }
+        let last = read_expression(world, core, h, mut r, rest)
+        while all.try_pop() is .Some(head) { last = r.step(.Cons { head, tail: last }) }
+        return last
+    }
+    if h.is_map(t) {
+        let all: Vec<u32> = []
+        for e in h.entries(t) {
+            all.push(read_expression(world, core, h, mut r, e.key))
+            all.push(read_expression(world, core, h, mut r, e.value))
+        }
+        let at = r.together(all)
+        return r.step(.Map { at, n: all.len().to_u32() })
+    }
+    if !h.is_tuple(t) { return r.step(.Constant(t)) }
+    let n = h.size(t)
+    if n == 1 && h.is_tuple(h.field(t, 0)) {
+        let all = read_all(world, core, h, mut r, h.field(t, 0), 0)
+        let at = r.together(all)
+        return r.step(.Tuple { at, n: all.len().to_u32() })
+    }
+    if n == 0 || !h.field(t, 0).is_atom() || variable_number(core.atoms, h.field(t, 0)) is .Some(_) {
+        return r.bad("${term_text(world, core, h, t)} is neither a function call, nor a tuple (tuples are written {{ ... }}).")
+    }
+    read_call(world, core, h, mut r, t)
+}
+
+/// Whether a list has nothing in it that stands for something else.
+priv fn plain_list(atoms: Atoms, h: Heap, t: Term) -> bool {
+    let t = t
+    while t.is_cons() {
+        let x = h.head(t)
+        if is_pointer(x.word) || x.is_atom() && (x.is(WHOLE_ROW) || x.is(ALL_VARIABLES) || variable_number(atoms, x) is .Some(_)) { return false }
+        t = h.tail(t)
+    }
+    // What the list ends with may be a variable, too.
+    !is_pointer(t.word) && !(t.is_atom() && (t.is(WHOLE_ROW) || t.is(ALL_VARIABLES) || variable_number(atoms, t) is .Some(_)))
+}
+
+/// `{Function, Argument, …}`.
+priv fn read_call(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> u32 {
+    let name = core.atoms.name(h.field(t, 0).as_atom() ?? NONE)
+    let n = h.size(t) - 1
+    let calls = r.dialect == .Calls
+    match name {
+        "const" => return if n == 1 { r.step(.Constant(h.field(t, 1))) } else { r.bad("Special form 'const' called with more than one argument in ${term_text(world, core, h, t)}.") }
+        "and" | "or" | "andalso" | "orelse" | "andthen" => {
+            let form = if name == "andthen" { "andalso" } else { "${name}" }
+            if n == 0 { return r.bad("Special form '${form}' called without arguments in ${term_text(world, core, h, t)}.") }
+            let all = read_all(world, core, h, mut r, t, 1)
+            let at = r.together(all)
+            return r.step(.Both { at, n: n.to_u32(), stop: form == "or" || form == "orelse", lazy: form == "andalso" || form == "orelse" })
+        }
+        "self" => return if n == 0 { r.step(.Me) } else { r.bad("Special form 'self' called with arguments in ${term_text(world, core, h, t)}.") }
+        "message" | "return_trace" | "exception_trace" | "display" | "process_dump" | "enable_trace" | "disable_trace" | "trace" | "caller" | "caller_line"
+        | "current_stacktrace" | "silent" | "is_seq_trace" | "set_seq_token" | "get_seq_token" => {
+            if !calls { return r.bad("Special form '${name}' used in wrong dialect.") }
+            let everywhere = name == "is_seq_trace" || name == "get_seq_token" || name == "caller" || name == "caller_line" || name == "current_stacktrace"
+            if r.in_guard && !everywhere { return r.bad("Special form '${name}' called in guard context.") }
+            let answer = r.step(.Constant(match name {
+                "caller" | "caller_line" | "current_stacktrace" => atom(UNDEFINED)
+                "is_seq_trace" => truth(false)
+                "get_seq_token" => NIL
+                _ => truth(true)
+            }))
+            if name == "message" {
+                if n != 1 { return r.bad("Special form 'message' called with wrong number of arguments in ${term_text(world, core, h, t)}.") }
+                answer = read_expression(world, core, h, mut r, h.field(t, 1))
+            }
+            return r.step(.Note { what: match name { "message" => .Message, "return_trace" => .ReturnTrace, "exception_trace" => .ExceptionTrace, _ => .Nothing }, answer })
+        }
+        _ => {}
+    }
+    if calls && (name == "get_tcw" && n == 0 || name == "set_tcw" && n == 1) {
+        let answer = if n == 1 { read_expression(world, core, h, mut r, h.field(t, 1)) } else { r.step(.Constant(count(0))) }
+        return r.step(.Note { what: .Nothing, answer })
+    }
+    if !in_match_spec(name, n) {
+        if (name == "get_tcw" && n == 0) || (name == "set_tcw" && n == 1) { return r.bad("Function ${name}/${n} cannot be called in this context.") }
+        return r.bad("Function ${term_text(world, core, h, h.field(t, 0))}/${n} does_not_exist.")
+    }
+    let all = read_all(world, core, h, mut r, t, 1)
+    let at = r.together(all)
+    let .Native(native) = world.named(ERLANG, h.field(t, 0).as_atom() ?? NONE, n.to_u32()).target else { return r.bad("Function ${name}/${n} does_not_exist.") }
+    r.step(.Call { native, at, n: n.to_u32() })
+}
+
+priv fn in_match_spec(name: str, arity: u64) -> bool {
+    match arity {
+        0 => name == "node"
+        1 => match name {
+            "is_atom" | "is_float" | "is_integer" | "is_list" | "is_number" | "is_pid" | "is_port" | "is_reference" | "is_tuple" | "is_map" | "is_binary" | "is_bitstring" | "is_boolean" | "is_function"
+            | "abs" | "hd" | "length" | "node" | "round" | "size" | "map_size" | "bit_size" | "byte_size" | "tuple_size" | "tl" | "trunc" | "float" | "ceil" | "floor" | "+" | "-" | "bnot" | "not" => true
+            _ => false
+        }
+        2 => match name {
+            "is_function" | "element" | "max" | "min" | "map_get" | "is_map_key" | "binary_part" | "+" | "-" | "*" | "/" | "div" | "rem" | "band" | "bor" | "bxor" | "bsl" | "bsr"
+            | ">" | ">=" | "<" | "=<" | "=:=" | "==" | "=/=" | "/=" | "xor" => true
+            _ => false
+        }
+        3 => name == "is_record" || name == "binary_part"
+        _ => false
+    }
+}
+
+// ---- running it
+
+/// One attempt on one row.
+priv struct Attempt {
+    /// The values of the variables, or [[ABSENT]].
+    values: Vec<Term>,
+    /// The row on the heap, once something asked for all of it.
+    whole: Term,
+    /// What the clause asked for.
+    noted: Vec<Noted>,
+    /// What `message` said, or [[ABSENT]].
+    said: Term,
+}
+fn Attempt.new(s: Spec) -> Attempt { Attempt { values: std.Vec.filled(s.variables, ABSENT), whole: ABSENT, noted: [], said: ABSENT } }
+
+/// The number of elements of a row, and element `i` as it is in the row.
+@inline
+priv fn row_size(h: Heap, row: Fragment) -> u64 { if row.root.word & LITERAL != 0 { h.size(row.root) } else { row.data[row.root.word >> 4] >> 8 } }
+@inline
+priv fn row_word(h: Heap, row: Fragment, i: u64) -> u64 { if row.root.word & LITERAL != 0 { h.word(row.root, i + 1) } else { row.data[(row.root.word >> 4) + 1 + i] } }
+
+/// What the first clause that fits answers for this row.
+priv fn run_spec(world: World, mut core: Core, mut p: Process, s: Spec, row: Fragment, mut a: Attempt) -> Option<Term> {
+    let before = p.heap.mark()
+    for c in s.clauses {
+        for i in 0..c.names.len() { a.values[i] = ABSENT }
+        a.whole = ABSENT
+        a.noted.clear()
+        a.said = ABSENT
+        if head_fits(mut p.heap, s, c.head, row, mut a) {
+            let holds = true
+            for g in c.guards {
+                if !(evaluate(world, mut core, mut p, s, c, g, row, mut a, false) is .Some(t) && t.is(TRUE)) {
+                    holds = false
+                    break
+                }
+            }
+            if holds {
+                let answer = truth(true)
+                for b in c.body { answer = evaluate(world, mut core, mut p, s, c, b, row, mut a, true) ?? atom(EXIT_SIGNAL) }
+                return .Some(answer)
+            }
+        }
+        p.heap.rewind(before)
+    }
+    .None
+}
+
+priv fn head_fits(mut h: Heap, s: Spec, at: u32, row: Fragment, mut a: Attempt) -> bool {
+    match s.steps[at.to_u64()] {
+        .Any => true
+        .Tuple { at, n } => {
+            if row_size(h, row) != n.to_u64() { return false }
+            for i in 0..n.to_u64() {
+                let word = row_word(h, row, i)
+                let step = s.parts[at.to_u64() + i]
+                // Most elements are decided without a copy.
+                match s.steps[step.to_u64()] {
+                    .Any => continue
+                    .Constant(c) => if !is_pointer(c.word) || !is_pointer(word) {
+                        if c.word != word { return false }
+                        continue
+                    }
+                    .Variable(v) => if a.values[v.to_u64()].word == ABSENT.word {
+                        a.values[v.to_u64()] = part(mut h, row, i)
+                        continue
+                    }
+                    _ => {}
+                }
+                if !fits_step(h, s, step, part(mut h, row, i), mut a) { return false }
+            }
+            true
+        }
+        _ => {
+            a.whole = h.import_copy(row)
+            fits_step(h, s, at, a.whole, mut a)
+        }
+    }
+}
+
+/// Whether a term looks as a step of a head demands.
+priv fn fits_step(h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {
+    let at = at
+    let t = t
+    loop {
+        match s.steps[at.to_u64()] {
+            .Any => return true
+            .Constant(c) => return c.word == t.word || is_pointer(c.word) && is_pointer(t.word) && h.equal(c, t, true)
+            .Variable(v) => {
+                let old = a.values[v.to_u64()]
+                if old.word == ABSENT.word {
+                    a.values[v.to_u64()] = t
+                    return true
+                }
+                return old.word == t.word || h.equal(old, t, true)
+            }
+            .Cons { head, tail } => {
+                if !t.is_cons() || !fits_step(h, s, head, h.head(t), mut a) { return false }
+                at = tail
+                t = h.tail(t)
+            }
+            .Tuple { at, n } => {
+                if !h.is_tuple(t) || h.size(t) != n.to_u64() { return false }
+                for i in 0..n.to_u64() { if !fits_step(h, s, s.parts[at.to_u64() + i], h.field(t, i), mut a) { return false } }
+                return true
+            }
+            .Map { at, n } => {
+                if !h.is_map(t) { return false }
+                let i = at.to_u64()
+                while i < at.to_u64() + n.to_u64() {
+                    let .Constant(key) = s.steps[s.parts[i].to_u64()] else { return false }
+                    let .Some(value) = find_in_map(h, t, key) else { return false }
+                    if !fits_step(h, s, s.parts[i + 1], value, mut a) { return false }
+                    i += 2
+                }
+                return true
+            }
+            _ => return false
+        }
+    }
+}
+
+priv fn find_in_map(h: Heap, m: Term, key: Term) -> Option<Term> {
+    if h.is_tree(m) { return tree_get(h, h.field(m, 1), key) }
+    for i in 0..h.map_size(m) { if is_key(h, flat_key(h, m, i), key) { return .Some(h.field(m, i + 1)) } }
+    .None
+}
+
+/// The value of an expression. A guard that fails has none. In a body `'EXIT'` stands for what fails, and the rest goes on.
+priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Clause, at: u32, row: Fragment, mut a: Attempt, in_body: bool) -> Option<Term> {
+    match s.steps[at.to_u64()] {
+        .Constant(t) => .Some(t)
+        .Variable(v) => .Some(a.values[v.to_u64()])
+        .Whole => {
+            if a.whole.word == ABSENT.word { a.whole = p.heap.import_copy(row) }
+            .Some(a.whole)
+        }
+        .All => {
+            let all: Vec<(u64, Term)> = []
+            for i in 0..c.names.len() { all.push((c.names[i], a.values[i])) }
+            all.sort_by { x, y => if x.0 < y.0 { .Less } else { .Greater } }
+            let items: Vec<Term> = []
+            for x in all { items.push(x.1) }
+            .Some(p.heap.list(items, NIL))
+        }
+        .Me => .Some(p.heap.address(p.me))
+        .Tuple { at, n } => {
+            let items: Vec<Term> = []
+            for i in 0..n.to_u64() { items.push(evaluate(world, mut core, mut p, s, c, s.parts[at.to_u64() + i], row, mut a, in_body)?) }
+            .Some(p.heap.tuple(items))
+        }
+        .Cons { head, tail } => {
+            let items: Vec<Term> = [evaluate(world, mut core, mut p, s, c, head, row, mut a, in_body)?]
+            let tail = tail
+            while s.steps[tail.to_u64()] is .Cons { head: next, tail: rest } {
+                items.push(evaluate(world, mut core, mut p, s, c, next, row, mut a, in_body)?)
+                tail = rest
+            }
+            let last = evaluate(world, mut core, mut p, s, c, tail, row, mut a, in_body)?
+            .Some(p.heap.list(items, last))
+        }
+        .Map { at, n } => {
+            let all: Vec<Entry> = []
+            let i = at.to_u64()
+            while i < at.to_u64() + n.to_u64() {
+                let key = evaluate(world, mut core, mut p, s, c, s.parts[i], row, mut a, in_body)?
+                all.push(Entry { key, value: evaluate(world, mut core, mut p, s, c, s.parts[i + 1], row, mut a, in_body)? })
+                i += 2
+            }
+            let unique = true
+            .Some(map_of(world, core, mut p.heap, move all, mut unique))
+        }
+        .Call { native, at, n } => {
+            let x = Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }
+            for i in 0..n.to_u64() {
+                let t = evaluate(world, mut core, mut p, s, c, s.parts[at.to_u64() + i], row, mut a, in_body)?
+                match i { 0 => x.a = t, 1 => x.b = t, _ => x.c = t }
+            }
+            let run = world.natives[native.to_u64()].run
+            let answer = run(world, mut core, mut p, x)
+            if answer.is_none() {
+                core.failure = NO_FAILURE
+                if in_body { return .Some(atom(EXIT_SIGNAL)) }
+            }
+            answer
+        }
+        .Both { at, n, stop, lazy } => {
+            let decided = false
+            for i in 0..n.to_u64() {
+                let t = evaluate(world, mut core, mut p, s, c, s.parts[at.to_u64() + i], row, mut a, in_body)?
+                if lazy && i + 1 == n.to_u64() { return .Some(t) }
+                let .Some(b) = as_truth(t) else { return if in_body { .Some(atom(EXIT_SIGNAL)) } else { .None } }
+                if b == stop {
+                    decided = true
+                    if lazy { break }
+                }
+            }
+            .Some(truth(decided == stop))
+        }
+        .Note { what, answer } => {
+            let t = evaluate(world, mut core, mut p, s, c, answer, row, mut a, in_body)?
+            if what == .Nothing { return .Some(t) }
+            a.noted.push(what)
+            if what == .Message { a.said = t }
+            .Some(truth(true))
+        }
+        .Any => .None
+    }
+}
+
+// ---- the functions for programs that have been read
+
+priv fn install_match_specs(mut vm: Vm) {
+    vm.native("ets", "match_spec_compile", 1, ets_match_spec_compile)
+    vm.native("ets", "is_compiled_ms", 1, ets_is_compiled_ms)
+    vm.native("ets", "match_spec_run_r", 3, ets_match_spec_run_r)
+    vm.native("erlang", "match_spec_test", 3, native_match_spec_test)
+}
+
+/// A reference to a specification that has been found to be right.
+priv fn compiled_spec(mut core: Core, mut h: Heap, t: Term) -> Term {
+    core.unique += 1
+    let f = h.export(t)
+    let bytes: Vec<u8> = Vec.with_capacity(16 + f.data.len() * 8)
+    bytes.push_u64_le(f.root.word)
+    bytes.push_u64_le(f.words.to_u64() << 32 | f.bytes.to_u64())
+    for w in f.data { bytes.push_u64_le(w) }
+    h.resource(core.unique, SPECIFICATION, move bytes)
+}
+priv fn specification_of(bytes: [u8]) -> Fragment {
+    let data: Vec<u64> = Vec.with_capacity(bytes.len() / 8)
+    let i: u64 = 16
+    while i < bytes.len() {
+        data.push(std.bytes.load_u64_le(bytes, i))
+        i += 8
+    }
+    let sizes = std.bytes.load_u64_le(bytes, 8)
+    Fragment { data, words: (sizes >> 32).to_u32(), bytes: (sizes & 0xffff_ffff).to_u32(), root: Term { word: std.bytes.load_u64_le(bytes, 0) } }
+}
+/// The specification that a reference stands for.
+priv fn spec_behind(mut h: Heap, t: Term) -> Option<Term> {
+    let i = h.as_resource(t, SPECIFICATION)?
+    let f = specification_of(h.blobs.all[i].bytes)
+    .Some(h.import_copy(f))
+}
+
+priv fn ets_match_spec_compile(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !read_spec(world, core, mut p.heap, a.a, .Table).wrong.is_empty() { return .None }
+    .Some(compiled_spec(mut core, mut p.heap, a.a))
+}
+priv fn ets_is_compiled_ms(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.as_resource(a.a, SPECIFICATION) is .Some(_))) }
+priv fn ets_match_spec_run_r(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let spec = spec_behind(mut p.heap, a.b)?
+    let r = read_spec(world, core, mut p.heap, spec, .Table)
+    let all = p.heap.items(a.a)?
+    let t = Attempt.new(r.spec)
+    let list = a.c
+    for o in all {
+        if !p.heap.is_tuple(o) { return .None }
+        let row = p.heap.export(o)
+        if run_spec(world, mut core, mut p, r.spec, row, mut t) is .Some(answer) { list = p.heap.cons(answer, list) }
+        p.heap.blobs.drop(move row)
+    }
+    .Some(list)
+}
+
+priv fn native_match_spec_test(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let calls = if a.c.is(TRACE) { true } else if core.atoms.name(a.c.as_atom()?) == "table" { false } else { return .None }
+    let against = if calls { p.heap.tuple(p.heap.items(a.a)?) } else { a.a }
+    let r = read_spec(world, core, mut p.heap, a.b, if calls { .Calls } else { .Table })
+    let errors: Vec<Term> = []
+    for text in r.wrong {
+        let characters: Vec<Term> = []
+        for c in std.text.chars(text) { characters.push(count(c.to_u64())) }
+        let string = p.heap.list(characters, NIL)
+        errors.push(p.heap.tuple([atom(ERROR), string]))
+    }
+    let errors = p.heap.list(errors, NIL)
+    if !r.wrong.is_empty() { return .Some(p.heap.tuple([atom(ERROR), errors])) }
+    if !p.heap.is_tuple(against) {
+        // Only a head that takes anything fits.
+        return .Some(p.heap.tuple([atom(OK), truth(false), NIL, errors]))
+    }
+    let row = p.heap.export(against)
+    let t = Attempt.new(r.spec)
+    let found = run_spec(world, mut core, mut p, r.spec, row, mut t)
+    p.heap.blobs.drop(move row)
+    let answer = truth(false)
+    let flags: Vec<Term> = []
+    if found is .Some(last) {
+        answer = if !calls { last } else if t.said.word != ABSENT.word { t.said } else { truth(true) }
+        if t.noted.contains(.ReturnTrace) { flags.push(atom(core.atoms.intern("return_trace"))) }
+        if t.noted.contains(.ExceptionTrace) { flags.push(atom(core.atoms.intern("exception_trace"))) }
+    }
+    let flags = p.heap.list(flags, NIL)
+    .Some(p.heap.tuple([atom(OK), answer, flags, errors]))
+}

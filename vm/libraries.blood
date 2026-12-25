@@ -1,0 +1,837 @@
+/// Native libraries: loading them, calling their functions and answering what they ask while they run.
+///
+/// A library is machine code that was made for the BEAM. It runs in the host's half in C, [[Gate]], on a stack of its own, and sees
+/// the heap of the process as memory that it may read. What it adds to that heap it writes down over there, with the offsets it will
+/// have here, and before anything else happens the engine appends it. So a heap never changes under a library, and the library never
+/// under the engine.
+///
+/// Whatever needs to know more about terms than where they are, such as a key in a map, a comparison or a new atom, is a question to
+/// this file. The questions and their numbers are listed in `vm/nif/library.h`.
+namespace vm
+
+/// The host's half. The engine itself cannot run machine code: whoever gives it a turn lends it this, with
+/// [[Vm.execute_with_libraries]], and without it no library can be loaded.
+pub shareable service Gate {
+    /// Begins a job, or goes on after an answer, until the library wants something or is done: [[Core.talk]] says what. With it
+    /// go the words and bytes of the heap that was asked about, and the literals.
+    fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32
+    /// Hands over what was added to an environment.
+    fn take(number: u64, mut words: [u64], mut bytes: [u8])
+    /// What a thread of a library asks, or 0. And the answer.
+    fn stranger(mut talk: [u64]) -> u32
+    fn answer(talk: [u64], words: [u64], mut bytes: [u8])
+    /// A process has ended that the library half knows as alive.
+    fn gone(process: u64)
+    /// The address of a copy that the library frees, that of the bytes themselves, and the bytes that are at an address.
+    fn keep(bytes: [u8]) -> u64
+    fn address(bytes: [u8]) -> u64
+    fn fetch(mut bytes: [u8], from: u64)
+    /// Opens the library at this path and says what is in it, or answers 0 and says why not.
+    fn open(path: [u8], mut why: [u8], mut about: [u64]) -> u64
+    fn name(library: u64, which: u32, mut to: [u8]) -> u64
+    fn function(library: u64, i: u64, mut to: [u8], mut about: [u64]) -> u64
+    fn adopt(library: u64, module: u64)
+    fn close(library: u64)
+    /// The next library after this one, from 0 on, that wants to be told when everything ends.
+    fn last_words(library: u64) -> u64
+    /// What the first clocks of [[Clock]] say: so many of them.
+    fn clock(mut to: [i64], n: u32)
+    /// How many files are in a state that cannot be, are waited for, belong to drivers and to libraries, and have something to read or
+    /// write that nobody has dealt with yet; then the bytes that takes, and how many files there can be.
+    fn files(mut to: [u64])
+    /// `atan2` of the C library.
+    fn angle(y: f64, x: f64) -> f64
+}
+
+/// Not a function of a library: [[run]] wants to know what time it is, and goes on in the same turn.
+priv const THE_TIME: u32 = 4_294_967_295
+
+priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
+    let now: [i64; 3] = [0, 0, core.clock.used]
+    if how == .Steady {
+        Gate.clock(mut now, 1)
+        return core.clock.move_to(now[0])
+    }
+    Gate.clock(mut now, if how == .AtAll { 3 } else { 2 })
+    core.clock.tell(now[0], now[1])
+    core.clock.used = now[2]
+}
+
+/// A function that a library may take over: every one of a module that calls `erlang:load_nif/2`.
+@derive(Copy)
+priv struct Foreign {
+    /// In [[World.functions]], and the version of the module.
+    function: u32, unit: u32, arity: u32,
+    /// Where the machine code is, or 0, and which library it is in.
+    address: u64, library: u64,
+}
+
+/// Why the interpreter stops in the middle of a turn: only somebody who holds the [[Gate]] can do what comes next.
+@derive(Copy)
+priv enum Outside {
+    Nothing,
+    /// Load a library: the arguments of `erlang:load_nif/2` wait in [[Process.saved]].
+    Load,
+    /// Load a driver: the arguments of `erl_ddll:try_load/3` wait in the same place.
+    Driver,
+    /// Look at the clocks. Then the instruction where the turn stopped comes again.
+    Clock { how: Looks },
+    /// Count the files that ports and libraries wait for, for `check_io` or for OTP's own tests.
+    Files { for_tests: bool },
+    /// Ask the C library for `math:atan2/2`.
+    Angle { y: f64, x: f64 },
+}
+
+/// A library that a module has loaded.
+@derive(Copy)
+priv struct Library { unit: u32, module: u32, at: u64 }
+
+/// Something a library has to do that no process has called for.
+@derive(Copy)
+priv enum LibraryJob { Unload { library: u64 }, Release { resource: u64 }, Down { reference: u64 }, Halt { library: u64 }, Drop { driver: u64 } }
+
+// What the C half says, and what it is told: `vm/nif/library.h`.
+priv const JOB_DONE: u32 = 1
+priv const JOB_RAISED: u32 = 2
+priv const DO_CALL: u64 = 1
+priv const DO_LOAD: u64 = 2
+priv const DO_UPGRADE: u64 = 3
+priv const DO_UNLOAD: u64 = 4
+priv const DO_RELEASE: u64 = 5
+priv const DO_DOWN: u64 = 6
+priv const DO_HALT: u64 = 7
+/// Where in [[Core.talk]] a question or an answer begins.
+priv const SAID: u64 = 4
+
+// ---- jobs
+
+/// Sets up a job. The arguments are terms of the heap that is about to be shown.
+priv fn begin_job(mut core: Core, what: u64, library: u64, at: u64, me: u64, arguments: u64) {
+    core.talk[0] = what
+    core.talk[1] = library
+    core.talk[2] = at
+    core.talk[3] = me
+    core.talk[4] = arguments
+}
+
+/// Lets the library work until its job is done. Answers how it ended, and what it says about that is in [[Core.talk]].
+priv fn converse(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>) -> u32 needs { Gate } {
+    let code = Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes)
+    go_on(world, mut core, mut h, mut cx, code)
+}
+/// The job has said something: it goes on until it is done.
+priv fn go_on(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, said: u32) -> u32 needs { Gate } {
+    let code = said
+    loop {
+        if core.talk[3] == 1 {
+            settle(core.talk, mut h)
+            if code <= 3 { return code }
+            if code == 38 { serve_strangers(world, mut core, mut h, mut cx) } else if code >= 42 { answer_aside(world, mut core, mut h, code, mut cx) } else { answer(world, mut core, mut h, code, mut cx) }
+            code = Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes)
+        } else {
+            let number = core.talk[0]
+            let other = open_environment(mut core, number)
+            lend(mut other, mut h)
+            settle(core.talk, mut other)
+            answer_apart(world, mut core, mut other, h, code, mut cx)
+            code = Gate.go(mut core.talk, other.own.words, mut other.own.bytes, other.literals.words, mut other.literals.bytes)
+            lend(mut other, mut h)
+            close_environment(mut core, number, move other)
+        }
+    }
+}
+
+/// What is not the heap's own goes from one to the other.
+@inline
+priv fn lend(mut a: Heap, mut b: Heap) {
+    std.mem.swap(mut a.literals, mut b.literals)
+    std.mem.swap(mut a.blobs, mut b.blobs)
+}
+
+/// Appends what the library has added.
+@inline
+priv fn settle(talk: [u64], mut h: Heap) needs { Gate } {
+    if talk[1] == 0 && talk[2] == 0 { return }
+    let words = h.own.words.len()
+    let bytes = h.own.bytes.len()
+    for _ in 0..talk[1] { h.own.words.push(0) }
+    push_zeros(mut h.own.bytes, talk[2])
+    Gate.take(talk[0], mut h.own.words[words..], mut h.own.bytes[bytes..])
+}
+
+/// The heap of an environment that a library has made. It is here once anything about it was asked.
+priv fn open_environment(mut core: Core, number: u64) -> Heap {
+    while core.environments.len() <= number { core.environments.push(Heap.new()) }
+    std.mem.replace(mut core.environments[number], Heap.new())
+}
+priv fn close_environment(mut core: Core, number: u64, move h: Heap) { core.environments[number] = move h }
+
+/// Answers all that other threads ask. `h` only lends what every heap needs.
+priv fn serve_strangers(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    loop {
+        let code = Gate.stranger(mut core.talk)
+        if code == 0 { return }
+        let has = core.talk[3] == 0
+        let number = core.talk[0]
+        let other = if has { open_environment(mut core, number) } else { Heap.new() }
+        lend(mut other, mut h)
+        settle(core.talk, mut other)
+        answer_apart(world, mut core, mut other, h, code, mut cx)
+        Gate.answer(core.talk, other.own.words, mut other.own.bytes)
+        if !has { other.rewind(EMPTY) }
+        lend(mut other, mut h)
+        if has { close_environment(mut core, number, move other) }
+    }
+}
+/// Questions without an environment, of drivers. The library counts on it that the heap of its call stays as it is.
+priv fn answer_aside(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    let aside = Heap.new()
+    lend(mut aside, mut h)
+    answer_any(world, mut core, mut aside, code, mut cx)
+    aside.rewind(EMPTY)
+    lend(mut aside, mut h)
+}
+
+/// Does what has to be done for libraries apart from any call: ending resources, telling them of processes that have ended,
+/// answering their threads. The host calls this now and then, and each turn does at its end.
+pub fn Vm.work_off(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    while vm.core.gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+    let h = Heap.new()
+    std.mem.swap(mut vm.core.literals, mut h.literals)
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    serve_strangers(vm.world, mut vm.core, mut h, mut cx)
+    loop {
+        take_ended(mut vm.core, mut h.blobs)
+        let .Some(job) = vm.core.library_jobs.try_pop() else { break }
+        match job {
+            .Unload { library } => begin_job(mut vm.core, DO_UNLOAD, library, 0, 0, 0)
+            .Release { resource } => begin_job(mut vm.core, DO_RELEASE, 0, resource, 0, 0)
+            .Down { reference } => begin_job(mut vm.core, DO_DOWN, 0, reference, 0, 0)
+            .Halt { library } => begin_job(mut vm.core, DO_HALT, library, 0, 0, 0)
+            .Drop { driver } => {
+                drop_driver(vm.world, mut vm.core, mut h, mut cx, driver)
+                h.rewind(EMPTY)
+                continue
+            }
+        }
+        let _ = converse(vm.world, mut vm.core, mut h, mut cx)
+        h.rewind(EMPTY)
+    }
+    std.mem.swap(mut vm.core.literals, mut h.literals)
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+}
+/// Whether there is something of that kind to do.
+@inline
+fn Core.has_library_jobs(core: Core) -> bool { !core.library_jobs.is_empty() || !core.resources.is_empty() && core.blobs.has_ended() }
+
+/// Resources of libraries that nothing leads to any more.
+priv fn take_ended(mut core: Core, mut blobs: Blobs) {
+    if !blobs.has_ended() { return }
+    let i: u64 = 0
+    while i < blobs.more[0].ended.len() {
+        if blobs.more[0].ended[i].kind != MEMORY && blobs.more[0].ended[i].kind != MEMORY_BYTES {
+            i += 1
+            continue
+        }
+        if blobs.more[0].ended.try_remove(i) is .Some(e) { let_go(mut core, e) }
+    }
+}
+/// Neither terms nor a binary lead to this resource any more.
+priv fn let_go(mut core: Core, e: Ended) {
+    let resource = std.bytes.load_u64_le(e.bytes, 0)
+    if e.kind == MEMORY { let _ = core.resources.remove(resource) }
+    core.library_jobs.push(.Release { resource })
+}
+
+/// What a monitor of a library waited for has happened.
+pub fn Vm.watch_ended(mut vm: Vm, reference: u64, move reason: Fragment) {
+    vm.core.blobs.drop(move reason)
+    if vm.core.library_watches.remove(reference).is_some() { vm.core.library_jobs.push(.Down { reference }) }
+}
+/// Those libraries that want to know that everything ends are told by the next [[work_off]].
+fn Vm.last_words(mut vm: Vm) needs { Gate } {
+    let library = Gate.last_words(0)
+    while library != 0 {
+        vm.core.library_jobs.push(.Halt { library })
+        library = Gate.last_words(library)
+    }
+}
+/// Whether [[Vm.work_off]] would do something, apart from what other threads ask.
+pub fn Vm.has_library_work(vm: Vm) -> bool { vm.core.has_library_jobs() }
+/// Whether there is any library or driver, so that somebody who is not a process may want something.
+pub fn Vm.has_libraries(vm: Vm) -> bool { !vm.core.libraries.is_empty() || !vm.core.doors.is_empty() || vm.core.drivers.len() > 1 || !vm.core.library_jobs.is_empty() }
+
+// ---- calls
+
+/// How a call into a library ended.
+priv enum Called {
+    Returned,
+    Raised,
+    /// Another function of the library goes on, in another turn. Its arguments are in the X registers.
+    Later { arguments: u64 },
+}
+
+priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, entry: u32) -> Called needs { Gate } {
+    let f = core.foreign[entry.to_u64()]
+    let arity = f.arity.to_u64()
+    let at = f.address
+    let n = arity
+    if p.later.0 != 0 {
+        at = p.later.0
+        n = p.later.1
+        p.later = (0, 0)
+    }
+    core.talk[0] = DO_CALL
+    core.talk[1] = f.library
+    core.talk[2] = at
+    core.talk[3] = p.me
+    core.talk[4] = n
+    for i in 0..n { core.talk[5 + (i & 255)] = core.x[i & 255] }
+    let code = Gate.go(mut core.talk, p.heap.own.words, mut p.heap.own.bytes, p.heap.literals.words, mut p.heap.literals.bytes)
+    // Most functions ask nothing and add nothing.
+    if code != JOB_DONE || core.talk[1] | core.talk[2] != 0 { code = go_on(world, mut core, mut p.heap, mut cx, code) }
+    let spent = core.talk[SAID + 7]
+    if spent > 0 { cx.charge((spent * 40).to_u32()) }
+    let word = core.talk[SAID]
+    if code == JOB_DONE && word != TAG_HEADER {
+        core.x[0] = word
+        return .Returned
+    }
+    if code == JOB_DONE || code == JOB_RAISED {
+        let items: Vec<Term> = []
+        for i in 0..arity { items.push(Term { word: core.x[i] }) }
+        let list = p.heap.list(items, NIL)
+        let about = world.functions[f.function.to_u64()]
+        core.failure = Failure { reason: if code == JOB_DONE { atom(BADARG) } else { Term { word } }, top: p.heap.tuple([atom(about.module), atom(about.function), list, NIL]), from: 0, ..NO_FAILURE }
+        return .Raised
+    }
+    p.later = (word, core.talk[SAID + 1])
+    let all = Term { word: core.talk[SAID + 5] }
+    for i in 0..p.later.1 { core.x[i] = p.heap.field(all, i).word }
+    .Later { arguments: p.later.1 }
+}
+
+// ---- questions
+
+/// The environment that asks is the one of the call, whose heap is `h`.
+priv fn answer(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    if code == 25 {
+        // Into the heap of the call, from an environment.
+        let t = Term { word: core.talk[SAID + 1] }
+        let from = core.talk[SAID]
+        core.talk[SAID] = copy_term(core.environments[from].own.words, core.environments[from].own.bytes, [], mut h.own, mut h.blobs, t, false).word
+        return
+    }
+    answer_any(world, mut core, mut h, code, mut cx)
+}
+/// It is another one, and `call` is the heap of the call.
+priv fn answer_apart(world: World, mut core: Core, mut h: Heap, call: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    if code == 25 {
+        let t = Term { word: core.talk[SAID + 1] }
+        let from = core.talk[SAID]
+        core.talk[SAID] = (if core.talk[SAID + 2] == 1 { copy_literal(mut h, t) } else if core.talk[SAID + 3] == 1 { copy_term(call.own.words, call.own.bytes, [], mut h.own, mut h.blobs, t, false) } else {
+            copy_term(core.environments[from].own.words, core.environments[from].own.bytes, [], mut h.own, mut h.blobs, t, false)
+        }).word
+        // The literals of a module may move, and no environment outlives that.
+        let from = h.own.words.len()
+        plant_literals(mut h, 0)
+        return
+    }
+    answer_any(world, mut core, mut h, code, mut cx)
+}
+
+/// A copy of a literal on the heap.
+priv fn copy_literal(mut h: Heap, t: Term) -> Term {
+    if t.word & LITERAL == 0 || !is_pointer(t.word) { return t }
+    // Among the literals, pointers have the mark. Without it they are what `copy_term` follows.
+    let words: Vec<u64> = []
+    let todo: Vec<(u64, u64)> = []
+    let bytes: Vec<u8> = []
+    let root = literal_object(h.literals, mut words, mut bytes, t.word, mut todo)
+    while todo.try_pop() is .Some(next) { words[next.0] = literal_object(h.literals, mut words, mut bytes, next.1, mut todo) }
+    copy_term(words, bytes, [], mut h.own, mut h.blobs, Term { word: root }, false)
+}
+/// Copies one object, notes which of its words are still pointers to literals, and answers a pointer to the copy.
+priv fn literal_object(literals: Literals, mut words: Vec<u64>, mut bytes: Vec<u8>, pointer: u64, mut todo: Vec<(u64, u64)>) -> u64 {
+    let from = pointer >> 4
+    let at = words.len()
+    let is_cell = pointer & 7 == TAG_CONS
+    let n = if is_cell { 2 } else { 1 + (literals.words[from] >> 8) }
+    let kind = if is_cell { 0 } else { literals.words[from] >> 4 & 15 }
+    for i in 0..n {
+        let w = literals.words[from + i]
+        words.push(w)
+        if (is_cell || i > 0 && kind < KIND_RAW) && is_pointer(w) { todo.push((at + i, w)) }
+    }
+    if kind == KIND_CHUNK && !is_cell {
+        let start = literals.words[from + 1]
+        words[at + 1] = bytes.len()
+        bytes.push_bytes(literals.bytes[start..start + literals.words[from + 2]])
+    }
+    at << 4 | pointer & 7
+}
+/// Replaces pointers to literals by copies, from word `from` on.
+priv fn plant_literals(mut h: Heap, from: u64) {
+    let i = from
+    while i < h.own.words.len() {
+        let w = h.own.words[i]
+        if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+            i += 1 + (w >> 8)
+            continue
+        }
+        if w == header(KIND_BITS, 3) && h.own.words[i + 1] & LITERAL != 0 {
+            // A part of a literal: the bytes it needs, in a chunk of their own.
+            let chunk = h.own.words[i + 1] >> 4
+            let first = h.own.words[i + 2] >> 4
+            let used = (first % 8 + (h.own.words[i + 3] >> 4) + 7) / 8
+            let start = h.literals.words[chunk + 1] + first / 8
+            let new = new_chunk(mut h, h.own.bytes.len(), used, used)
+            h.own.bytes.push_bytes(h.literals.bytes[start..start + used])
+            h.own.words[i + 1] = new.word
+            h.own.words[i + 2] = first % 8 << 4
+            i += 4
+            continue
+        }
+        if is_pointer(w) && w & LITERAL != 0 {
+            let copied = copy_literal(mut h, Term { word: w })
+            h.own.words[i] = copied.word
+        }
+        i += 1
+    }
+}
+
+priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    let a = Term { word: core.talk[SAID] }
+    let b = Term { word: core.talk[SAID + 1] }
+    let c = Term { word: core.talk[SAID + 2] }
+    match code {
+        // An atom by its name, 0 if there is none.
+        10 => core.talk[SAID] = library_atom(mut core, a.word, b.word, core.talk[SAID + 2] == 1, core.talk[SAID + 3] == 1)
+        11 => {
+            let name = std.bytes.of_str(core.atoms.name(a.word.to_u32()))
+            core.talk[SAID] = Gate.keep(name)
+            core.talk[SAID + 1] = name.len()
+        }
+        // The address of a long binary, and the resource it is in. It must not move as long as anything leads to it.
+        12 => {
+            h.blobs.all[a.word].lent = true
+            core.talk[SAID] = Gate.address(h.blobs.all[a.word].bytes)
+            core.talk[SAID + 1] = if h.blobs.all[a.word].kind == MEMORY_BYTES { h.blobs.all[a.word].owner } else { 0 }
+            core.talk[SAID + 2] = h.blobs.all[a.word].bytes.len()
+        }
+        13 => {
+            let bytes: Vec<u8> = std.Vec.zeroed_u8(b.word)
+            if a.word != 0 {
+                Gate.fetch(mut bytes, a.word)
+            }
+            let i = h.blobs.add(move bytes)
+            h.blobs.all[i.to_u64()].lent = true
+            if c.word != 0 {
+                h.blobs.all[i.to_u64()].kind = MEMORY_BYTES
+                h.blobs.all[i.to_u64()].owner = c.word
+            }
+            h.hold(i)
+            let chunk = new_chunk(mut h, OUTSIDE | i.to_u64(), 0, 0)
+            core.talk[SAID] = h.view_bits(Span { chunk, first: 0, bits: b.word * 8 }).word
+            core.talk[SAID + 1] = Gate.address(h.blobs.all[i.to_u64()].bytes)
+        }
+        14 => core.talk[SAID] = if h.equal(a, b, true) { 1 } else { 0 }
+        15 => core.talk[SAID] = match compare(world, core.atoms, h, a, b, false) { .Less => std.u64.MAX, .Equal => 0, .Greater => 1 }
+        16 => core.talk[SAID] = if a.word == 2 { portable_hash(world, core, h, b).to_u64() & 0x7ff_ffff } else { mixed(term_hash(h, b) ^ c.word) & 0xffff_ffff }
+        17 => {
+            core.talk[SAID] = 0
+            if map_get(world, core, h, a, b) is .Some(t) { found_term(mut core, t) }
+        }
+        18 => found_term(mut core, map_put(world, core, mut h, a, b, c))
+        19 => {
+            core.talk[SAID] = 0
+            if map_get(world, core, h, a, b).is_some() { found_term(mut core, map_put(world, core, mut h, a, b, c)) }
+        }
+        20 => found_term(mut core, map_remove(world, core, mut h, a, b))
+        21 => {
+            let entries: Vec<Entry> = []
+            for i in 0..h.size(a) { entries.push(Entry { key: h.field(a, i), value: h.field(b, i) }) }
+            let unique = true
+            let map = map_of(world, core, mut h, move entries, mut unique)
+            core.talk[SAID] = 0
+            if unique { found_term(mut core, map) }
+        }
+        22 => {
+            let all = h.entries(a)
+            let t = h.begin(KIND_TUPLE, 2 * all.len())
+            for e in all {
+                h.push(e.key)
+                h.push(e.value)
+            }
+            core.talk[SAID] = t.word
+        }
+        23 => {
+            let out = std.bytes.Bytes.new()
+            let _ = encode(world, core, h, a, 2, false, mut out)
+            let whole: Vec<u8> = [131]
+            whole.push_bytes(out.view_of())
+            core.talk[SAID] = Gate.keep(whole)
+            core.talk[SAID + 1] = whole.len()
+        }
+        24 => {
+            let bytes: Vec<u8> = std.Vec.zeroed_u8(b.word)
+            Gate.fetch(mut bytes, a.word)
+            core.talk[SAID] = 0
+            let compressed = bytes.len() > 1 && bytes[1] == 80
+            if compressed && core.talk[SAID + 3] == 0 { } else if decode_whole(world, mut core, mut h, bytes, c.word != 0) is .Some(found) {
+                core.talk[SAID] = found.1
+                core.talk[SAID + 1] = found.0.word
+            }
+        }
+        // To a process, from which nobody hears if it is gone.
+        26 => {
+            let there = cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
+            if there {
+                let message = h.export(b)
+                signal(mut h.blobs, mut cx, a.word, .Term(move message))
+                // From a thread, which will not ask again.
+                if core.talk[SAID + 4] == 1 { let _ = core.known_outside.insert(a.word, true) }
+            }
+            if c.word == 2 || c.word == 1 && there { h.rewind(EMPTY) }
+            core.talk[SAID] = if there { 1 } else { 0 }
+        }
+        // To a port, as a command.
+        39 => {
+            let from = core.talk[SAID + 3]
+            core.talk[SAID] = 0
+            if port_is_open(core, a.word) {
+                let pieces = if front(core, a.word) is .Some(d) { d.can & TAKES_PIECES != 0 } else { false }
+                if cut(h, b, pieces) is .Some(output) {
+                    let (bytes, sizes) = move output
+                    let work = note_command(mut core, a.word, bytes.len()) << 8 | COMMAND
+                    let t = output_term(mut h, move bytes, sizes, .None)
+                    let data = h.export(t)
+                    signal(mut h.blobs, mut cx, a.word, .Do { from, reference: 0, work, data })
+                    core.talk[SAID] = 1
+                }
+                if c.word == 1 { h.rewind(EMPTY) }
+            }
+        }
+        27 => core.talk[SAID] = if cx.is_alive(pid_of(a.word)) { 1 } else { 0 }
+        28 => {
+            let found = core.names.lookup(a.word.to_u32()) ?? 0
+            core.talk[SAID] = if found != 0 && (found & PORT != 0) == (b.word == 1) { found } else { 0 }
+        }
+        29 => {
+            core.unique += 1
+            core.talk[SAID] = h.raw(KIND_REFERENCE, core.unique).word
+        }
+        30 => {
+            core.unique += 1
+            core.talk[SAID] = count(core.unique).word
+        }
+        31 | 32 => {
+            look_at_clocks(mut core, if code == 32 { .AtAll } else { .AtClock })
+            let us = if code == 31 { core.next_now() } else { (core.clock.used / 1000).to_u64() }
+            core.talk[SAID] = h.three_times(us).word
+        }
+        33 => resource_term(mut core, mut h, a.word, b.word)
+        34 => {
+            core.talk[SAID] = 0
+            if a.word & PORT == 0 && cx.is_alive(pid_of(a.word)) {
+                core.unique += 1
+                core.talk[SAID] = core.unique
+                core.library_watches.insert(core.unique, a.word)
+                // For a driver, its port hears of it.
+                signal(mut h.blobs, mut cx, a.word, .Monitor { from: if b.word != 0 { b.word } else { HOST }, reference: core.unique })
+            }
+        }
+        35 => {
+            if core.library_watches.remove(a.word) is .Some(to) { signal(mut h.blobs, mut cx, to, .Demonitor { reference: a.word }) }
+        }
+        36 => {
+            let text = show(world, core, h, a, true)
+            core.talk[SAID] = Gate.keep(text)
+            core.talk[SAID + 1] = text.len()
+        }
+        37 => h.rewind(EMPTY)
+        40 => core.talk[SAID] = beam_size(h, a)
+        // The value of an environment variable, as `os:putenv/2` has left it, and its length plus 1.
+        41 => {
+            let name: Vec<u8> = Vec.filled(b.word, 0)
+            Gate.fetch(mut name, a.word)
+            core.talk[SAID + 1] = 0
+            if variable(core, name) is .Some(i) {
+                core.talk[SAID] = Gate.keep(core.environment[i].1)
+                core.talk[SAID + 1] = core.environment[i].1.len() + 1
+            }
+        }
+        42 => {
+            look_at_clocks(mut core, .AtClock)
+            core.talk[SAID] = core.next_now()
+        }
+        // Something happened to a port, or no thread needs some driver any more.
+        43 => if a.word == 0 { look_at_drivers(mut core) } else { signal(mut h.blobs, mut cx, a.word, .Wake) }
+        44 => {
+            let name = fetched(c.word, core.talk[SAID + 3])
+            core.talk[SAID] = port_of_driver(world, mut core, mut h, mut cx, a.word, b.word, name)
+        }
+        45 => log_text(world, mut core, mut h, mut cx, fetched(a.word, b.word))
+        46 => {
+            let value = fetched(c.word, core.talk[SAID + 3])
+            set_variable(mut core, fetched(a.word, b.word), move value)
+        }
+        47 => lock_driver(mut core, mut h, mut cx, a.word)
+        48 => add_driver(mut core, a.word, fetched(b.word, c.word), core.talk[SAID + 3])
+        49 => if driver_at(core, a.word) is .Some(i) { let _ = core.drivers.try_remove(i) }
+        _ => { }
+    }
+}
+
+/// The bytes at an address of the host's half.
+priv fn fetched(at: u64, n: u64) -> Vec<u8> needs { Gate } {
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    Gate.fetch(mut bytes, at)
+    bytes
+}
+
+priv fn found_term(mut core: Core, t: Term) {
+    core.talk[SAID] = 1
+    core.talk[SAID + 1] = t.word
+}
+
+/// The number of an atom, plus 1.
+priv fn library_atom(mut core: Core, at: u64, n: u64, make: bool, is_utf8: bool) -> u64 needs { Gate } {
+    if n > 1020 { return 0 }
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    Gate.fetch(mut bytes, at)
+    if !is_utf8 { for b in bytes { if b >= 0x80 {
+        bytes = from_latin1(bytes)
+        break
+    } } }
+    let .Ok(name) = try std.text.from_utf8_slice(bytes) else { return 0 }
+    if characters(bytes) > MAX_ATOM { return 0 }
+    if make { return core.atoms.intern(name).to_u64() + 1 }
+    if core.atoms.find(name) is .Some(i) { i.to_u64() + 1 } else { 0 }
+}
+
+/// A term that leads to a resource. All of them share an entry of [[Blobs]] for as long as there is one, and the reference.
+priv fn resource_term(mut core: Core, mut h: Heap, resource: u64, number: u64) {
+    // An entry may have ended since the last turn.
+    take_ended(mut core, mut h.blobs)
+    let new = false
+    let i: u32 = 0
+    let reference = number
+    if core.resources.lookup(resource) is .Some(there) { i = there } else {
+        let bytes: Vec<u8> = []
+        bytes.push_u64_le(resource)
+        if reference == 0 {
+            core.unique += 1
+            reference = core.unique
+        }
+        let _ = h.resource(reference, MEMORY, move bytes)
+        i = h.blobs.place_of(reference) ?? 0
+        let _ = core.resources.insert(resource, i)
+        new = true
+    }
+    core.talk[SAID] = h.to_resource(reference, i).word
+    core.talk[SAID + 1] = reference
+    core.talk[SAID + 2] = i.to_u64()
+    core.talk[SAID + 3] = if new { 1 } else { 0 }
+}
+
+// ---- loading
+
+/// `erlang:load_nif/2`, which only the module itself can call.
+priv fn act_load_nif(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let path = text_of(p.heap, a.a)?
+    if world.hosted.contains(world.function_at(p.pc)?.module) { return .Some(atom(OK)) }
+    if !world.has_gate { return .Some(load_failed(mut core, mut p.heap, LibraryError { what: "load_failed", text: std.bytes.of_str("Failed to load NIF library $path: this runtime runs no machine code") })) }
+    core.outside = .Load
+    p.pause = true
+    .None
+}
+priv fn load_failed(mut core: Core, mut h: Heap, e: LibraryError) -> Term {
+    let list = character_list(mut h, e.text, NIL)
+    let why = h.tuple([atom(core.atoms.intern(e.what)), list])
+    h.tuple([atom(ERROR), why])
+}
+
+/// A turn of a process that may call libraries. A host that has any uses this instead of [[Engine.execute]].
+pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
+    if p.pc == RELAY && vm.core.doors.contains(cx.self_pid().raw() | PORT) {
+        let done = port_turn(mut vm, mut p, mut cx)
+        if vm.core.has_library_jobs() { vm.work_off(mut cx) }
+        return move done
+    }
+    if !begin_turn(mut vm, mut p, mut cx) { return rest(mut vm, mut p, mut cx) }
+    let outcome: actor.Execution<Fragment> = .Yielded
+    loop {
+        outcome = run(vm.world, mut vm.core, mut p, mut cx) { world, mut core, mut p, mut cx, entry =>
+            if entry == THE_TIME {
+                look_at_clocks(mut core, .Steady)
+                Called.Returned
+            } else { call_foreign(world, mut core, mut p, mut cx, entry) }
+        }
+        match std.mem.replace(mut vm.core.outside, .Nothing) {
+            .Nothing => break
+            .Clock { how } => {
+                look_at_clocks(mut vm.core, how)
+                vm.core.clock.fresh = true
+                take_saved(mut vm.core, mut p)
+            }
+            .Files { for_tests } => {
+                let seen: [u64; 7] = [0; 7]
+                Gate.files(mut seen)
+                let t = if for_tests { numbers_of(mut p.heap, seen[0..4]) } else { check_io(mut vm.core, mut p.heap, seen) }
+                p.keep(0, t)
+                take_saved(mut vm.core, mut p)
+            }
+            .Angle { y, x } => {
+                let t = p.heap.float(Gate.angle(y, x))
+                p.keep(0, t)
+                take_saved(mut vm.core, mut p)
+            }
+            .Load => {
+                let t = load_library(vm.world, mut vm.core, mut p, mut cx)
+                p.keep(0, t)
+                take_saved(mut vm.core, mut p)
+            }
+            .Driver => {
+                let t = try_load(vm.world, mut vm.core, mut p, mut cx)
+                p.keep(0, t)
+                take_saved(mut vm.core, mut p)
+            }
+        }
+    }
+    outcome = end_turn(mut vm, mut p, mut cx, move outcome)
+    // Whoever has purged a module sees that its library is gone.
+    if vm.core.has_library_jobs() { vm.work_off(mut cx) }
+    move outcome
+}
+
+/// The version of the interface that a release of OTP has: 2.17 in OTP 28 and 2.18 in OTP 29.
+pub fn interface_version(release: str) -> i32 { if release == "28" { 17 } else { 18 } }
+
+priv struct LibraryError { what: str, text: Vec<u8> }
+priv fn library_error(what: str, text: str) -> Result<(), LibraryError> { .Err(LibraryError { what: what.clone(), text: std.bytes.of_str(text) }) }
+
+/// Does what `load_nif` asks for, and answers what it returns.
+priv fn load_library(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> Term needs { Gate } {
+    let path = text_of(p.heap, Term { word: p.saved[0] }) ?? ""
+    let info = Term { word: p.saved[1] }
+    let .Some(f) = world.function_at(p.pc) else { return NIL }
+    let .Some(unit) = world.unit_at(p.pc) else { return NIL }
+    match move open_library(world, mut core, mut p, mut cx, f.module, unit, path, info) {
+        .Ok(_) => atom(OK)
+        .Err(e) => load_failed(mut core, mut p.heap, e)
+    }
+}
+priv fn open_library(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, module: u32, unit: u32, path: str, info: Term) -> Result<(), LibraryError> needs { Gate } {
+    for l in core.libraries { if l.unit == unit { return library_error("reload", "NIF library already loaded (reload disallowed since OTP 20).") } }
+    let why: Vec<u8> = Vec.filled(4096, 0)
+    let about: Vec<u64> = Vec.filled(4, 0)
+    let file = std.bytes.of_str("$path.so")
+    file.push(0)
+    let at = Gate.open(file, mut why, mut about)
+    if at == 0 {
+        why.truncate(about[0])
+        let text = std.text.from_utf8_lossy(why)
+        return match about[1] {
+            1 => library_error("load_failed", "Failed to load NIF library: '$text'")
+            2 => library_error("bad_lib", "Failed to find library init function: '$text'")
+            _ => library_error("bad_lib", "Library init-call unsuccessful")
+        }
+    }
+    note_taint(mut core, module)
+    let taken: Vec<(u32, u64)> = []
+    let checked = check_library(world, mut core, module, unit, at, about, mut taken)
+    if checked is .Err(_) {
+        Gate.close(at)
+        return move checked
+    }
+    Gate.adopt(at, module.to_u64())
+    // The version of the module before this one may have a library, too.
+    let before: u64 = 0
+    if world.old.lookup(module) is .Some(old) { for l in core.libraries { if l.unit == old { before = l.at } } }
+    if before != 0 && about[3] & 2 == 0 {
+        Gate.close(at)
+        return library_error("upgrade", "Upgrade not supported by this NIF library.")
+    }
+    begin_job(mut core, if before != 0 { DO_UPGRADE } else { DO_LOAD }, at, before, p.me, 1)
+    core.talk[5] = info.word
+    let _ = converse(world, mut core, mut p.heap, mut cx)
+    let said = Term { word: core.talk[SAID] }.as_small() ?? 0
+    if said != 0 {
+        Gate.close(at)
+        return if before != 0 { library_error("upgrade", "Library upgrade-call unsuccessful ($said).") } else { library_error("load", "Library load-call unsuccessful ($said).") }
+    }
+    for t in taken {
+        core.foreign[t.0.to_u64()].address = t.1
+        core.foreign[t.0.to_u64()].library = at
+    }
+    core.libraries.push(Library { unit, module, at })
+    .Ok(())
+}
+
+/// From now on whatever goes wrong may be the fault of this module's or driver's machine code.
+priv fn note_taint(mut core: Core, name: u32) { if !core.taints.contains(name) { core.taints.push(name) } }
+
+/// Finds the functions of the library in the module: for each its place in [[Core.foreign]] and its address.
+priv fn check_library(world: World, mut core: Core, module: u32, unit: u32, at: u64, about: [u64], mut taken: Vec<(u32, u64)>) -> Result<(), LibraryError> needs { Gate } {
+    let room: Vec<u8> = Vec.filled(1024, 0)
+    let minor = interface_version(world.release).to_u64()
+    if about[0] > 2 || about[0] == 2 && about[1] > minor {
+        let needed = std.text.from_utf8_lossy(room[0..Gate.name(at, 2, mut room)])
+        return library_error("bad_lib", "That '${core.atoms.name(module)}' NIF library needs $needed or newer. Either try to recompile the NIF lib or use a newer erts runtime.")
+    }
+    if about[0] < 2 || about[1] == 5 { return library_error("bad_lib", "That old NIF library (${about[0]}.${about[1]}) is not compatible with this erts runtime (2.$minor). Try recompile the NIF lib.") }
+    let variant = std.text.from_utf8_lossy(room[0..Gate.name(at, 1, mut room)])
+    if variant != "beam.vanilla" { return library_error("bad_lib", "Library ($variant) not compiled for this vm variant (beam.vanilla).") }
+    let own = std.text.from_utf8_lossy(room[0..Gate.name(at, 0, mut room)])
+    if own != core.atoms.name(module) { return library_error("bad_lib", "Library module name '$own' does not match calling module '${core.atoms.name(module)}'") }
+    let is: Vec<u64> = Vec.filled(3, 0)
+    for i in 0..about[2] {
+        let n = Gate.function(at, i, mut room, mut is)
+        let text = std.text.from_utf8_lossy(room[0..n])
+        if is[1] > 2 { return library_error("bad_lib", "Illegal flags field value ${is[1]} for NIF ${core.atoms.name(module)}:$text/${is[0]}") }
+        let known = core.atoms.find(text)
+        let entry: Option<u32> = .None
+        let there = false
+        if known is .Some(wanted) {
+            for k in 0..core.foreign.len() {
+                let f = core.foreign[k]
+                if f.unit != unit { continue }
+                let g = world.functions[f.function.to_u64()]
+                if g.function == wanted && g.arity.to_u64() == is[0] { entry = .Some(k.to_u32()) }
+            }
+            let m = world.modules[unit.to_u64()]
+            for k in m.functions..m.functions_end { if world.functions[k].function == wanted && world.functions[k].arity.to_u64() == is[0] { there = true } }
+        }
+        let .Some(e) = entry else {
+            return if there { library_error("bad_lib", "Function not declared as nif ${core.atoms.name(module)}:$text/${is[0]}") } else { library_error("bad_lib", "Function not found ${core.atoms.name(module)}:$text/${is[0]}") }
+        }
+        for t in taken { if t.0 == e { return library_error("bad_lib", "Duplicate NIF entry for ${core.atoms.name(module)}:$text/${is[0]}") } }
+        taken.push((e, is[2]))
+    }
+    .Ok(())
+}
+
+/// The library of a version of a module goes with it.
+priv fn drop_library(mut core: Core, unit: u32) {
+    for i in 0..core.libraries.len() {
+        if core.libraries[i].unit != unit { continue }
+        core.library_jobs.push(.Unload { library: core.libraries[i].at })
+        let _ = core.libraries.try_remove(i)
+        break
+    }
+    for i in 0..core.foreign.len() { if core.foreign[i].unit == unit { core.foreign[i].address = 0 } }
+}
+
+/// Which of [[World.modules]] the instruction at `pc` belongs to.
+priv fn World.unit_at(world: World, pc: u32) -> Option<u32> {
+    for i in 0..world.modules.len() {
+        let m = world.modules[i]
+        if m.functions == m.functions_end { continue }
+        let from = world.functions[m.functions].from
+        let to = if m.functions_end < world.functions.len() { world.functions[m.functions_end].from } else { world.code.len().to_u32() }
+        if pc >= from && pc < to { return .Some(i.to_u32()) }
+    }
+    .None
+}

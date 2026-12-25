@@ -1,0 +1,97 @@
+/// MD5, which Erlang uses to name versions of modules. Nothing here depends on it being hard to forge.
+namespace vm
+
+priv const MD5_SHIFTS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+
+/// A sum in progress.
+struct Md5 { state: [u32; 4], length: u64, rest: Vec<u8>, sines: Vec<u32> }
+
+fn Md5.new() -> Md5 {
+    // 2^32 * |sin(i)|, as the standard defines them.
+    let sines: Vec<u32> = []
+    for i in 1..65u64 { sines.push((i.to_f64().sin().abs() * 4_294_967_296.0).to_u32()) }
+    Md5 { state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], length: 0, rest: [], sines }
+}
+
+fn Md5.add(mut m: Md5, data: [u8]) {
+    m.length += data.len()
+    let at: u64 = 0
+    if !m.rest.is_empty() {
+        at = std.num.min(64 - m.rest.len(), data.len())
+        m.rest.push_bytes(data[0..at])
+        if m.rest.len() < 64 { return }
+        let whole = std.mem.take(mut m.rest)
+        m.block(whole, 0)
+    }
+    while at + 64 <= data.len() {
+        m.block(data, at)
+        at += 64
+    }
+    m.rest.push_bytes(data[at..])
+}
+
+fn Md5.finish(mut m: Md5) -> Vec<u8> {
+    let bits = m.length * 8
+    let end: Vec<u8> = [0x80]
+    push_zeros(mut end, (119 - m.length % 64) % 64)
+    for i in 0..8u64 { end.push((bits >> (8 * i) & 0xff).to_u8()) }
+    m.add(end)
+    let out: Vec<u8> = []
+    for s in m.state { for i in 0..4u32 { out.push((s >> (8 * i) & 0xff).to_u8()) } }
+    out
+}
+
+fn Md5.block(mut m: Md5, bytes: [u8], at: u64) {
+    let a = m.state[0]
+    let b = m.state[1]
+    let c = m.state[2]
+    let d = m.state[3]
+    for i in 0..64u64 {
+        let (f, word) = match i / 16 {
+            0 => ((b & c) | ((b ^ 0xffff_ffff) & d), i)
+            1 => ((d & b) | ((d ^ 0xffff_ffff) & c), (5 * i + 1) % 16)
+            2 => (b ^ c ^ d, (3 * i + 5) % 16)
+            _ => (c ^ (b | (d ^ 0xffff_ffff)), 7 * i % 16)
+        }
+        let from = at + 4 * word
+        let x = bytes[from].to_u32() | bytes[from + 1].to_u32() << 8 | bytes[from + 2].to_u32() << 16 | bytes[from + 3].to_u32() << 24
+        let sum = a.wrapping_add(f).wrapping_add(m.sines[i]).wrapping_add(x)
+        let n = MD5_SHIFTS[i / 16 * 4 + i % 4]
+        a = d
+        d = c
+        c = b
+        b = b.wrapping_add(sum << n | sum >> (32 - n))
+    }
+    m.state[0] = m.state[0].wrapping_add(a)
+    m.state[1] = m.state[1].wrapping_add(b)
+    m.state[2] = m.state[2].wrapping_add(c)
+    m.state[3] = m.state[3].wrapping_add(d)
+}
+
+priv fn md5(data: [u8]) -> Vec<u8> {
+    let m = Md5.new()
+    m.add(data)
+    m.finish()
+}
+
+/// A sum in progress as the 88 bytes that programs carry around: the state, the length in bits and the rest.
+fn Md5.packed(m: Md5) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in m.state { for i in 0..4u32 { out.push((s >> (8 * i) & 0xff).to_u8()) } }
+    out.push_u64_le(m.length * 8)
+    out.push_bytes(m.rest)
+    push_zeros(mut out, 64 - m.rest.len())
+    out
+}
+priv fn unpacked_md5(bytes: [u8]) -> Option<Md5> {
+    if bytes.len() != 88 { return .None }
+    let m = Md5.new()
+    for i in 0..4u64 {
+        let word: u32 = 0
+        for k in 0..4u64 { word = word | bytes[i * 4 + k].to_u32() << (8 * k).to_u32() }
+        m.state[i] = word
+    }
+    m.length = std.bytes.load_u64_le(bytes, 16) / 8
+    m.rest.push_bytes(bytes[24..24 + m.length % 64])
+    .Some(move m)
+}

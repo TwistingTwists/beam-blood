@@ -1,0 +1,492 @@
+/// `re`: regular expressions. The engine for them is the package `regex`, which knows nothing of terms.
+///
+/// Subjects that need characters instead of bytes, and `global`, are left to the Erlang part of the module, as on the BEAM.
+namespace vm
+
+/// Patterns that programs have compiled. A term leads to one as described in [resources.blood](resources.blood).
+priv struct Patterns { all: Vec<Option<regex.Pattern>>, free: Vec<u64> }
+
+fn Patterns.add(mut s: Patterns, move p: regex.Pattern) -> u64 {
+    let .Some(i) = s.free.try_pop() else {
+        s.all.push(.Some(move p))
+        return s.all.len() - 1
+    }
+    s.all[i] = .Some(move p)
+    i
+}
+priv fn forget_pattern(mut s: Patterns, i: u64) {
+    s.all[i] = .None
+    s.free.push(i)
+}
+
+/// What a list of options asks for. Whether that makes sense depends on the function.
+@derive(Copy)
+priv struct Wishes {
+    compile: regex.Options = regex.Options {},
+    run: regex.RunOptions = regex.RunOptions {},
+    /// Some of them are only for compiling, or only for running.
+    compiles: bool = false,
+    runs: bool = false,
+    global: bool = false,
+    reports: bool = false,
+    exports: bool = false,
+    offset: u64 = 0,
+    /// Which groups, and in which form.
+    capture: Option<(Term, Term)> = .None,
+}
+
+/// A search that has used up its turn. The call that started it starts over, and finds it here.
+priv struct Matching {
+    run: regex.Run,
+    /// The pattern, if the call brought it as text. Otherwise it is number `slot` in [[Patterns]].
+    own: Option<regex.Pattern>,
+    slot: u64,
+    /// The subject, if it is not a binary that starts at a whole byte.
+    flat: Option<Vec<u8>>,
+    groups: Groups,
+    form: Form,
+}
+priv enum Groups { All, AllButFirst, AllNames, These(Vec<regex.Pick>) }
+@derive(Copy, Eq)
+priv enum Form { Index, Bytes, Binary, Nothing }
+
+/// How many steps of the engine a reduction pays for.
+priv const STEPS: u64 = 10
+priv const STEPS_AT_ONCE: u64 = 1000
+
+priv fn install_expressions(mut vm: Vm) {
+    let m = "re"
+    vm.native(m, "version", 0, expression_version)
+    vm.act(m, "compile", 1, expression_compile)
+    vm.act(m, "compile", 2, expression_compile)
+    vm.native(m, "import", 1, expression_import)
+    vm.native(m, "inspect", 2, expression_inspect)
+    vm.act(m, "run", 2, expression_run)
+    vm.act(m, "run", 3, expression_run)
+    vm.act(m, "internal_run", 4, expression_run_again)
+}
+
+priv fn expression_version(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(std.bytes.of_str("10.47 2025-10-21"))) }
+
+/// Lets a function of the Erlang part answer instead.
+priv fn leave_to<T>(world: World, mut core: Core, name: str, arity: u32, a: Term, b: Term, c: Term) -> Option<T> {
+    core.instead = [a.word, b.word, c.word]
+    core.failure.go = .Some(world.named(core.atoms.intern("re"), core.atoms.intern(name), arity))
+    .None
+}
+
+/// `None` if something in it is no option.
+priv fn read_wishes(core: Core, h: Heap, list: Term) -> Option<Wishes> {
+    let w = Wishes {}
+    let rest = list
+    while rest.is_cons() {
+        let item = h.head(rest)
+        rest = h.tail(rest)
+        if h.is_tuple(item) {
+            let size = h.size(item)
+            if size != 2 && size != 3 { return .None }
+            let value = h.field(item, 1)
+            let name = core.atoms.name(h.field(item, 0).as_atom()?)
+            if size == 3 {
+                if name != "capture" { return .None }
+                w.capture = .Some((value, h.field(item, 2)))
+                w.runs = true
+                continue
+            }
+            match name {
+                "capture" => {
+                    w.capture = .Some((value, atom(INDEX)))
+                    w.runs = true
+                }
+                "offset" => {
+                    w.offset = c_int(value)?
+                    w.runs = true
+                }
+                "match_limit" => {
+                    w.run.match_limit = c_int(value)?
+                    w.runs = true
+                }
+                "match_limit_recursion" => {
+                    w.run.match_limit_recursion = c_int(value)?
+                    w.runs = true
+                }
+                "newline" => {
+                    w.compile.newline = match core.atoms.name(value.as_atom()?) {
+                        "cr" => .Cr
+                        "lf" => .Lf
+                        "crlf" => .Crlf
+                        "anycrlf" => .Anycrlf
+                        "any" => .Any
+                        "nul" => .Nul
+                        _ => return .None
+                    }
+                }
+                _ => return .None
+            }
+            continue
+        }
+        let compiles = true
+        match core.atoms.name(item.as_atom()?) {
+            "caseless" => { w.compile.caseless = true }
+            "dollar_endonly" => { w.compile.dollar_endonly = true }
+            "dotall" => { w.compile.dotall = true }
+            "extended" => { w.compile.extended = true }
+            "firstline" => { w.compile.firstline = true }
+            "multiline" => { w.compile.multiline = true }
+            "no_auto_capture" => { w.compile.no_auto_capture = true }
+            "dupnames" => { w.compile.dupnames = true }
+            "ungreedy" => { w.compile.ungreedy = true }
+            "unicode" => { w.compile.utf = true }
+            "ucp" => { w.compile.ucp = true }
+            "never_utf" => { w.compile.never_utf = true }
+            "no_start_optimize" => { w.compile.no_start_optimize = true }
+            "export" => { w.exports = true }
+            other => {
+                compiles = false
+                match other {
+                    "anchored" => {
+                        w.compile.anchored = true
+                        w.run.anchored = true
+                    }
+                    "bsr_anycrlf" => {
+                        w.compile.bsr_anycrlf = true
+                        w.compile.bsr_unicode = false
+                    }
+                    "bsr_unicode" => {
+                        w.compile.bsr_unicode = true
+                        w.compile.bsr_anycrlf = false
+                    }
+                    _ => {
+                        w.runs = true
+                        match other {
+                            "notbol" => { w.run.notbol = true }
+                            "noteol" => { w.run.noteol = true }
+                            "notempty" => { w.run.notempty = true }
+                            "notempty_atstart" => { w.run.notempty_atstart = true }
+                            "report_errors" => { w.reports = true }
+                            "global" => { w.global = true }
+                            _ => return .None
+                        }
+                    }
+                }
+            }
+        }
+        if compiles { w.compiles = true }
+    }
+    if rest.is_nil() { .Some(w) } else { .None }
+}
+
+/// A number that fits in an `int` of C and is not negative.
+priv fn c_int(t: Term) -> Option<u64> {
+    let n = t.as_count()?
+    if n <= 0x7fff_ffff { .Some(n) } else { .None }
+}
+
+/// The term for a compiled pattern.
+priv fn pattern_term(mut core: Core, mut h: Heap, move p: regex.Pattern) -> Term {
+    let groups = count(p.groups.to_u64())
+    let utf = count(if p.options.utf { 1 } else { 0 })
+    let crlf = count(if p.uses_crlf() { 1 } else { 0 })
+    core.unique += 1
+    let number = core.unique
+    let slot = core.patterns.add(move p)
+    let reference = h.numbered(number, EXPRESSION, slot)
+    h.tuple([atom(RE_PATTERN), groups, utf, crlf, reference])
+}
+/// Where the pattern is, and whether it is about characters.
+priv fn as_pattern(core: Core, h: Heap, t: Term) -> Option<(u64, bool)> {
+    if !h.is_tuple(t) || h.size(t) != 5 || !h.field(t, 0).is(RE_PATTERN) { return .None }
+    if !h.field(t, 1).is_small() || !h.field(t, 3).is_small() { return .None }
+    .Some((h.resource_number(h.field(t, 4), EXPRESSION)?, h.field(t, 2).as_small()? != 0))
+}
+
+/// `{Text, Position}`.
+priv fn problem_term(mut h: Heap, e: regex.Problem) -> Term {
+    let text = h.string(std.bytes.of_str(e.text), NIL)
+    h.tuple([text, count(e.at)])
+}
+
+/// `compile(Pattern)` and `compile(Pattern, Options)`.
+priv fn expression_compile(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let options = if is_absent(a.b) { NIL } else { a.b }
+    let .Some(w) = read_wishes(core, p.heap, options) else { return core.because(BADOPT) }
+    if w.runs { return core.because(BADOPT) }
+    if w.compile.utf && !p.heap.is_bits(a.a) { return leave_to(world, mut core, "ucompile", 2, a.a, options, NIL) }
+    let text = io_bytes(p.heap, a.a)?
+    cx.charge(std.num.min(text.len() / 16, 10_000).to_u32())
+    let pattern = regex.compile(text, w.compile) catch {
+        e => {
+            let about = problem_term(mut p.heap, e)
+            return .Some(p.heap.tuple([atom(ERROR), about]))
+        }
+    }
+    let t = if w.exports {
+        // A header says how the rest is written: 1 is the form of PCRE2, which needs PCRE2 to be read. This has no such form, so
+        // whoever imports it compiles the source again. That is also what the BEAM does with a form that it does not know.
+        let head = b"re-PCRE2".to_vec()
+        for x in [0u8, 0, 0, 0, 0, if w.compile.utf { 1 } else { 0 }] { head.push(x) }
+        let title = p.heap.binary(head)
+        let source = if p.heap.is_binary(a.a) { a.a } else { p.heap.binary(text) }
+        let nothing = p.heap.binary([])
+        p.heap.tuple([atom(core.atoms.intern("re_exported_pattern")), title, source, options, nothing])
+    } else { pattern_term(mut core, mut p.heap, move pattern) }
+    .Some(p.heap.tuple([atom(OK), t]))
+}
+
+/// `import({re_exported_pattern, Header, Source, Options, Encoded})`. It is always compiled again.
+priv fn expression_import(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_tuple(a.a) || p.heap.size(a.a) != 5 || core.atoms.name(p.heap.field(a.a, 0).as_atom()?) != "re_exported_pattern" { return .None }
+    let head = p.heap.binary_bytes(p.heap.field(a.a, 1))?
+    if head.len() < 14 || head[0..8] != b"re-PCRE2" { return .None }
+    if head[12] == 1 {
+        let encoded = p.heap.field(a.a, 4)
+        if !p.heap.is_binary(encoded) || checksum(mut core, p.heap, 0, encoded)?.word != count(std.bytes.load_u32_be(head, 8).to_u64()).word { return .None }
+    }
+    let source = p.heap.field(a.a, 2)
+    if !p.heap.is_bits(source) { return .None }
+    let .Some(w) = read_wishes(core, p.heap, p.heap.field(a.a, 3)) else { return core.because(BADOPT) }
+    if w.runs { return core.because(BADOPT) }
+    let text = p.heap.binary_bytes(source)?
+    let pattern = regex.compile(text, w.compile) catch { _ => return .None }
+    .Some(pattern_term(mut core, mut p.heap, move pattern))
+}
+
+/// `inspect(Pattern, namelist)`.
+priv fn expression_inspect(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (slot, _) = as_pattern(core, p.heap, a.a)?
+    if core.atoms.name(a.b.as_atom()?) != "namelist" { return .None }
+    let names: Vec<Term> = []
+    if core.patterns.all[slot] is .Some(pattern) {
+        for i in 0..pattern.names.len() {
+            if i > 0 && pattern.options.dupnames && pattern.name(i) == pattern.name(i - 1) { continue }
+            names.push(p.heap.binary(pattern.name(i)))
+        }
+    }
+    let list = p.heap.list(names, NIL)
+    .Some(p.heap.tuple([a.b, list]))
+}
+
+/// `run(Subject, Pattern)` and `run(Subject, Pattern, Options)`.
+priv fn expression_run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    search_for(world, mut core, mut p, mut cx, a, if is_absent(a.c) { NIL } else { a.c }, false)
+}
+/// `internal_run(Subject, Pattern, Options, First)`. If it is not the first time, the subject is known to be valid UTF-8.
+priv fn expression_run_again(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if !a.d.is(TRUE) && !a.d.is(FALSE) { return .None }
+    search_for(world, mut core, mut p, mut cx, a, a.c, a.d.is(FALSE))
+}
+
+priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, options: Term, checked: bool) -> Option<Term> {
+    let search = match p.searches.try_pop() {
+        .Some(s) => move s
+        .None => match start_search(world, mut core, mut p, a, options, checked)? {
+            .Answer(t) => return .Some(t)
+            .Search(s) => move s
+        }
+    }
+    let status = regex.Status.More
+    loop {
+        status = match search.own {
+            .Some(pattern) => some_steps(p.heap, a.a, search.flat, pattern, mut search.run)
+            .None => match core.patterns.all[search.slot] {
+                .Some(pattern) => some_steps(p.heap, a.a, search.flat, pattern, mut search.run)
+                .None => .Internal
+            }
+        }
+        if !(status is .More) { break }
+        if !cx.spend((STEPS_AT_ONCE / STEPS).to_u32()) {
+            p.searches.push(move search)
+            p.pause = true
+            p.again = true
+            return .None
+        }
+    }
+    match status {
+        .Match => .Some(match search.own {
+            .Some(pattern) => captured(mut p.heap, a.a, search, pattern)
+            .None => match core.patterns.all[search.slot] {
+                .Some(pattern) => captured(mut p.heap, a.a, search, pattern)
+                .None => NIL
+            }
+        })
+        .MatchLimit | .DepthLimit => {
+            if !(read_wishes(core, p.heap, options)?).reports { return .Some(atom(NOMATCH)) }
+            let which = atom(core.atoms.intern(if status is .MatchLimit { "match_limit" } else { "match_limit_recursion" }))
+            .Some(p.heap.tuple([atom(ERROR), which]))
+        }
+        .BadUtf { .. } | .BadOffset => .None
+        .Internal => {
+            // This is no exception that a program could handle.
+            let e = world.named(core.atoms.intern("re"), core.atoms.intern(if is_absent(a.d) { "run" } else { "internal_run" }), if is_absent(a.c) { 2 } else if is_absent(a.d) { 3 } else { 4 })
+            let reason = atom(core.atoms.intern("internal_error"))
+            core.failure = Failure { reason, ..NO_FAILURE }
+            native_failed(world, mut core, mut p, e, a, p.pc)
+            let f = core.failure
+            let raw = note_trace(mut p, f)
+            let trace = stack_trace(world, core, mut p.heap, raw)
+            p.doom = .Some(p.heap.tuple([reason, trace]))
+            p.crashed = true
+            .None
+        }
+        _ => .Some(atom(NOMATCH))
+    }
+}
+
+/// The subject is there without a copy if it is a binary that starts at a whole byte.
+priv fn some_steps(h: Heap, subject: Term, flat: Option<Vec<u8>>, pattern: regex.Pattern, mut r: regex.Run) -> regex.Status {
+    if flat is .Some(bytes) { return r.step(pattern, bytes, STEPS_AT_ONCE) }
+    h.look(h.span(subject)) { bytes => r.step(pattern, bytes, STEPS_AT_ONCE) }
+}
+
+priv enum Started { Answer(Term), Search(Matching) }
+
+priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, options: Term, checked: bool) -> Option<Started> {
+    let subject = a.a
+    let .Some(w) = read_wishes(core, p.heap, options) else { return core.told("badopt") }
+    if w.exports { return core.told("badopt") }
+    let as_list = if w.capture is .Some((_, form)) { form.is_atom() && core.atoms.name(form.as_atom() ?? 0) == "list" } else { false }
+    // Those capture characters, not bytes.
+    let of_characters = !p.heap.is_bits(subject) || as_list && !w.global
+    let own: Option<regex.Pattern> = .None
+    let slot: u64 = 0
+    let wanted: (Groups, Form) = (.All, .Index)
+    if p.heap.is_tuple(a.b) {
+        let (at, utf) = as_pattern(core, p.heap, a.b)?
+        if w.compiles { return .None }
+        if utf && of_characters { return leave_to(world, mut core, "urun", 3, subject, a.b, options) }
+        if w.global {
+            let how = p.heap.tuple([options, atom(FALSE)])
+            return leave_to(world, mut core, "grun", 3, subject, a.b, how)
+        }
+        slot = at
+        if core.patterns.all[slot] is .Some(pattern) {
+            // These belong to the pattern. Older programs repeat them here.
+            if w.compile.newline != .Default && w.compile.newline != pattern.newline { return .None }
+            if (w.compile.bsr_anycrlf || w.compile.bsr_unicode) && w.compile.bsr_anycrlf != pattern.bsr_anycrlf { return .None }
+            wanted = read_groups(core, p.heap, pattern, w.capture)?
+        }
+    } else {
+        if !p.heap.is_bits(a.b) && !a.b.is_cons() && !a.b.is_nil() { return .None }
+        if w.compile.utf && (!p.heap.is_bits(a.b) || of_characters) { return leave_to(world, mut core, "urun", 3, subject, a.b, options) }
+        let text = io_bytes(p.heap, a.b)?
+        let pattern = regex.compile(text, w.compile) catch {
+            e => {
+                if !w.reports { return .None }
+                let about = problem_term(mut p.heap, e)
+                let what = p.heap.tuple([atom(COMPILE), about])
+                return .Some(.Answer(p.heap.tuple([atom(ERROR), what])))
+            }
+        }
+        if w.global {
+            let compiled = pattern_term(mut core, mut p.heap, move pattern)
+            let how = p.heap.tuple([options, truth(w.compiles), a.b])
+            return leave_to(world, mut core, "grun", 3, subject, compiled, how)
+        }
+        wanted = read_groups(core, p.heap, pattern, w.capture)?
+        own = .Some(move pattern)
+    }
+    let flat: Option<Vec<u8>> = .None
+    if !p.heap.is_binary(subject) || (p.heap.start(p.heap.span(subject).chunk) * 8 + p.heap.span(subject).first) % 8 != 0 { flat = .Some(io_bytes(p.heap, subject)?) }
+    let how = w.run
+    how.no_utf_check = checked
+    let r = match own {
+        .Some(pattern) => regex.Run.new(pattern, w.offset, how)
+        .None => match core.patterns.all[slot] {
+            .Some(pattern) => regex.Run.new(pattern, w.offset, how)
+            .None => return .None
+        }
+    }
+    let (groups, form) = move wanted
+    .Some(.Search(Matching { run: move r, own: move own, slot, flat: move flat, groups: move groups, form }))
+}
+
+/// Which groups of the pattern to answer with, and how.
+priv fn read_groups(core: Core, h: Heap, pattern: regex.Pattern, capture: Option<(Term, Term)>) -> Option<(Groups, Form)> {
+    let .Some((what, kind)) = capture else { return .Some((.All, .Index)) }
+    let form: Form = match core.atoms.name(kind.as_atom()?) {
+        "index" => .Index
+        "list" => .Bytes
+        "binary" => .Binary
+        _ => return .None
+    }
+    if what.is_nil() { return .Some((.All, .Nothing)) }
+    if what.as_atom() is .Some(word) {
+        return match core.atoms.name(word) {
+            "all" => .Some((.All, form))
+            "all_but_first" => .Some((.AllButFirst, form))
+            "all_names" => .Some((.AllNames, if pattern.names.is_empty() { .Nothing } else { form }))
+            "first" => .Some((.These([regex.Pick.Number { group: 0 }]), form))
+            "none" => .Some((.All, .Nothing))
+            _ => .None
+        }
+    }
+    if !what.is_cons() { return .None }
+    let list: Vec<regex.Pick> = []
+    let rest = what
+    while rest.is_cons() {
+        let item = h.head(rest)
+        rest = h.tail(rest)
+        if c_int(item) is .Some(n) {
+            list.push(regex.Pick.Number { group: n.to_i64() })
+            continue
+        }
+        let name: Vec<u8> = []
+        if item.as_atom() is .Some(word) { name.push_bytes(std.bytes.of_str(core.atoms.name(word))) } else if h.is_bits(item) || item.is_cons() { name = io_bytes(h, item)? } else { return .None }
+        // Names end at a zero in C.
+        for i in 0..name.len() {
+            if name[i] == 0 {
+                name.truncate(i)
+                break
+            }
+        }
+        list.push(regex.Pick.Name { name: move name })
+    }
+    if rest.is_nil() { .Some((.These(move list), form)) } else { .None }
+}
+
+/// `{match, Groups}`, or `match` if nobody wants to know more.
+priv fn captured(mut h: Heap, subject: Term, s: Matching, pattern: regex.Pattern) -> Term {
+    if s.form == .Nothing { return atom(MATCH) }
+    let places: Vec<(i64, i64)> = match s.groups {
+        .All => all_groups(s.run, 0)
+        .AllButFirst => all_groups(s.run, 1)
+        .AllNames => s.run.pick_names(pattern)
+        .These(list) => s.run.pick(pattern, list)
+    }
+    let list = NIL
+    let i = places.len()
+    while i > 0 {
+        i -= 1
+        let (start, size) = places[i]
+        // A group that took no part in the match is empty.
+        let from = std.num.max(start, 0).to_u64()
+        let to = from + size.to_u64()
+        let t = match s.form {
+            .Index => h.tuple([small(start), small(size)])
+            .Binary => match s.flat {
+                .Some(bytes) => h.binary(bytes[from..to])
+                .None => {
+                    let whole = h.span(subject)
+                    h.view_bits(Span { chunk: whole.chunk, first: whole.first + 8 * from, bits: 8 * (to - from) })
+                }
+            }
+            _ => {
+                let bytes = match s.flat {
+                    .Some(all) => all[from..to].to_vec()
+                    .None => h.look(h.span(subject)) { all => all[from..to].to_vec() }
+                }
+                h.string(bytes, NIL)
+            }
+        }
+        list = h.cons(t, list)
+    }
+    h.tuple([atom(MATCH), list])
+}
+priv fn all_groups(r: regex.Run, first: u64) -> Vec<(i64, i64)> {
+    let all: Vec<(i64, i64)> = []
+    for i in first..std.num.max(r.count(), first) {
+        let (start, end) = r.group(i)
+        all.push(if start < 0 { (-1, 0) } else { (start, end - start) })
+    }
+    all
+}

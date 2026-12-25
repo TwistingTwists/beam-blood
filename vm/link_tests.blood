@@ -1,0 +1,102 @@
+/// Links between two processes, in every order of calls and signals there can be.
+///
+/// The two halves of a link are changed by the functions the engine uses. The rest of a process is left out: here one
+/// makes a few calls, at any time, and takes in its signals one by one, whenever it likes.
+namespace vm
+
+@derive(Eq, Hash)
+priv enum Told { Tie(u64), Untied(u64), Ended }
+
+@derive(Eq, Hash)
+priv struct Side { links: Links, inbox: Vec<Told>, alive: bool, calls: u64 }
+
+@derive(Eq, Hash)
+priv struct Two {
+    sides: Vec<Side>,
+    /// What the last call wanted, if no signal was on its way when it was made. Then nothing may prevent that.
+    wanted: Option<bool>,
+}
+
+priv fn is_linked(s: Side) -> bool { s.links.all.len() == 1 && s.links.all[0].version % 2 == 1 }
+
+/// As [[signal]] and [[undelivered]].
+priv fn tell_side(mut t: Two, to: u64, what: Told) {
+    if t.sides[to].alive {
+        t.sides[to].inbox.push(what.clone())
+        return
+    }
+    if what is .Tie(version) { tell_side(mut t, 1 - to, if version % 2 == 1 { Told.Ended } else { Told.Untied(version) }) }
+}
+
+priv fn no_signals(t: Two) -> bool { t.sides[0].inbox.is_empty() && t.sides[1].inbox.is_empty() }
+
+/// All that can happen next.
+priv fn next_of(t: Two) -> Vec<Two> {
+    let all: Vec<Two> = []
+    for me in 0..2u64 {
+        let other = 1 - me
+        if !t.sides[me].alive { continue }
+        if t.sides[me].calls > 0 {
+            for on in [true, false] {
+                let n = t.clone()
+                n.wanted = if no_signals(t) { .Some(on) } else { .None }
+                n.sides[me].calls -= 1
+                if n.sides[me].links.set(other, on) is .Some(version) { tell_side(mut n, other, .Tie(version)) }
+                all.push(move n)
+            }
+            let n = t.clone()
+            n.wanted = .None
+            n.sides[me].alive = false
+            if is_linked(t.sides[me]) { tell_side(mut n, other, .Ended) }
+            for m in t.sides[me].inbox { tell_side(mut n, me, m) }
+            n.sides[me] = Side { links: Links.new(), inbox: [], alive: false, calls: 0 }
+            all.push(move n)
+        }
+        if t.sides[me].inbox.is_empty() { continue }
+        let n = t.clone()
+        let .Some(m) = n.sides[me].inbox.try_remove(0) else { continue }
+        match m {
+            .Tie(version) => {
+                n.sides[me].links.heard(other, version)
+                if version % 2 == 0 { tell_side(mut n, other, .Untied(version)) }
+            }
+            .Untied(version) => n.sides[me].links.confirmed(other, version)
+            .Ended => { let _ = n.sides[me].links.broken(other) }
+        }
+        all.push(move n)
+    }
+    all
+}
+
+test "two processes agree on their link once all signals have arrived" {
+    let seen: Set<Two> = Set.new()
+    let quiet: u64 = 0
+    // Without a link, with one that was there from the start, and if one of them has linked to others before.
+    for how in 0..3u64 {
+        let one = Side { links: Links.new(), inbox: [], alive: true, calls: 4 }
+        let two = one.clone()
+        if how == 1 {
+            one.links = Links { all: [Link { peer: 1, version: 7, urgent: false }], clock: 7 }
+            two.links = Links { all: [Link { peer: 0, version: 7, urgent: false }], clock: 7 }
+        }
+        if how == 2 { one.links.clock = 5 }
+        let todo = [Two { sides: [move one, move two], wanted: .None }].to_vec()
+        while todo.try_pop() is .Some(t) {
+            if seen.contains(t) { continue }
+            if no_signals(t) {
+                quiet += 1
+                let a = t.sides[0].clone()
+                let b = t.sides[1].clone()
+                if a.alive && b.alive {
+                    assert is_linked(a) == is_linked(b)
+                    // Nobody waits for a confirmation any more, and the next change of either counts for both.
+                    assert a.links.all.len() == b.links.all.len() && (a.links.all.is_empty() || a.links.all[0].version == b.links.all[0].version && is_linked(a))
+                    if t.wanted is .Some(on) { assert is_linked(a) == on }
+                } else { assert a.links.all.is_empty() && b.links.all.is_empty() }
+            }
+            for n in next_of(t) { if !seen.contains(n) { todo.push(n.clone()) } }
+            let _ = seen.insert(move t)
+        }
+    }
+    assert seen.len() > 20_000 && quiet > 500
+}

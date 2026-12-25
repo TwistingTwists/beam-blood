@@ -1,0 +1,65 @@
+/// What the C half offers the engine: [[vm.Gate]]. Each operation only hands over what it was given.
+namespace vm.nif
+
+pub shareable extern service Library {
+    fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32 = "vm_nif_go"
+    fn take(number: u64, mut words: [u64], mut bytes: [u8]) = "vm_nif_take"
+    fn stranger(mut talk: [u64]) -> u32 = "vm_nif_stranger"
+    fn answer(talk: [u64], words: [u64], mut bytes: [u8]) = "vm_nif_answer"
+    fn gone(process: u64) = "vm_nif_gone"
+    fn keep(bytes: [u8]) -> u64 = "vm_nif_keep"
+    fn address(bytes: [u8]) -> u64 = "vm_nif_address"
+    fn fetch(mut bytes: [u8], from: u64) = "vm_nif_fetch"
+    fn open(@ptr path: [u8], mut why: [u8], mut about: [u64]) -> u64 = "vm_nif_open"
+    fn name(library: u64, which: u32, mut to: [u8]) -> u64 = "vm_nif_name"
+    fn function(library: u64, i: u64, mut to: [u8], mut about: [u64]) -> u64 = "vm_nif_function"
+    fn adopt(library: u64, module: u64) = "vm_nif_adopt"
+    fn close(library: u64) = "vm_nif_close"
+    fn last_words(library: u64) -> u64 = "vm_nif_last_words"
+    fn clock(mut to: [i64], n: u32) = "vm_nif_clock"
+    fn rest(ns: i64, file: i32) -> u32 = "vm_nif_rest"
+    fn about(@ptr erts: [u8], @ptr otp: [u8], minor: i32) = "vm_nif_about"
+    fn files(mut to: [u64]) = "vm_nif_files"
+    fn angle(y: f64, x: f64) -> f64 = "vm_nif_angle"
+    fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
+}
+
+pub layer Open: vm.Gate needs { Library } {
+    fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32 { Library.go(mut talk, words, mut bytes, literals, mut text) }
+    fn take(number: u64, mut words: [u64], mut bytes: [u8]) { Library.take(number, mut words, mut bytes) }
+    fn stranger(mut talk: [u64]) -> u32 { Library.stranger(mut talk) }
+    fn answer(talk: [u64], words: [u64], mut bytes: [u8]) { Library.answer(talk, words, mut bytes) }
+    fn gone(process: u64) { Library.gone(process) }
+    fn keep(bytes: [u8]) -> u64 { Library.keep(bytes) }
+    fn address(bytes: [u8]) -> u64 { Library.address(bytes) }
+    fn fetch(mut bytes: [u8], from: u64) { Library.fetch(mut bytes, from) }
+    fn open(path: [u8], mut why: [u8], mut about: [u64]) -> u64 { Library.open(path, mut why, mut about) }
+    fn name(library: u64, which: u32, mut to: [u8]) -> u64 { Library.name(library, which, mut to) }
+    fn function(library: u64, i: u64, mut to: [u8], mut about: [u64]) -> u64 { Library.function(library, i, mut to, mut about) }
+    fn adopt(library: u64, module: u64) { Library.adopt(library, module) }
+    fn close(library: u64) { Library.close(library) }
+    fn last_words(library: u64) -> u64 { Library.last_words(library) }
+    fn clock(mut to: [i64], n: u32) { Library.clock(mut to, n) }
+    fn files(mut to: [u64]) { Library.files(mut to) }
+    fn angle(y: f64, x: f64) -> f64 { Library.angle(y, x) }
+}
+
+/// Tells libraries which runtime system it is, and the engine which drivers are already there.
+pub fn introduce(mut engine: vm.Vm, version: str, release: str) needs { Library } {
+    let v = std.bytes.of_str(version)
+    let r = std.bytes.of_str(release)
+    v.push(0)
+    r.push(0)
+    Library.about(v, r, vm.interface_version(release))
+    let can: [u64; 1] = [0]
+    let at = Library.own_driver(0, mut can)
+    engine.add_own_driver(at, "ram_file_drv", can[0])
+    let programs = Library.own_driver(1, mut can)
+    let can_programs = can[0]
+    let files = Library.own_driver(2, mut can)
+    engine.use_programs((programs, can_programs), (files, can[0]))
+}
+
+/// Waits for so many nanoseconds, below 0 forever, or until a thread of a library has a question or `file` something to read.
+/// Answers whether that has. Below 0 there is no file.
+pub fn rest(ns: i64, file: i32) -> bool needs { Library } { Library.rest(ns, file) != 0 }

@@ -1,0 +1,119 @@
+/// Arrays of counters of 64 bits that processes share (`atomics`, `counters`).
+///
+/// The first word of the resource says whether they have a sign, each following one is a counter. A call is complete
+/// before another process has its turn, so nothing more is needed for it to be atomic.
+namespace vm
+
+priv fn install_counters(mut vm: Vm) {
+    vm.native("erts_internal", "atomics_new", 2, atomics_new)
+    vm.native("atomics", "put", 3, atomics_put)
+    vm.native("atomics", "get", 2, atomics_get)
+    vm.native("atomics", "add", 3, atomics_add)
+    vm.native("atomics", "add_get", 3, atomics_add_get)
+    vm.native("atomics", "exchange", 3, atomics_exchange)
+    vm.native("atomics", "compare_exchange", 4, atomics_compare_exchange)
+    vm.native("atomics", "info", 1, atomics_info)
+    vm.native("erts_internal", "counters_new", 1, counters_new)
+    vm.native("erts_internal", "counters_get", 2, atomics_get)
+    vm.native("erts_internal", "counters_add", 3, atomics_add)
+    vm.native("erts_internal", "counters_put", 3, atomics_put)
+    vm.native("erts_internal", "counters_info", 1, counters_info)
+}
+
+priv const SIGNED_COUNTERS: u64 = 1
+
+/// How many counters are wanted. More than fit in a small number are too many for any computer.
+priv fn array_size(mut core: Core, h: Heap, t: Term) -> Option<u64> {
+    if h.is_kind(t, KIND_POSITIVE) { let _ = core.fail(atom(SYSTEM_LIMIT)) }
+    t.as_count()
+}
+priv fn new_counters(mut core: Core, mut h: Heap, n: u64, how: u64) -> Option<Term> {
+    if n == 0 { return .None }
+    if n > 0x1000_0000 { return core.fail(atom(SYSTEM_LIMIT)) }
+    let bytes: Vec<u8> = Vec.with_capacity(8 + n * 8)
+    bytes.push_u64_le(how)
+    push_zeros(mut bytes, n * 8)
+    core.unique += 1
+    .Some(h.resource(core.unique, COUNTERS, move bytes))
+}
+/// A number of 64 bits, with a sign or without.
+priv fn counter_word(h: Heap, t: Term, signed: bool) -> Option<u64> {
+    if !signed && h.is_kind(t, KIND_POSITIVE) && h.size(t) == 1 { return .Some(h.word(t, 1)) }
+    let n = h.as_i64(t)?
+    if n < 0 && !signed { .None } else { .Some(n.to_u64()) }
+}
+
+/// One counter: where the array is, where the counter is in it, and what it says.
+@derive(Copy)
+priv struct Counter { blob: u64, at: u64, signed: bool, value: u64 }
+
+priv fn counter(h: Heap, reference: Term, i: Term) -> Option<Counter> {
+    let blob = h.as_resource(reference, COUNTERS)?
+    let n = i.as_count()?
+    let bytes = h.blobs.all[blob].bytes
+    if n == 0 || n > 0x1000_0000 || n * 8 >= bytes.len() { return .None }
+    .Some(Counter { blob, at: n * 8, signed: bytes[0] == 1, value: std.bytes.load_u64_le(bytes, n * 8) })
+}
+priv fn set_counter(mut h: Heap, c: Counter, value: u64) { for i in 0..8u64 { h.blobs.all[c.blob].bytes[c.at + i] = (value >> (8 * i) & 0xff).to_u8() } }
+priv fn counter_term(mut h: Heap, c: Counter, value: u64) -> Term { if c.signed { h.integer(value.to_i64()) } else { h.unsigned(value) } }
+
+priv fn atomics_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = array_size(mut core, p.heap, a.a)?
+    new_counters(mut core, mut p.heap, n, a.b.as_count()? & SIGNED_COUNTERS)
+}
+priv fn counters_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = array_size(mut core, p.heap, a.a)?
+    new_counters(mut core, mut p.heap, n, SIGNED_COUNTERS)
+}
+priv fn atomics_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let c = counter(p.heap, a.a, a.b)?
+    set_counter(mut p.heap, c, counter_word(p.heap, a.c, c.signed)?)
+    .Some(atom(OK))
+}
+priv fn atomics_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let c = counter(p.heap, a.a, a.b)?
+    .Some(counter_term(mut p.heap, c, c.value))
+}
+/// The sum, after it has been stored. What is added may be up to 2^64 - 1 or negative in any case.
+priv fn add_to(mut h: Heap, a: Args) -> Option<(Counter, u64)> {
+    let c = counter(h, a.a, a.b)?
+    let more = if counter_word(h, a.c, true) is .Some(n) { n } else { counter_word(h, a.c, false)? }
+    let sum = c.value.wrapping_add(more)
+    set_counter(mut h, c, sum)
+    .Some((c, sum))
+}
+priv fn atomics_add(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let _ = add_to(mut p.heap, a)?
+    .Some(atom(OK))
+}
+priv fn atomics_add_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let r = add_to(mut p.heap, a)?
+    .Some(counter_term(mut p.heap, r.0, r.1))
+}
+priv fn atomics_exchange(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let c = counter(p.heap, a.a, a.b)?
+    set_counter(mut p.heap, c, counter_word(p.heap, a.c, c.signed)?)
+    .Some(counter_term(mut p.heap, c, c.value))
+}
+priv fn atomics_compare_exchange(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let c = counter(p.heap, a.a, a.b)?
+    let expected = counter_word(p.heap, a.c, c.signed)?
+    let new = counter_word(p.heap, a.d, c.signed)?
+    if c.value != expected { return .Some(counter_term(mut p.heap, c, c.value)) }
+    set_counter(mut p.heap, c, new)
+    .Some(atom(OK))
+}
+priv fn atomics_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes = p.heap.blobs.all[p.heap.as_resource(a.a, COUNTERS)?].bytes
+    let size = count(bytes.len() / 8 - 1)
+    // As OTP counts it.
+    let memory = count(bytes.len() + 32)
+    let signed = bytes[0] == 1
+    let most = p.heap.unsigned(if signed { std.i64.MAX.to_u64() } else { std.u64.MAX })
+    let least = p.heap.integer(if signed { std.i64.MIN } else { 0 })
+    .Some(small_map(world, mut core, mut p.heap, [("size", size), ("max", most), ("min", least), ("memory", memory)]))
+}
+priv fn counters_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = p.heap.blobs.all[p.heap.as_resource(a.a, COUNTERS)?].bytes.len()
+    .Some(small_map(world, mut core, mut p.heap, [("size", count(n / 8 - 1)), ("memory", count(n + 32))]))
+}

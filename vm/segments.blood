@@ -1,0 +1,365 @@
+/// Matching and building bit strings.
+namespace vm
+
+/// A match context over a bit string.
+priv fn start_match(mut h: Heap, t: Term) -> Term {
+    let s = h.span(t)
+    let c = h.begin(KIND_MATCH, 4)
+    h.push(s.chunk)
+    h.push(count(s.first))
+    h.push(count(s.first + s.bits))
+    h.push(count(s.first))
+    c
+}
+
+/// What a match has not looked at yet.
+@inline
+priv fn remaining(h: Heap, context: Term) -> Span {
+    let first = h.field(context, 1).word >> 4
+    Span { chunk: h.field(context, 0), first, bits: (h.field(context, 2).word >> 4) - first }
+}
+
+@inline
+priv fn advance(mut h: Heap, context: Term, to: u64) { h.set_word(context, 2, count(to).word) }
+
+/// Matches `n` steps from [[Vm.matches]]. The context moves only if all of them do, and not over a tail: the
+/// compiler goes on reading where the tail begins.
+priv fn match_bits(world: World, mut core: Core, mut p: Process, context: Term, at: u64, n: u64) -> bool {
+    let rest = remaining(p.heap, context)
+    for i in at..at + n {
+        match world.matches[i] {
+            .AtLeast { bits, unit } => if rest.bits < bits || (rest.bits - bits) % unit != 0 { return false }
+            .Exactly { bits } => if rest.bits != bits { return false }
+            .Integer { bits, how, to } => {
+                if bits > rest.bits { return false }
+                let t = p.heap.integer_from_bits(Span { bits, ..rest }, how)
+                set(world, mut core, mut p, to, t)
+                rest = dropped(rest, bits)
+            }
+            .Binary { bits, to } => {
+                if bits > rest.bits { return false }
+                let t = p.heap.view_bits(Span { bits, ..rest })
+                set(world, mut core, mut p, to, t)
+                rest = dropped(rest, bits)
+            }
+            .Skip { bits } => {
+                if bits > rest.bits { return false }
+                rest = dropped(rest, bits)
+            }
+            .Tail { to } => {
+                let t = p.heap.view_bits(rest)
+                set(world, mut core, mut p, to, t)
+            }
+            .Same { bits, value } => {
+                if bits > rest.bits || get_bits(p.heap.bytes(rest.chunk), p.heap.start(rest.chunk) * 8 + rest.first, bits) != value { return false }
+                rest = dropped(rest, bits)
+            }
+        }
+    }
+    advance(mut p.heap, context, rest.first)
+    true
+}
+
+@inline
+priv fn dropped(s: Span, bits: u64) -> Span { Span { chunk: s.chunk, first: s.first + bits, bits: s.bits - bits } }
+
+/// The bits a size operand asks for. `None` if it is no size or too large to exist.
+priv fn size_in_bits(world: World, core: Core, p: Process, size: u32, unit: u64) -> Option<u64> { times(get(world, core, p, size).as_count()?, unit) }
+
+/// `None` above [[MAX_BITS]].
+priv fn times(n: u64, unit: u64) -> Option<u64> { if n <= MAX_BITS && n * unit <= MAX_BITS { .Some(n * unit) } else { .None } }
+
+@inline
+priv fn ordered_bits(bytes: [u8], at: u64, n: u64, little: bool) -> u64 { if little { little_bits(bytes, at, n) } else { get_bits(bytes, at, n) } }
+
+priv fn match_field(world: World, mut core: Core, mut p: Process, context: Term, f: Field) -> bool {
+    let rest = remaining(p.heap, context)
+    let wide = rest.bits
+    if f.kind is .Utf8 | .Utf16 | .Utf32 {
+        let .Some(found) = character(p.heap, rest, f.kind, f.how.little) else { return false }
+        if f.to != NO_SIZE { set(world, mut core, mut p, f.to, count(found.code)) }
+        advance(mut p.heap, context, rest.first + found.bits)
+        return true
+    }
+    if f.size == NO_SIZE { if wide % f.unit != 0 { return false } } else {
+        let .Some(n) = size_in_bits(world, core, p, f.size, f.unit) else { return false }
+        if n > wide { return false }
+        wide = n
+    }
+    let s = Span { bits: wide, ..rest }
+    if f.to != NO_SIZE {
+        let t = match f.kind {
+            .Integer => p.heap.integer_from_bits(s, f.how)
+            .Float => {
+                let .Some(x) = p.heap.float_from_bits(s, f.how.little) else { return false }
+                p.heap.float(x)
+            }
+            _ => p.heap.view_bits(s)
+        }
+        set(world, mut core, mut p, f.to, t)
+    }
+    advance(mut p.heap, context, rest.first + wide)
+    true
+}
+
+/// Whether the next bits are those of a text in [[Vm.strings]].
+priv fn match_text(world: World, core: Core, mut h: Heap, context: Term, at: u64, bits: u64) -> bool {
+    let rest = remaining(h, context)
+    if bits > rest.bits { return false }
+    let from = h.start(rest.chunk) * 8 + rest.first
+    let done: u64 = 0
+    while done < bits {
+        let n = std.num.min(bits - done, 56)
+        if get_bits(h.bytes(rest.chunk), from + done, n) != get_bits(world.strings, at * 8 + done, n) { return false }
+        done += n
+    }
+    advance(mut h, context, rest.first + bits)
+    true
+}
+
+@derive(Copy)
+priv struct Character { code: u64, bits: u64 }
+
+/// Whether Unicode has a character with this number.
+priv fn is_character(c: u64) -> bool { c < 0xd800 || (c > 0xdfff && c <= 0x10ffff) }
+
+/// The character at the start of some bits.
+priv fn character(h: Heap, s: Span, kind: FieldKind, little: bool) -> Option<Character> {
+    let bytes = h.bytes(s.chunk)
+    let at = h.start(s.chunk) * 8 + s.first
+    match kind {
+        .Utf32 => {
+            if s.bits < 32 { return .None }
+            let c = ordered_bits(bytes, at, 32, little)
+            if is_character(c) { .Some(Character { code: c, bits: 32 }) } else { .None }
+        }
+        .Utf16 => {
+            if s.bits < 16 { return .None }
+            let c = ordered_bits(bytes, at, 16, little)
+            if c < 0xd800 || c > 0xdfff { return .Some(Character { code: c, bits: 16 }) }
+            if c > 0xdbff || s.bits < 32 { return .None }
+            let d = ordered_bits(bytes, at + 16, 16, little)
+            if d < 0xdc00 || d > 0xdfff { return .None }
+            .Some(Character { code: 0x10000 + ((c & 0x3ff) << 10 | d & 0x3ff), bits: 32 })
+        }
+        _ => {
+            if s.bits < 8 { return .None }
+            let c = get_bits(bytes, at, 8)
+            if c < 0x80 { return .Some(Character { code: c, bits: 8 }) }
+            let more: u64 = if c & 0xe0 == 0xc0 { 1 } else if c & 0xf0 == 0xe0 { 2 } else if c & 0xf8 == 0xf0 { 3 } else { return .None }
+            if s.bits < 8 * (more + 1) { return .None }
+            let code = c & (0x3f >> more)
+            for i in 1..more + 1 {
+                let b = get_bits(bytes, at + 8 * i, 8)
+                if b & 0xc0 != 0x80 { return .None }
+                code = code << 6 | b & 0x3f
+            }
+            // Written longer than need be.
+            let least: u64 = match more { 1 => 0x80, 2 => 0x800, _ => 0x10000 }
+            if code < least || !is_character(code) { return .None }
+            .Some(Character { code, bits: 8 * (more + 1) })
+        }
+    }
+}
+
+/// Bits a character takes.
+priv fn character_bits(code: u64, kind: SegmentKind) -> u64 {
+    match kind {
+        .Utf8 => if code < 0x80 { 8 } else if code < 0x800 { 16 } else if code < 0x10000 { 24 } else { 32 }
+        .Utf16 => if code < 0x10000 { 16 } else { 32 }
+        _ => 32
+    }
+}
+
+/// A character as it is written, as one number of [[character_bits]].
+priv fn character_code(code: u64, kind: SegmentKind) -> u64 {
+    match kind {
+        .Utf8 => {
+            if code < 0x80 { code } else if code < 0x800 { 0xc080 | (code >> 6) << 8 | code & 0x3f }
+            else if code < 0x10000 { 0xe08080 | (code >> 12) << 16 | (code >> 6 & 0x3f) << 8 | code & 0x3f }
+            else { 0xf0808080 | (code >> 18) << 24 | (code >> 12 & 0x3f) << 16 | (code >> 6 & 0x3f) << 8 | code & 0x3f }
+        }
+        .Utf16 => if code < 0x10000 { code } else { 0xd800dc00 | ((code - 0x10000) >> 10) << 16 | (code - 0x10000) & 0x3ff }
+        _ => code
+    }
+}
+
+/// Builds a bit string of `n` of [[Vm.segments]]. First all sizes, so that it is made in one piece, and then all values. If several
+/// segments are wrong the failure is about the one that the BEAM finds first: a size, what is appended to, and then the values in order.
+priv fn build_bits(world: World, mut core: Core, mut p: Process, at: u64, n: u64) -> Option<Term> {
+    let total: u64 = 0
+    let first: u64 = 0
+    if n > 0 && world.segments[at].kind is .Append { first = 1 }
+    for i in at + first..at + n {
+        total += segment_bits(world, mut core, mut p, world.segments[i])?
+        if total > MAX_BITS { return core.fail(atom(SYSTEM_LIMIT)) }
+    }
+    let to = if first == 1 {
+        let s = world.segments[at]
+        let t = get(world, core, p, s.from)
+        let .Some(base) = p.heap.as_span(t) else { return bad_segment(world, mut core, mut p, s, "type", t) }
+        if s.size != NO_SIZE {
+            let bits = segment_bits(world, mut core, mut p, s)?
+            if bits > base.bits { return bad_segment(world, mut core, mut p, s, "short", t) }
+            base.bits = bits
+        } else if base.bits % s.unit != 0 { return bad_segment(world, mut core, mut p, s, "unit", t) }
+        check_values(world, mut core, mut p, at + 1, n - 1)?
+        let whole = p.heap.extend(base, total)
+        let t = p.heap.view_bits(whole)
+        fill(world, core, mut p, whole, base.bits, at + 1, n - 1)
+        return .Some(t)
+    } else {
+        check_values(world, mut core, mut p, at, n)?
+        p.heap.blank(total)
+    }
+    fill(world, core, mut p, to, 0, at, n)
+    .Some(p.heap.view_bits(to))
+}
+
+/// The largest bit string: 2^38 bits, 32 GB.
+priv const MAX_BITS: u64 = 274_877_906_944
+
+/// Fails and says why, as OTP's `erl_erts_errors` wants to know it: `{Number, Type, Fault, Value}`.
+@cold
+priv fn bad_segment<T>(world: World, mut core: Core, mut p: Process, s: Segment, wrong: str, value: Term) -> Option<T> {
+    let kind = match s.kind { .Integer => "integer", .Float => "float", .Utf8 => "utf8", .Utf16 => "utf16", .Utf32 => "utf32", _ => "binary" }
+    let cause = p.heap.tuple([count(s.number.to_u64()), atom(core.atoms.intern(kind)), atom(core.atoms.intern(wrong)), value])
+    let unique = true
+    let entries = [
+        Entry { key: atom(CAUSE), value: cause },
+        Entry { key: atom(core.atoms.intern("function")), value: atom(core.atoms.intern("format_bs_fail")) },
+        Entry { key: atom(MODULE), value: atom(ERL_ERTS_ERRORS) },
+    ]
+    let map = map_of(world, core, mut p.heap, entries.to_vec(), mut unique)
+    core.failure.about = .Some(p.heap.tuple([atom(ERROR_INFO), map]))
+    .None
+}
+
+/// The bits of a segment. `None` if its size is none, or if it has none of its own and its value has no size. What else can be wrong is
+/// for [[check_value]] to say.
+priv fn segment_bits(world: World, mut core: Core, mut p: Process, s: Segment) -> Option<u64> {
+    if s.kind is .Text { return .Some(s.size.to_u64() * 8) }
+    let t = get(world, core, p, s.from)
+    if s.kind is .Utf8 | .Utf16 | .Utf32 {
+        if t.as_count() is .Some(code) && is_character(code) { return .Some(character_bits(code, s.kind)) }
+        if s.kind is .Utf16 { return .Some(16) }
+        return bad_segment(world, mut core, mut p, s, "type", t)
+    }
+    if s.size == NO_SIZE {
+        let .Some(have) = p.heap.as_span(t) else { return bad_segment(world, mut core, mut p, s, "type", t) }
+        return .Some(have.bits)
+    }
+    let size = get(world, core, p, s.size)
+    if size.as_count() is .Some(n) {
+        let .Some(bits) = times(n, s.unit) else {
+            let _ = core.fail(atom(SYSTEM_LIMIT))
+            return .None
+        }
+        return .Some(bits)
+    }
+    if p.heap.is_kind(size, KIND_POSITIVE) { let _ = core.fail(atom(SYSTEM_LIMIT)) }
+    bad_segment(world, mut core, mut p, s, "size", size)
+}
+
+/// Fails if the value of one of the segments does not fit its type or its size.
+priv fn check_values(world: World, mut core: Core, mut p: Process, at: u64, n: u64) -> Option<()> {
+    for i in at..at + n {
+        if check_value(world, mut core, mut p, world.segments[i]) is .None {
+            if std.text.cmp(world.release, "29") != .Less { blame_last(world, mut core, mut p, at, n, i) }
+            return .None
+        }
+    }
+    .Some(())
+}
+
+/// Since OTP 29 neighbouring little endian integers that fit in a word are built together, from the last to the first. So of those that
+/// are built with segment `wrong`, the first bad one, the last bad one is to blame.
+@cold
+priv fn blame_last(world: World, mut core: Core, mut p: Process, at: u64, n: u64, wrong: u64) {
+    let end = at
+    while end <= wrong {
+        let bits = little_size(world, world.segments[end])
+        end += 1
+        while bits != 0 && bits % 8 == 0 && end < at + n {
+            let more = little_size(world, world.segments[end])
+            if more == 0 || bits + more > 64 { break }
+            bits += more
+            end += 1
+        }
+    }
+    for i in wrong + 1..end { let _ = check_value(world, mut core, mut p, world.segments[i]) }
+}
+
+/// The bits of a little endian integer whose size the code gives. 0 for all others, and for one that is too large for a word.
+priv fn little_size(world: World, s: Segment) -> u64 {
+    if !(s.kind is .Integer) || !s.little || s.size == NO_SIZE || s.size & 3 == IN_X || s.size & 3 == IN_Y { return 0 }
+    let bits = (world.constants[(s.size >> 2).to_u64()] >> 4).wrapping_mul(s.unit)
+    if bits > 64 { 0 } else { bits }
+}
+
+/// Fails if the value of a segment does not fit its type or its size.
+priv fn check_value(world: World, mut core: Core, mut p: Process, s: Segment) -> Option<()> {
+    if s.kind is .Text | .Utf8 | .Utf32 { return .Some(()) }
+    let t = get(world, core, p, s.from)
+    if s.kind is .Utf16 {
+        if t.as_count() is .Some(code) && is_character(code) { return .Some(()) }
+        return bad_segment(world, mut core, mut p, s, "type", t)
+    }
+    if s.size == NO_SIZE {
+        let .Some(have) = p.heap.as_span(t) else { return bad_segment(world, mut core, mut p, s, "type", t) }
+        return if have.bits % s.unit == 0 { .Some(()) } else { bad_segment(world, mut core, mut p, s, "unit", t) }
+    }
+    match s.kind {
+        .Integer => if !p.heap.is_integer(t) { return bad_segment(world, mut core, mut p, s, "type", t) }
+        .Float => {
+            let bits = (get(world, core, p, s.size).word >> 4) * s.unit
+            if bits != 16 && bits != 32 && bits != 64 { return bad_segment(world, mut core, mut p, s, "invalid", count(bits)) }
+            let .Some(x) = p.heap.as_float(t) else { return bad_segment(world, mut core, mut p, s, if p.heap.is_integer(t) { "no_float" } else { "type" }, t) }
+            if float_bits(x, bits) is .None { return bad_segment(world, mut core, mut p, s, "no_float", t) }
+        }
+        _ => {
+            let .Some(have) = p.heap.as_span(t) else { return bad_segment(world, mut core, mut p, s, "type", t) }
+            if (get(world, core, p, s.size).word >> 4) * s.unit > have.bits { return bad_segment(world, mut core, mut p, s, "short", t) }
+        }
+    }
+    .Some(())
+}
+
+/// Writes segments that [[segment_bits]] and [[check_value]] have accepted, from bit `from` of `to` on.
+priv fn fill(world: World, core: Core, mut p: Process, to: Span, from: u64, at: u64, n: u64) {
+    let done = from
+    for i in at..at + n {
+        let s = world.segments[i]
+        let first = p.heap.start(to.chunk) * 8 + to.first + done
+        if s.kind is .Text {
+            for k in 0..s.size.to_u64() { put_bits(mut p.heap.room(to.chunk), first + 8 * k, 8, world.strings[s.from.to_u64() + k].to_u64()) }
+            done += s.size.to_u64() * 8
+            continue
+        }
+        let t = get(world, core, p, s.from)
+        if s.kind is .Utf8 | .Utf16 | .Utf32 {
+            let code = t.word >> 4
+            let wide = character_bits(code, s.kind)
+            let bits = character_code(code, s.kind)
+            if s.little && s.kind is .Utf16 && wide == 32 {
+                put_little(mut p.heap.room(to.chunk), first, 16, bits >> 16)
+                put_little(mut p.heap.room(to.chunk), first + 16, 16, bits & 0xffff)
+            } else if s.little && !(s.kind is .Utf8) { put_little(mut p.heap.room(to.chunk), first, wide, bits) } else { put_bits(mut p.heap.room(to.chunk), first, wide, bits) }
+            done += wide
+            continue
+        }
+        let wide = if s.size == NO_SIZE { p.heap.span(t).bits } else { (get(world, core, p, s.size).word >> 4) * s.unit }
+        match s.kind {
+            .Integer => p.heap.put_integer(to, done, wide, t, s.little)
+            .Float => {
+                let bits = float_bits(p.heap.as_float(t) ?? 0.0, wide) ?? 0
+                if s.little { put_little(mut p.heap.room(to.chunk), first, wide, bits) } else { put_bits(mut p.heap.room(to.chunk), first, wide, bits) }
+            }
+            _ => p.heap.copy_bits(to, done, Span { bits: wide, ..p.heap.span(t) })
+        }
+        done += wide
+    }
+}
+
+/// [[put_bits]] with the least significant byte first. `n` is a multiple of 8.
+priv fn put_little(mut bytes: [u8], at: u64, n: u64, x: u64) { for i in 0..n / 8 { put_bits(mut bytes, at + 8 * i, 8, x >> (8 * i) & 0xff) } }

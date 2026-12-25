@@ -1,0 +1,47 @@
+namespace vm
+
+priv fn date(mut h: Heap, y: i64, month: i64, d: i64, hour: i64, minute: i64) -> Term {
+    let day = h.tuple([small(y), small(month), small(d)])
+    let time = h.tuple([small(hour), small(minute), small(0)])
+    h.tuple([day, time])
+}
+
+test "every second since 1902 has one date" {
+    let h = Heap.new()
+    let seed: u64 = 5
+    let first = date(mut h, 1902, 1, 1, 0, 0)
+    let .Some(start) = seconds_of(h, first) else { assert false; return }
+    assert start == -2_145_916_800
+    for i in 0..20_000u64 {
+        let seconds = start + (next(mut seed) % (if i % 2 == 0 { 4_000_000_000 } else { 40_000_000_000_000 })).to_i64()
+        let t = date_and_time(mut h, seconds)
+        assert seconds_of(h, t) is .Some(s) && s == seconds
+    }
+    let leap = date(mut h, 2000, 2, 29, 0, 0)
+    assert seconds_of(h, leap) is .Some(s) && s == 951_782_400
+    for (y, month, d, hour) in [(1901i64, 12i64, 31i64, 0i64), (2023, 2, 29, 0), (2100, 2, 29, 0), (2024, 4, 31, 0), (2024, 13, 1, 0), (2024, 0, 1, 0), (2024, 1, 0, 0), (2024, 1, 1, 24)] {
+        let none = date(mut h, y, month, d, hour, 0)
+        assert seconds_of(h, none) is .None
+    }
+}
+
+/// Central Europe in 2024: summer time from 31 March to 27 October, always at 1:00 UTC.
+test "hours that exist twice or not at all are standard time" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    vm.core.zone = [Change { from: std.i64.MIN, offset: 3600 }, Change { from: 1_711_846_800, offset: 7200 }, Change { from: 1_729_990_800, offset: 3600 }]
+    // Local date, whether it is said to be summer time, and the date in UTC.
+    let undecided: Option<bool> = .None
+    for (month, d, hour, summer, utc_day, utc_hour) in [
+        (1i64, 15i64, 12i64, undecided, 15i64, 11i64), (7, 15, 12, undecided, 15, 10), (7, 15, 1, undecided, 14, 23),
+        (3, 31, 1, undecided, 31, 0), (3, 31, 2, undecided, 31, 1), (3, 31, 3, undecided, 31, 1),
+        (10, 27, 1, undecided, 26, 23), (10, 27, 2, undecided, 27, 1), (10, 27, 3, undecided, 27, 2),
+        (10, 27, 2, .Some(true), 27, 0), (10, 27, 2, .Some(false), 27, 1),
+    ] {
+        let local = date(mut h, 2024, month, d, hour, 30)
+        let wanted = date(mut h, 2024, month, utc_day, utc_hour, 30)
+        let .Some(seconds) = seconds_of(h, local) else { assert false; return }
+        assert seconds_of(h, wanted) is .Some(s) && s == universal(vm.core, seconds, summer)
+    }
+    assert offset_at(vm.core, 1_711_846_799) == 3600 && offset_at(vm.core, 1_711_846_800) == 7200
+}

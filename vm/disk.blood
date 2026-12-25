@@ -1,0 +1,593 @@
+/// Files: what `prim_file` and `prim_buffer` of OTP expect of machine code.
+///
+/// The files belong to the host. A function here only reads its arguments, asks for the work with [[Want.Disk]] and waits for
+/// the answer, [[Vm.did]]. A program sees an open file as a reference. The end of the process that opened it closes it.
+namespace vm
+
+/// What to do. Paths are bytes and end with a 0. Problems have names as in `errno.h`, but in small letters.
+pub enum DiskWork {
+    /// `modes` are bits: [[READ]] and the others.
+    Open { path: Vec<u8>, modes: u32 },
+    /// Whether this is an open file.
+    Known { file: i32 },
+    Close { file: i32 },
+    Read { file: i32, most: u64 },
+    /// As much as there is, which is nothing if it would have to wait.
+    ReadSome { file: i32, most: u64 },
+    Write { file: i32, bytes: Vec<u8> },
+    /// From or to a place, without moving there.
+    ReadAt { file: i32, at: i64, most: u64 },
+    WriteAt { file: i32, at: i64, bytes: Vec<u8> },
+    /// Eight bytes say how long something is and where, and then that is read. Nothing if it is longer than `most`.
+    ReadThrough { file: i32, at: i64, most: i64 },
+    /// `from` is 0 for the start, 1 for where it is, 2 for the end.
+    Seek { file: i32, from: i32, offset: i64 },
+    Sync { file: i32 },
+    /// Ends the file where it is.
+    Truncate { file: i32 },
+    Allocate { file: i32, offset: i64, length: i64 },
+    About { path: Vec<u8>, follow: bool },
+    AboutOpen { file: i32 },
+    Link { from: Vec<u8>, to: Vec<u8>, symbolic: bool },
+    Rename { from: Vec<u8>, to: Vec<u8> },
+    Permit { path: Vec<u8>, mode: u32 },
+    Own { path: Vec<u8>, user: i32, group: i32 },
+    Touch { path: Vec<u8>, accessed: i64, modified: i64 },
+    ReadLink { path: Vec<u8> },
+    List { path: Vec<u8> },
+    MakeDirectory { path: Vec<u8> },
+    Delete { path: Vec<u8>, directory: bool },
+    Enter { path: Vec<u8> },
+    Here,
+    ReadWhole { path: Vec<u8> },
+}
+
+pub const READ: u32 = 1
+pub const WRITE: u32 = 2
+pub const APPEND: u32 = 4
+pub const EXCLUSIVE: u32 = 8
+pub const SYNC: u32 = 16
+/// Also open what turns out to be a directory.
+pub const ANYTHING: u32 = 32
+pub const DIRECTORY: u32 = 64
+
+/// What came of it.
+pub enum DiskDone {
+    Failed(str),
+    Fine,
+    Opened(i32),
+    /// There is nothing more to read.
+    End,
+    Bytes(Vec<u8>),
+    At(u64),
+    Names(Vec<Vec<u8>>),
+    About(FileAbout),
+    Through { size: u64, offset: u64, bytes: Vec<u8> },
+}
+
+/// As in `#file_info{}`, with times in seconds since 1970.
+pub struct FileAbout {
+    pub size: u64,
+    pub kind: str,
+    pub readable: bool, pub writable: bool,
+    pub accessed: i64, pub modified: i64, pub changed: i64,
+    /// Mode, links, the two devices, inode, user and group.
+    pub numbers: [u64; 7],
+}
+
+/// A file that a process has open. The reference to it has the same number.
+priv struct OpenFile { number: u64, file: i32, owner: u64 }
+
+priv fn install_disk(mut vm: Vm) {
+    let m = "prim_file"
+    vm.host_module(m)
+    vm.act(m, "open_nif", 2, act_file_open)
+    vm.act(m, "file_desc_to_ref_nif", 1, act_file_known)
+    vm.act(m, "close_nif", 1, act_file_close)
+    vm.act(m, "delayed_close_nif", 1, act_file_close)
+    vm.act(m, "read_nif", 2, act_file_read)
+    vm.act(m, "write_nif", 2, act_file_write)
+    vm.act(m, "pread_nif", 3, act_file_read_at)
+    vm.act(m, "pwrite_nif", 3, act_file_write_at)
+    vm.act(m, "ipread_s32bu_p32bu_nif", 3, act_file_read_through)
+    vm.act(m, "seek_nif", 3, act_file_seek)
+    vm.act(m, "sync_nif", 2, act_file_sync)
+    vm.act(m, "truncate_nif", 1, act_file_truncate)
+    vm.act(m, "allocate_nif", 3, act_file_allocate)
+    vm.native(m, "advise_nif", 4, native_file_advise)
+    vm.act(m, "read_handle_info_nif", 1, act_file_about)
+    vm.native(m, "get_handle_nif", 1, native_file_handle)
+    vm.act(m, "read_info_nif", 2, act_path_about)
+    vm.act(m, "make_hard_link_nif", 2, act_path_link)
+    vm.act(m, "make_soft_link_nif", 2, act_path_soft_link)
+    vm.act(m, "rename_nif", 2, act_path_rename)
+    vm.act(m, "set_permissions_nif", 2, act_path_permit)
+    vm.act(m, "set_owner_nif", 3, act_path_own)
+    vm.act(m, "set_time_nif", 4, act_path_touch)
+    vm.act(m, "read_link_nif", 1, act_path_read_link)
+    vm.act(m, "list_dir_nif", 1, act_path_list)
+    vm.act(m, "make_dir_nif", 1, act_path_make_directory)
+    vm.act(m, "del_file_nif", 1, act_path_delete)
+    vm.act(m, "del_dir_nif", 1, act_path_delete_directory)
+    vm.act(m, "set_cwd_nif", 1, act_path_enter)
+    vm.act(m, "get_cwd_nif", 0, act_path_here)
+    vm.act(m, "read_file_nif", 1, act_path_read)
+    // Only Windows has these.
+    vm.native(m, "get_device_cwd_nif", 1, native_no_device)
+    vm.native(m, "altname_nif", 1, native_no_device)
+    vm.native(m, "internal_name2native", 1, native_path_bytes)
+    vm.native(m, "internal_native2name", 1, native_path_name)
+    vm.native(m, "internal_normalize_utf8", 1, native_path_normalize)
+    vm.native(m, "is_translatable", 1, native_path_is_text)
+
+    let b = "prim_buffer"
+    vm.host_module(b)
+    vm.native(b, "new", 0, buffer_new)
+    vm.native(b, "size", 1, buffer_size)
+    vm.native(b, "peek_head", 1, buffer_peek)
+    vm.native(b, "copying_read", 2, buffer_read)
+    vm.native(b, "write", 2, buffer_write)
+    vm.native(b, "skip", 2, buffer_skip)
+    vm.native(b, "find_byte_index", 2, buffer_find)
+    vm.native(b, "try_lock", 1, buffer_lock)
+    vm.native(b, "unlock", 1, buffer_unlock)
+}
+
+// ---- asking
+
+/// Hands the work to the host. The call starts over when the answer is there, so each function looks for that first.
+priv fn on_disk(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, move work: DiskWork) -> Option<Term> {
+    let number = new_request(mut core, mut p)?
+    core.requests.push(Request { from: cx.self_pid(), what: .Disk { number, work: move work } })
+    .None
+}
+
+/// The answer of the host to a [[Want.Disk]].
+pub fn Vm.did(mut vm: Vm, from: actor.Pid, number: u64, move done: DiskDone) -> Message {
+    let h = Heap.new()
+    std.mem.swap(mut h.blobs, mut vm.core.blobs)
+    let good = atom(OK)
+    let t = match move done {
+        .Failed(name) => h.tuple([atom(ERROR), atom(vm.core.atoms.intern(name))])
+        .Fine => good
+        .Opened(file) => {
+            vm.core.files.push(OpenFile { number, file, owner: from.raw() })
+            let r = h.numbered(number, OPEN_FILE, number)
+            h.tuple([good, r])
+        }
+        .End => atom(vm.core.atoms.intern("eof"))
+        .Bytes(b) => {
+            let bytes = h.binary_of(move b)
+            h.tuple([good, bytes])
+        }
+        .At(n) => {
+            let place = h.unsigned(n)
+            h.tuple([good, place])
+        }
+        .Names(all) => {
+            let names: Vec<Term> = []
+            for n in all { names.push(h.binary(n)) }
+            let list = h.list(names, NIL)
+            h.tuple([good, list])
+        }
+        .Through { size, offset, bytes } => {
+            let what = if bytes.is_empty() { atom(vm.core.atoms.intern("eof")) } else { h.binary_of(move bytes) }
+            let all = h.tuple([count(size), count(offset), what])
+            h.tuple([good, all])
+        }
+        .About(a) => {
+            let access = if a.readable && a.writable { "read_write" } else if a.readable { "read" } else if a.writable { "write" } else { "none" }
+            let items = [atom(vm.core.atoms.intern("file_info")), h.unsigned(a.size), atom(vm.core.atoms.intern(a.kind)), atom(vm.core.atoms.intern(access)), h.integer(a.accessed), h.integer(a.modified), h.integer(a.changed)].to_vec()
+            for n in a.numbers { items.push(h.unsigned(n & 0xffff_ffff)) }
+            h.tuple(items)
+        }
+    }
+    let answer = h.export(t)
+    for i in h.own.held { h.blobs.release(i) }
+    h.own.held.clear()
+    std.mem.swap(mut h.blobs, mut vm.core.blobs)
+    .Answer { number, answer: move answer }
+}
+
+/// A process that has asked for a file is no more. Nobody else closes what the host has just opened for it.
+pub fn Vm.disown(mut vm: Vm, from: actor.Pid) { abandon_files(mut vm.core, from.raw(), from) }
+
+/// Closes what an ending process had open.
+priv fn abandon_files(mut core: Core, me: u64, from: actor.Pid) {
+    for f in core.files { if f.owner == me { core.requests.push(Request { from, what: .Disk { number: 0, work: .Close { file: f.file } } }) } }
+    core.files.retain() { f => f.owner != me }
+}
+
+/// What a function wants that takes a file.
+priv enum Handle { File(i32), Closed, Wrong }
+priv fn file_of(core: Core, h: Heap, t: Term) -> Handle {
+    if h.as_resource(t, OPEN_FILE) is .None { return .Wrong }
+    let number = h.word(t, 1)
+    for f in core.files { if f.number == number { return .File(f.file) } }
+    .Closed
+}
+/// The open file, or `None`, and then `closed` says whether it was one: that is an answer and no failure.
+priv fn open_file(core: Core, h: Heap, t: Term, mut closed: bool) -> Option<i32> {
+    match file_of(core, h, t) {
+        .File(f) => .Some(f)
+        .Closed => {
+            closed = true
+            .None
+        }
+        .Wrong => .None
+    }
+}
+priv fn invalid(mut core: Core, mut h: Heap) -> Option<Term> { .Some(h.tuple([atom(ERROR), atom(core.atoms.intern("einval"))])) }
+/// Why there is no file.
+priv fn no_file(mut core: Core, mut h: Heap, closed: bool) -> Option<Term> { if closed { invalid(mut core, mut h) } else { .None } }
+
+/// The bytes of a path, with the 0 at the end and no other. `None` stands for `einval`.
+priv fn path_of(h: Heap, t: Term) -> Option<Vec<u8>> {
+    let bytes = h.binary_bytes(t)?
+    let first = std.bytes.find_byte_opt(bytes, 0)?
+    for i in first..bytes.len() { if bytes[i] != 0 { return .None } }
+    .Some(bytes)
+}
+
+/// A number that fits in 64 bits. `None` for others and for floats, which are `einval` as well.
+priv fn as_word(h: Heap, t: Term) -> Option<i64> {
+    if t.is_small() { return .Some(t.small_value()) }
+    if !h.is_big(t) || h.size(t) != 1 { return .None }
+    let w = h.word(t, 1)
+    if w >> 63 != 0 { return .None }
+    .Some(if h.is_kind(t, KIND_NEGATIVE) { -w.to_i64() } else { w.to_i64() })
+}
+priv fn as_natural(h: Heap, t: Term) -> Option<i64> {
+    let n = as_word(h, t)?
+    if n < 0 { .None } else { .Some(n) }
+}
+
+/// All bytes of a list of binaries.
+priv fn vector_bytes(h: Heap, t: Term) -> Option<Vec<u8>> {
+    let all: Vec<u8> = []
+    let t = t
+    while t.is_cons() {
+        let b = h.head(t)
+        if !h.is_binary(b) { return .None }
+        if all.is_empty() { all = h.binary_bytes(b)? } else { all.push_bytes(h.binary_bytes(b)?) }
+        t = h.tail(t)
+    }
+    if t.is_nil() { .Some(all) } else { .None }
+}
+
+// ---- open files
+
+priv fn act_file_open(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    if !a.b.is_cons() && !a.b.is_nil() { return .None }
+    let modes: u32 = 0
+    let t = a.b
+    while t.is_cons() {
+        if p.heap.head(t).as_atom() is .Some(m) {
+            modes = modes | (match core.atoms.name(m) {
+                "read" => READ, "write" => WRITE, "append" => APPEND, "exclusive" => EXCLUSIVE, "sync" => SYNC, "skip_type_check" => ANYTHING, "directory" => DIRECTORY
+                _ => 0
+            })
+        }
+        t = p.heap.tail(t)
+    }
+    if modes & (APPEND | EXCLUSIVE) != 0 { modes = modes | WRITE } else if modes & (READ | WRITE) == 0 { modes = modes | READ }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Open { path: move path, modes })
+}
+priv fn act_file_known(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let n = a.a.as_small()?
+    if n > 0x7fff_ffff || n < -0x8000_0000 { return .None }
+    on_disk(mut core, mut p, cx, .Known { file: n.to_i32() })
+}
+priv fn act_file_close(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    // From now on nobody can use it. What others have asked for before comes first.
+    core.files.retain() { f => f.file != file }
+    on_disk(mut core, mut p, cx, .Close { file })
+}
+priv fn act_file_read(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    if !is_number(p.heap, a.b) { return .None }
+    let .Some(most) = as_natural(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Read { file, most: most.to_u64() })
+}
+priv fn act_file_write(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    let bytes = vector_bytes(p.heap, a.b)?
+    on_disk(mut core, mut p, cx, .Write { file, bytes: move bytes })
+}
+priv fn act_file_read_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    if !is_number(p.heap, a.b) || !is_number(p.heap, a.c) { return .None }
+    let .Some(at) = as_natural(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    let .Some(most) = as_natural(p.heap, a.c) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .ReadAt { file, at, most: most.to_u64() })
+}
+priv fn act_file_write_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    if !is_number(p.heap, a.b) { return .None }
+    let bytes = vector_bytes(p.heap, a.c)?
+    let .Some(at) = as_natural(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .WriteAt { file, at, bytes: move bytes })
+}
+priv fn act_file_read_through(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    if !is_number(p.heap, a.b) || !is_number(p.heap, a.c) { return .None }
+    let .Some(at) = as_natural(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    let .Some(most) = as_word(p.heap, a.c) else { return invalid(mut core, mut p.heap) }
+    if most >= 0x8000_0000 { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .ReadThrough { file, at, most })
+}
+priv fn act_file_seek(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    let offset = as_word(p.heap, a.c)?
+    let from: i32 = match core.atoms.name(a.b.as_atom()?) { "bof" => 0, "cur" => 1, "eof" => 2, _ => return .None }
+    on_disk(mut core, mut p, cx, .Seek { file, from, offset })
+}
+priv fn act_file_sync(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    let _ = a.b.as_small()?
+    on_disk(mut core, mut p, cx, .Sync { file })
+}
+priv fn act_file_truncate(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    on_disk(mut core, mut p, cx, .Truncate { file })
+}
+priv fn act_file_allocate(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    if !is_number(p.heap, a.b) || !is_number(p.heap, a.c) { return .None }
+    let .Some(offset) = as_natural(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    let .Some(length) = as_natural(p.heap, a.c) else { return invalid(mut core, mut p.heap) }
+    if offset > std.i64.MAX - length { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Allocate { file, offset, length })
+}
+/// Advice need not be taken.
+priv fn native_file_advise(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let closed = false
+    if open_file(core, p.heap, a.a, mut closed) is .None { return no_file(mut core, mut p.heap, closed) }
+    if !is_number(p.heap, a.b) || !is_number(p.heap, a.c) { return .None }
+    let good = as_natural(p.heap, a.b).is_some() && as_natural(p.heap, a.c).is_some() && a.d.is_atom()
+    if good { if core.atoms.name(a.d.as_atom() ?? UNDEFINED) is "normal" | "random" | "sequential" | "will_need" | "dont_need" | "no_reuse" { return .Some(atom(OK)) } }
+    invalid(mut core, mut p.heap)
+}
+priv fn act_file_about(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    on_disk(mut core, mut p, cx, .AboutOpen { file })
+}
+/// The number the operating system knows it by.
+priv fn native_file_handle(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let closed = false
+    let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
+    let bytes: Vec<u8> = []
+    for i in 0..4u32 { bytes.push((file.to_u32() >> (8 * i) & 0xff).to_u8()) }
+    .Some(p.heap.binary(bytes))
+}
+
+// ---- paths
+
+priv fn act_path_about(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let follow = a.b.as_small()? != 0
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .About { path: move path, follow })
+}
+priv fn path_link(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, symbolic: bool) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(from) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    let .Some(to) = path_of(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Link { from: move from, to: move to, symbolic })
+}
+priv fn act_path_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { path_link(mut core, mut p, cx, a, false) }
+priv fn act_path_soft_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { path_link(mut core, mut p, cx, a, true) }
+priv fn act_path_rename(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(from) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    let .Some(to) = path_of(p.heap, a.b) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Rename { from: move from, to: move to })
+}
+priv fn act_path_permit(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let mode = a.b.as_count()?
+    if mode > 0xffff_ffff { return .None }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Permit { path: move path, mode: mode.to_u32() })
+}
+priv fn act_path_own(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let user = a.b.as_small()?
+    let group = a.c.as_small()?
+    if user < std.i32.MIN.to_i64() || user > std.i32.MAX.to_i64() || group < std.i32.MIN.to_i64() || group > std.i32.MAX.to_i64() { return .None }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Own { path: move path, user: user.to_i32(), group: group.to_i32() })
+}
+priv fn act_path_touch(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let accessed = as_word(p.heap, a.b)?
+    let modified = as_word(p.heap, a.c)?
+    let _ = as_word(p.heap, a.d)?
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Touch { path: move path, accessed, modified })
+}
+priv fn act_path_read_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .ReadLink { path: move path })
+}
+priv fn act_path_list(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .List { path: move path })
+}
+priv fn act_path_make_directory(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .MakeDirectory { path: move path })
+}
+priv fn path_delete(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, directory: bool) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Delete { path: move path, directory })
+}
+priv fn act_path_delete(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { path_delete(mut core, mut p, cx, a, false) }
+priv fn act_path_delete_directory(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { path_delete(mut core, mut p, cx, a, true) }
+priv fn act_path_enter(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .Enter { path: move path })
+}
+priv fn act_path_here(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    on_disk(mut core, mut p, cx, .Here)
+}
+priv fn act_path_read(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
+    on_disk(mut core, mut p, cx, .ReadWhole { path: move path })
+}
+priv fn native_no_device(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(ENOTSUP)])) }
+
+/// The bytes of a name with a 0 at the end. A binary is taken as it is.
+priv fn native_path_bytes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes: Vec<u8> = []
+    if p.heap.is_bits(a.a) { bytes = p.heap.binary_bytes(a.a)? } else {
+        // Lists of characters and of such lists, each with a proper end.
+        let rest: Vec<Term> = [a.a]
+        while rest.try_pop() is .Some(t) {
+            let t = t
+            while t.is_cons() {
+                let head = p.heap.head(t)
+                t = p.heap.tail(t)
+                if head.is_cons() {
+                    rest.push(t)
+                    t = head
+                } else if head.as_count() is .Some(c) {
+                    if c == 0 || c > 0x10_ffff || c >= 0xd800 && c < 0xe000 { return .None }
+                    push_character(mut bytes, c)
+                } else if !head.is_nil() { return .None }
+            }
+            if !t.is_nil() { return .None }
+        }
+    }
+    if bytes.contains(0) { return .None }
+    bytes.push(0)
+    .Some(p.heap.binary(bytes))
+}
+/// The name as a list of characters. One that is no UTF-8 has none, and whoever asks is told to warn.
+priv fn native_path_name(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes = p.heap.binary_bytes(a.a)?
+    if (try std.text.from_utf8_slice(bytes)) is .Err(_) { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("warning"))])) }
+    .Some(character_list(mut p.heap, bytes, NIL))
+}
+priv fn native_path_normalize(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes = p.heap.binary_bytes(a.a)?
+    if (try std.text.from_utf8_slice(bytes)) is .Err(_) { return .None }
+    .Some(character_list(mut p.heap, bytes, NIL))
+}
+priv fn native_path_is_text(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth((try std.text.from_utf8_slice(p.heap.binary_bytes(a.a)?)) is .Ok(_))) }
+
+// ---- buffers
+
+// The bytes of a [[BUFFER]]: whether somebody has locked it, where its contents start, and then the contents.
+priv const BUFFER_START: u64 = 8
+priv const BUFFER_DATA: u64 = 16
+
+priv fn buffer_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.unique += 1
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(0)
+    bytes.push_u64_le(BUFFER_DATA)
+    .Some(p.heap.resource(core.unique, BUFFER, move bytes))
+}
+/// Which buffer it is, and where its contents start.
+priv fn buffer_at(h: Heap, t: Term) -> Option<(u64, u64)> {
+    let i = h.as_resource(t, BUFFER)?
+    .Some((i, std.bytes.load_u64_le(h.blobs.all[i].bytes, BUFFER_START)))
+}
+priv fn buffer_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, from) = buffer_at(p.heap, a.a)?
+    .Some(count(p.heap.blobs.all[i].bytes.len() - from))
+}
+/// Some of the bytes that come next. Whoever wants more comes back for them.
+priv fn buffer_peek(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, from) = buffer_at(p.heap, a.a)?
+    let end = p.heap.blobs.all[i].bytes.len()
+    if from == end { return .None }
+    let some = p.heap.blobs.all[i].bytes[from..std.num.min(end, from + 4096)].to_vec()
+    .Some(p.heap.binary_of(move some))
+}
+/// Drops the first `n` bytes.
+priv fn buffer_drop(mut h: Heap, i: u64, from: u64, n: u64) {
+    let end = h.blobs.all[i].bytes.len()
+    let start = from + n
+    if start == end || start >= 65_536 && 2 * start >= end {
+        // Moves what is left to the front, which happens seldom enough to cost nothing.
+        h.blobs.all[i].bytes.copy_within(BUFFER_DATA, start, end - start)
+        h.blobs.all[i].bytes.truncate(BUFFER_DATA + end - start)
+        start = BUFFER_DATA
+    }
+    for k in 0..8u64 { h.blobs.all[i].bytes[BUFFER_START + k] = (start >> (8 * k).to_u32() & 0xff).to_u8() }
+}
+priv fn buffer_read(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, from) = buffer_at(p.heap, a.a)?
+    let n = a.b.as_count()?
+    if n > p.heap.blobs.all[i].bytes.len() - from { return .None }
+    let some = p.heap.blobs.all[i].bytes[from..from + n].to_vec()
+    buffer_drop(mut p.heap, i, from, n)
+    .Some(p.heap.binary_of(move some))
+}
+priv fn buffer_write(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, _) = buffer_at(p.heap, a.a)?
+    let bytes = vector_bytes(p.heap, a.b)?
+    p.heap.blobs.all[i].bytes.push_bytes(bytes)
+    .Some(atom(OK))
+}
+priv fn buffer_skip(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, from) = buffer_at(p.heap, a.a)?
+    let n = a.b.as_count()?
+    if n > p.heap.blobs.all[i].bytes.len() - from { return .None }
+    buffer_drop(mut p.heap, i, from, n)
+    .Some(atom(OK))
+}
+priv fn buffer_find(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, from) = buffer_at(p.heap, a.a)?
+    let wanted = a.b.as_count()?
+    if wanted > 255 { return .None }
+    let found = std.bytes.find_byte_opt(p.heap.blobs.all[i].bytes[from..], wanted.to_u8())
+    .Some(if found is .Some(at) { p.heap.tuple([atom(OK), count(at)]) } else { atom(core.atoms.intern("not_found")) })
+}
+priv fn buffer_lock(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, _) = buffer_at(p.heap, a.a)?
+    if p.heap.blobs.all[i].bytes[0] != 0 { return .Some(atom(core.atoms.intern("busy"))) }
+    p.heap.blobs.all[i].bytes[0] = 1
+    .Some(atom(core.atoms.intern("acquired")))
+}
+priv fn buffer_unlock(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let (i, _) = buffer_at(p.heap, a.a)?
+    if p.heap.blobs.all[i].bytes[0] == 0 { return core.fail(atom(core.atoms.intern("lock_order_violation"))) }
+    p.heap.blobs.all[i].bytes[0] = 0
+    .Some(atom(OK))
+}

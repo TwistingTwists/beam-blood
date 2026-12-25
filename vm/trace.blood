@@ -1,0 +1,183 @@
+/// Where an exception goes, and what it can say about where it came from.
+namespace vm
+
+/// Entries of a stack trace, as on the BEAM.
+priv const TRACE_DEPTH: u64 = 8
+
+/// Finds the handler for [[Process.failure]], drops the frames above it, and answers where it is. [[RAISE]]
+/// if there is none. The exception is then in x1 to x3.
+///
+/// The stack trace is written down as places in the code. Only a program that asks for it pays for the names.
+priv fn unwind(world: World, mut core: Core, mut p: Process) -> u32 {
+    let f = core.failure
+    core.failure = NO_FAILURE
+    let trace = match f.trace {
+        .None => note_trace(mut p, f)
+        // The class goes with it, because an exception may be raised again from its trace alone.
+        .Some(t) => p.heap.tuple([atom(f.class), if p.heap.is_tuple(t) && p.heap.size(t) == 2 { p.heap.field(t, 1) } else { t }])
+    }
+    core.x[0] = TAG_MOVED
+    core.x[1] = atom(f.class).word
+    core.x[2] = f.reason.word
+    core.x[3] = trace.word
+    p.cp = 0
+    // A handler belongs to the frame that ends where the one above it begins.
+    let top = p.stack.len()
+    let i = top
+    while i > 0 {
+        i -= 1
+        let w = p.stack[i]
+        if w & 15 == TAG_CATCH {
+            p.stack.truncate(top)
+            return (w >> 4).to_u32()
+        }
+        if w & 15 == TAG_RETURN { top = i }
+    }
+    RAISE
+}
+
+/// `{Class, Top, Places}`: the call that failed, and the places that led there, the last one first. A function that
+/// called itself from the same place again and again is there once.
+priv fn note_trace(mut p: Process, f: Failure) -> Term {
+    let places: Vec<Term> = []
+    let most = if f.top.is_nil() { TRACE_DEPTH } else { TRACE_DEPTH - 1 }
+    if f.from != 0 { places.push(count(f.from.to_u64())) }
+    let last = p.cp.to_u64()
+    if p.cp != 0 && p.cp != FINISH { places.push(count(last - 1)) }
+    let i = p.stack.len()
+    while i > 0 && places.len() < most {
+        i -= 1
+        let w = p.stack[i]
+        if w & 15 != TAG_RETURN || w >> 4 == FINISH.to_u64() || w >> 4 == last { continue }
+        last = w >> 4
+        places.push(count(last - 1))
+    }
+    let list = p.heap.list(places, NIL)
+    p.heap.tuple([atom(f.class), f.top, list])
+}
+
+/// Writes the first entry in full, for the function that contains [[Failure.from]], because it says more than the
+/// place: [[Failure.about]], and the arguments if they are a list.
+@cold
+priv fn own_top(world: World, mut core: Core, mut p: Process, arguments: Term) {
+    let .Some(f) = world.function_at(core.failure.from) else { return }
+    let about = if core.failure.about is .Some(o) { p.heap.list([o], NIL) } else { NIL }
+    let place = location(world, core, mut p.heap, core.failure.from, about)
+    core.failure.top = p.heap.tuple([atom(f.module), atom(f.function), if arguments.is_cons() || arguments.is_nil() { arguments } else { count(f.arity.to_u64()) }, place])
+    core.failure.from = 0
+}
+
+/// The stack trace a program gets to see. `raw` is what [[note_trace]] made, `{Class, Trace}` for one that was
+/// raised again, or a list that is already what is wanted.
+priv fn stack_trace(world: World, core: Core, mut h: Heap, raw: Term) -> Term {
+    if h.is_tuple(raw) && h.size(raw) == 2 { return stack_trace(world, core, mut h, h.field(raw, 1)) }
+    if !(h.is_tuple(raw) && h.size(raw) == 3) { return raw }
+    let entries: Vec<Term> = []
+    if !h.field(raw, 1).is_nil() { entries.push(h.field(raw, 1)) }
+    let places = h.items(h.field(raw, 2)) ?? []
+    for t in places {
+        let pc = (t.word >> 4).to_u32()
+        let .Some(f) = world.function_at(pc) else { continue }
+        let place = location(world, core, mut h, pc, NIL)
+        entries.push(h.tuple([atom(f.module), atom(f.function), count(f.arity.to_u64()), place]))
+    }
+    h.list(entries, NIL)
+}
+
+/// `[{file, "name.erl"}, {line, 1}]` in front of `rest`, or only that if nobody knows.
+priv fn location(world: World, core: Core, mut h: Heap, pc: u32, rest: Term) -> Term {
+    let .Some(p) = world.place_at(pc) else { return rest }
+    let name = h.string(std.bytes.of_str(world.files[p.file.to_u64()]), NIL)
+    let file = h.tuple([atom(FILE), name])
+    let line = h.tuple([atom(LINE), count(p.line.to_u64())])
+    h.list([file, line], rest)
+}
+
+/// The stack as text: for each function that is still running where it goes on, and what it keeps.
+priv fn backtrace(world: World, core: Core, p: Process) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("Program counter: "))
+    push_place(world, core, mut out, p.pc)
+    out.push(10)
+    let n: u64 = 0
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let w = p.stack[i]
+        if w & 15 == TAG_RETURN {
+            out.push(10)
+            push_hexadecimal(mut out, 8 * i)
+            out.push_bytes(std.bytes.of_str(" Return addr "))
+            push_place(world, core, mut out, (w >> 4).to_u32())
+            n = 0
+        } else {
+            let name = std.bytes.of_str("y(${n})")
+            out.push_bytes(name)
+            for _ in name.len()..9 { out.push(32) }
+            n += 1
+            if w & 15 == TAG_CATCH {
+                out.push_bytes(std.bytes.of_str("Catch "))
+                push_place(world, core, mut out, (w >> 4).to_u32())
+            } else { out.push_bytes(show(world, core, p.heap, Term { word: w }, false)) }
+        }
+        out.push(10)
+    }
+    out
+}
+priv fn push_place(world: World, core: Core, mut out: Vec<u8>, pc: u32) {
+    push_hexadecimal(mut out, pc.to_u64())
+    if pc == FINISH { return out.push_bytes(std.bytes.of_str(" (<terminate process normally>)")) }
+    let .Some(f) = world.function_at(pc) else { return out.push_bytes(std.bytes.of_str(" (unknown function)")) }
+    out.push_bytes(std.bytes.of_str(" (${core.atoms.name(f.module)}:${core.atoms.name(f.function)}/${f.arity} + ${pc - f.from})"))
+}
+priv fn push_hexadecimal(mut out: Vec<u8>, n: u64) {
+    out.push_bytes(std.bytes.of_str("0x"))
+    for i in 0u64..16 {
+        let d = (n >> (60 - 4 * i) & 15).to_u8()
+        out.push(if d < 10 { 48 + d } else { 87 + d })
+    }
+}
+
+/// What an old-style `catch` answers for the exception in x1 to x3.
+priv fn catch_value(world: World, mut core: Core, mut p: Process) {
+    let class = Term { word: core.x[1] }
+    let reason = Term { word: core.x[2] }
+    if class.is(THROW) {
+        core.x[0] = reason.word
+        return
+    }
+    let about = if class.is(EXIT) { reason } else {
+        let trace = stack_trace(world, core, mut p.heap, Term { word: core.x[3] })
+        p.heap.tuple([reason, trace])
+    }
+    core.x[0] = p.heap.tuple([atom(EXIT_SIGNAL), about]).word
+}
+
+/// Nobody caught the exception in x1 to x3, so the process ends. Answers where to go on.
+priv fn uncaught(world: World, core: Core, mut p: Process) -> u32 {
+    let class = Term { word: core.x[1] }
+    let reason = Term { word: core.x[2] }
+    if class.is(EXIT) {
+        p.doom = .Some(reason)
+        return PERISH
+    }
+    if class.is(THROW) { reason = p.heap.tuple([atom(NOCATCH), reason]) }
+    let trace = stack_trace(world, core, mut p.heap, Term { word: core.x[3] })
+    p.doom = .Some(p.heap.tuple([reason, trace]))
+    p.crashed = true
+    PERISH
+}
+
+/// Tells the log that a process has crashed, whoever else hears of it.
+priv fn log_crash(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    if world.booted {
+        let arguments = p.heap.list([p.heap.address(p.me), p.doom ?? NIL], NIL)
+        return tell_logger(world, mut core, mut p.heap, mut cx, .Some((p.me, p.leader)), "Error in process ~p with exit value:~n~p~n", arguments)
+    }
+    let text = show(world, core, p.heap, p.doom ?? NIL, false)
+    core.log.push_bytes(std.bytes.of_str("Error in process "))
+    core.log.push_bytes(pid_text(p.me))
+    core.log.push_bytes(std.bytes.of_str(" with exit value:\n"))
+    core.log.push_bytes(text)
+    core.log.push(10)
+}

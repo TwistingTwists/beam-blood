@@ -1,0 +1,289 @@
+namespace vm
+
+/// A random term of about `size` parts. Parts are picked from those made before, so subterms are shared.
+priv fn random_term(mut vm: Vm, mut h: Heap, mut seed: u64, size: u64) -> Term {
+    let made: Vec<Term> = [NIL, atom(OK), small(-1)]
+    for _ in 0..size {
+        let r = next(mut seed)
+        let a = made[next(mut seed) % made.len()]
+        let b = made[made.len() - 1 - next(mut seed) % std.num.min(3, made.len())]
+        made.push(match r % 12 {
+            0 => h.integer(next(mut seed).to_i64())
+            1 => h.float((next(mut seed) >> 12).to_f64() / 1024.0 - 1.0e6)
+            2 => h.big(sample(mut seed))
+            3 => atom(vm.core.atoms.intern("atom ${next(mut seed) % 50}"))
+            4 => h.binary(std.bytes.of_str("$r$r$r")[0..r % 50])
+            5 => {
+                let whole = h.binary(std.bytes.of_str("$r$r$r$r$r"))
+                h.view_bits(Span { first: h.span(whole).first + r % 7, bits: r % 300, ..h.span(whole) })
+            }
+            6 => h.tuple([a, b, a])
+            7 | 8 => h.cons(b, a)
+            9 => {
+                let unique = true
+                map_of(vm.world, vm.core, mut h, [Entry { key: a, value: b }, Entry { key: b, value: a }, Entry { key: small((r % 5).to_i64()), value: a }].to_vec(), mut unique)
+            }
+            10 => {
+                let long: Vec<u8> = []
+                for i in 0..200 + r % 300 { long.push((r >> i % 57 & 0xff).to_u8()) }
+                h.binary(long)
+            }
+            _ => h.list([b, a, b], NIL)
+        })
+    }
+    h.tuple(made[made.len() - std.num.min(6, made.len())..])
+}
+
+test "a term survives a collection, a message and the external format" {
+    let seed: u64 = 7
+    for round in 0..150u64 {
+        let vm = Vm.new()
+        let h = Heap.new()
+        let t = random_term(mut vm, mut h, mut seed, 5 + round)
+        let before = show(vm.world, vm.core, h, t, false)
+        let sent = h.export_flat(t)
+
+        let kept: Term = random_term(mut vm, mut h, mut seed, 20)
+        let kept_text = show(vm.world, vm.core, h, kept, false)
+        let registers = [t.word]
+        let stack = [TAG_NIL, kept.word, t.word]
+        let dictionary = [kept]
+        let inbox = [t]
+        let kept_too = [kept]
+        h.collect(true, mut registers, mut stack, mut dictionary, mut inbox, mut kept_too)
+        let used = h.used()
+        assert show(vm.world, vm.core, h, Term { word: registers[0] }, false) == before
+        // The same object from every root, not a copy each.
+        assert stack[2] == registers[0] && inbox[0].word == registers[0] && stack[1] == dictionary[0].word && kept_too[0].word == stack[1]
+        assert show(vm.world, vm.core, h, dictionary[0], false) == kept_text
+        // A second collection finds nothing to drop.
+        h.collect(true, mut registers, mut stack, mut dictionary, mut inbox, mut kept_too)
+        assert h.used() == used
+
+        let other = Heap.new()
+        let arrived = other.import_copy(sent)
+        assert show(vm.world, vm.core, other, arrived, false) == before
+        // The order of parts in a copy does not depend on where they were.
+        assert other.export_flat(arrived) == sent
+
+        let out = std.bytes.Bytes.new()
+        let .Some(_) = encode(vm.world, vm.core, other, arrived, 2, false, mut out) else { assert false; return }
+        let at: u64 = 0
+        let .Some(back) = decode(vm.world, mut vm.core, mut other, out.view_of(), mut at, Reading { safe: true }) else { assert false; return }
+        assert at == out.len()
+        assert other.equal(arrived, back, true)
+        assert compare(vm.world, vm.core.atoms, other, arrived, back, true) is .Equal
+    }
+}
+
+priv fn collect_only(mut h: Heap, whole: bool, mut roots: Vec<u64>) {
+    let stack: Vec<u64> = []
+    let dictionary: Vec<Term> = []
+    let inbox: Vec<Term> = []
+    let kept: Vec<Term> = []
+    h.collect(whole, mut roots[..], mut stack[..], mut dictionary[..], mut inbox[..], mut kept[..])
+}
+
+/// What a process does with its heap, in any order: it makes terms, forgets some, sends some and gets them back, and
+/// collects now everything and now only what is new.
+test "terms outlive many collections, and long binaries live as long as something leads to them" {
+    let seed: u64 = 23
+    let most: u32 = 0
+    let stayed: u64 = 0
+    for _ in 0..20 {
+        let vm = Vm.new()
+        let h = Heap.new()
+        let roots: Vec<u64> = []
+        let texts: Vec<Vec<u8>> = []
+        let sent: Vec<Fragment> = []
+        let sent_texts: Vec<Vec<u8>> = []
+        for _ in 0..120 {
+            let r = next(mut seed)
+            match r % 8 {
+                0 | 1 | 2 => {
+                    let t = random_term(mut vm, mut h, mut seed, 4 + r / 8 % 12)
+                    roots.push(t.word)
+                    texts.push(show(vm.world, vm.core, h, t, false))
+                }
+                3 | 4 => if roots.len() > 0 {
+                    let i = r / 8 % roots.len()
+                    let _ = try roots.remove(i)
+                    let _ = try texts.remove(i)
+                }
+                5 => if roots.len() > 0 {
+                    let i = r / 8 % roots.len()
+                    sent.push(h.export(Term { word: roots[i] }))
+                    sent_texts.push(texts[i].clone())
+                }
+                6 => if sent.try_pop() is .Some(f) {
+                    // It arrives, or nobody is there any more.
+                    let text = sent_texts.try_pop() ?? []
+                    if r / 8 % 3 == 0 { h.blobs.drop(move f) } else {
+                        roots.push(h.import(move f).word)
+                        texts.push(move text)
+                    }
+                }
+                _ => {
+                    let whole = r / 8 % 3 == 0
+                    let before = roots.clone()
+                    let old = h.old
+                    collect_only(mut h, whole, mut roots)
+                    // What has survived once stays where it is.
+                    if !whole { for i in 0..roots.len() { if is_own(before[i]) && !is_young(before[i], old) {
+                        assert roots[i] == before[i]
+                        stayed += 1
+                    } } }
+                }
+            }
+            most = std.num.max(most, h.blobs.used)
+            for i in 0..roots.len() { assert show(vm.world, vm.core, h, Term { word: roots[i] }, false) == texts[i] }
+        }
+        for f in move sent { h.blobs.drop(move f) }
+        roots.clear()
+        collect_only(mut h, true, mut roots)
+        assert h.used() == 0 && h.blobs.used == 0
+    }
+    assert most > 10 && stayed > 100
+}
+
+/// The inbox against a list in which everything is moved about in the plainest way.
+test "messages are received in their order, urgent ones first" {
+    let vm = Vm.new()
+    let seed: u64 = 31
+    let urgent_seen: u64 = 0
+    let skipped: u64 = 0
+    for _ in 0..40 {
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        // The messages are numbers that count up.
+        let list: Vec<u64> = []
+        let urgent: u64 = 0
+        let look: u64 = 0
+        let number: u64 = 0
+        // References made so far, and the message that came after each.
+        let made: Vec<(u64, u64)> = []
+        let odds = next(mut seed) % 4
+        for _ in 0..400 {
+            let r = next(mut seed) >> 8
+            match r % 12 {
+                0 | 1 | 2 | 3 => {
+                    p.inbox.push(count(number))
+                    list.push(number)
+                    number += 1
+                }
+                4 | 5 => if r / 12 % 4 < odds {
+                    p.add_urgent(count(number))
+                    let _ = try list.insert(urgent, number)
+                    look = std.num.min(look, urgent)
+                    urgent += 1
+                    number += 1
+                }
+                6 | 7 | 8 => if look < list.len() {
+                    p.look += 1
+                    look += 1
+                }
+                9 | 10 => if look < list.len() {
+                    p.take()
+                    let _ = try list.remove(look)
+                    if look < urgent {
+                        urgent -= 1
+                        urgent_seen += 1
+                    }
+                    look = 0
+                }
+                _ => {
+                    if r / 12 % 2 == 0 || made.is_empty() {
+                        vm.core.unique += 1
+                        p.markers.push(Marker { reference: vm.core.unique, at: p.dropped + p.inbox.len() })
+                        made.push((vm.core.unique, number))
+                    } else if look == 0 {
+                        let (reference, first) = made[r / 24 % made.len()]
+                        let t = p.heap.reference(reference, 0)
+                        p.look_from(t)
+                        // It passes only what cannot have the reference.
+                        look = p.look - p.first
+                        for i in 0..look { assert list[i] < first }
+                        skipped += look
+                    }
+                }
+            }
+            assert p.waiting() == list.len() && p.urgent == urgent && p.look - p.first == look
+            for i in 0..list.len() { assert p.inbox[p.first + i].word == count(list[i]).word }
+        }
+        process_end(mut vm.core, move p)
+    }
+    assert urgent_seen > 100 && skipped > 100
+}
+
+test "damaged bytes are no term, or another one, but never a trap" {
+    let seed: u64 = 11
+    let refused: u64 = 0
+    for round in 0..60u64 {
+        let vm = Vm.new()
+        let h = Heap.new()
+        let t = random_term(mut vm, mut h, mut seed, 10 + round % 20)
+        let out = std.bytes.Bytes.new()
+        let .Some(_) = encode(vm.world, vm.core, h, t, round % 3, round % 2 == 0, mut out) else { assert false; return }
+        for _ in 0..100 {
+            let bytes = out.view_of().to_vec()
+            let i = next(mut seed) % bytes.len()
+            if next(mut seed) % 4 == 0 { bytes.truncate(i) } else { bytes[i] = (next(mut seed) & 0xff).to_u8() }
+            let to = Heap.new()
+            let at: u64 = 0
+            if decode(vm.world, mut vm.core, mut to, bytes, mut at, Reading { safe: false }) is .Some(x) { let _ = show(vm.world, vm.core, to, x, false) } else { refused += 1 }
+        }
+    }
+    assert refused > 1000
+}
+
+test "the order of terms is one" {
+    let seed: u64 = 3
+    let vm = Vm.new()
+    let h = Heap.new()
+    let some: Vec<Term> = [small(1), h.float(1.0), h.float(-0.0), h.float(0.0), small(0), NIL, h.tuple([]), h.binary([])]
+    for _ in 0..40 { some.push(random_term(mut vm, mut h, mut seed, 3)) }
+    for exact in [false, true] {
+        for a in some {
+            for b in some {
+                let one = compare(vm.world, vm.core.atoms, h, a, b, exact)
+                assert (one is .Equal) == h.equal(a, b, exact)
+                assert (one is .Less) == (compare(vm.world, vm.core.atoms, h, b, a, exact) is .Greater)
+                for c in some {
+                    if !(one is .Greater) && !(compare(vm.world, vm.core.atoms, h, b, c, exact) is .Greater) { assert !(compare(vm.world, vm.core.atoms, h, a, c, exact) is .Greater) }
+                }
+            }
+        }
+    }
+}
+
+test "what is no module is refused, and the engine goes on" {
+    let vm = Vm.new()
+    let before = vm.world.code.len()
+    for text in ["", "FOR1", "FOR1\0\0\0\x04BEAM", "not a module at all"] {
+        assert (try vm.load(std.bytes.of_str(text), "")) is .Err(.Malformed(_))
+    }
+    assert vm.world.code.len() == before
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in bytes { for half in [b >> 4, b & 15] { out.push(if half < 10 { 48 + half } else { 87 + half }) } }
+    std.text.from_utf8_lossy(out)
+}
+
+test "MD5 and ChaCha20 give the published values" {
+    assert hex(md5([])) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hex(md5(b"message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert hex(md5(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")) == "57edf4a22be3c955ac49da2e2107b67a"
+    let r = Random.new()
+    assert r.bytes(1).is_none()
+    // RFC 8439, appendix A.1, the first vector.
+    let zeros = [0u8; 32]
+    r.key(zeros)
+    assert hex(r.block()) == "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586"
+    r.key(zeros)
+    // The first block is kept as the next key and never handed out.
+    let .Some(some) = r.bytes(70) else { assert false; return }
+    assert some.len() == 70 && hex(some[0..4]) == "9f07e7be"
+    let .Some(more) = r.bytes(4) else { assert false; return }
+    assert more != some[0..4].to_vec()
+}

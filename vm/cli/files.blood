@@ -1,0 +1,440 @@
+/// The operating system behind `prim_file`: one call after the other, with exactly the errors it reports.
+///
+/// The layouts and numbers are those of macOS on arm64.
+namespace vm.cli
+
+/// What Blood's library either lacks or answers with fewer kinds of errors than a program can see.
+shareable extern service System {
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn pread(fd: i32, mut buf: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn pwrite(fd: i32, buf: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn ftruncate(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn fcntl(fd: i32, command: i32, ...arg: i64) -> i32 fails { std.os.Errno } = "fcntl"
+    fn fcntl_store(fd: i32, command: i32, ...mut store: Store) -> i32 fails { std.os.Errno } = "fcntl"
+    fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+    fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn geteuid() -> u32 = "geteuid"
+    fn getegid() -> u32 = "getegid"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn chown(@ptr path: [u8], user: i32, group: i32) -> i32 fails { std.os.Errno } = "chown"
+    fn utime(@ptr path: [u8], times: Times) -> i32 fails { std.os.Errno } = "utime"
+    fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link"
+    fn symlink(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "symlink"
+    fn readlink(@ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename"
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd"
+    fn fdopendir(fd: i32) -> u64 = "fdopendir"
+    fn readdir(d: u64) -> u64 = "readdir"
+    fn closedir(d: u64) -> i32 = "closedir"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn getpid() -> i32 = "getpid"
+    fn ctime(seconds: Seconds) -> u64 = "ctime"
+    fn sysconf(name: i32) -> i64 = "sysconf"
+    fn sysctlbyname(@ptr name: [u8], mut old: Number, mut size: Size, new: u64, n: u64) -> i32 fails { std.os.Errno } = "sysctlbyname"
+    fn setlocale(category: i32, @ptr name: [u8]) -> u64 = "setlocale"
+    fn nl_langinfo(item: i32) -> u64 = "nl_langinfo"
+}
+
+/// `struct utimbuf`.
+@derive(Copy)
+@repr(C)
+struct Times { accessed: i64, modified: i64 }
+
+@derive(Copy)
+@repr(C)
+struct Seconds { since_1970: i64 }
+
+/// Room for a text that C writes, and how much of it there is.
+@derive(Copy)
+@repr(C)
+struct Number { bytes: [u8; 64] }
+@derive(Copy)
+@repr(C)
+struct Size { n: u64 }
+
+/// `struct fstore`: two halves of a word, a place, a length, and how much came of it.
+@derive(Copy)
+@repr(C)
+struct Store { how: u32, relative_to: i32, offset: i64, length: i64, got: i64 }
+
+const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
+const O_APPEND: i32 = 8
+const O_SYNC: i32 = 0x80
+const O_CREAT: i32 = 0x200
+const O_TRUNC: i32 = 0x400
+const O_EXCL: i32 = 0x800
+const O_DIRECTORY: i32 = 0x10_0000
+const O_CLOEXEC: i32 = 0x100_0000
+const F_GETFL: i32 = 3
+const F_PREALLOCATE: i32 = 42
+const F_BARRIERFSYNC: i32 = 85
+
+const EPERM: i32 = 1
+const EINTR: i32 = 4
+const EBADF: i32 = 9
+const EEXIST: i32 = 17
+const EISDIR: i32 = 21
+const EINVAL: i32 = 22
+const ERANGE: i32 = 34
+const EAGAIN: i32 = 35
+const ENOTEMPTY: i32 = 66
+
+/// The names of errors by their numbers, from 1.
+const NAMES: [str; 106] = [
+    "eperm", "enoent", "esrch", "eintr", "eio", "enxio", "e2big", "enoexec", "ebadf", "echild", "edeadlk", "enomem", "eacces", "efault", "enotblk", "ebusy",
+    "eexist", "exdev", "enodev", "enotdir", "eisdir", "einval", "enfile", "emfile", "enotty", "etxtbsy", "efbig", "enospc", "espipe", "erofs", "emlink", "epipe",
+    "edom", "erange", "eagain", "einprogress", "ealready", "enotsock", "edestaddrreq", "emsgsize", "eprototype", "enoprotoopt", "eprotonosupport",
+    "esocktnosupport", "enotsup", "epfnosupport", "eafnosupport", "eaddrinuse", "eaddrnotavail", "enetdown", "enetunreach", "enetreset", "econnaborted",
+    "econnreset", "enobufs", "eisconn", "enotconn", "eshutdown", "etoomanyrefs", "etimedout", "econnrefused", "eloop", "enametoolong", "ehostdown",
+    "ehostunreach", "enotempty", "eproclim", "eusers", "edquot", "estale", "eremote", "ebadrpc", "erpcmismatch", "eprogunavail", "eprogmismatch",
+    "eprocunavail", "enolck", "enosys", "eftype", "eauth", "eneedauth", "epwroff", "edeverr", "eoverflow", "ebadexec", "ebadarch", "eshlibvers",
+    "ebadmacho", "ecanceled", "eidrm", "enomsg", "eilseq", "enoattr", "ebadmsg", "emultihop", "enodata", "enolink", "enosr", "enostr", "eproto", "etime",
+    "eopnotsupp", "enopolicy", "enotrecoverable", "eownerdead", "eqfull",
+]
+
+fn error_name(code: i32) -> str { if code >= 1 && code <= 106 { NAMES[(code - 1).to_u64()] } else { "unknown" } }
+
+/// Does what `prim_file` has asked for.
+fn work(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } {
+    match try attempt(move what) {
+        .Ok(done) => move done
+        .Err(e) => .Failed(error_name(e.code).clone())
+    }
+}
+
+fn attempt(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } fails { std.os.Errno } {
+    match move what {
+        .Open { path, modes } => .Opened(open_file(path, modes)?)
+        .Known { file } => {
+            // Any other error means that there is something, too.
+            if (try System.fcntl(file, F_GETFL, 0)) is .Err(e) { if e.code == EBADF { fail move e } }
+            .Opened(file)
+        }
+        .Close { file } => {
+            let _ = System.close(file)?
+            .Fine
+        }
+        .Read { file, most } => {
+            let bytes = read_up_to(file, .None, most)?
+            if bytes.is_empty() { .End } else { .Bytes(move bytes) }
+        }
+        .ReadSome { file, most } => {
+            let bytes: Vec<u8> = std.Vec.filled(most, 0)
+            match try System.read(file, mut bytes[..]) {
+                .Ok(0) => .End
+                .Ok(n) => {
+                    bytes.truncate(n.to_u64())
+                    .Bytes(move bytes)
+                }
+                .Err(e) => {
+                    if e.code != EINTR && e.code != EAGAIN { fail move e }
+                    .Bytes([])
+                }
+            }
+        }
+        .ReadAt { file, at, most } => {
+            let bytes = read_up_to(file, .Some(at), most)?
+            if bytes.is_empty() { .End } else { .Bytes(move bytes) }
+        }
+        .Write { file, bytes } => {
+            write_all(file, .None, bytes)?
+            .Fine
+        }
+        .WriteAt { file, at, bytes } => {
+            write_all(file, .Some(at), bytes)?
+            .Fine
+        }
+        .ReadThrough { file, at, most } => {
+            let head = read_up_to(file, .Some(at), 8)?
+            if head.len() != 8 { return .End }
+            let size = std.bytes.load_u32_be(head, 0).to_u64()
+            let offset = std.bytes.load_u32_be(head, 4).to_u64()
+            if size.to_i64() > most { return .End }
+            .Through { size, offset, bytes: read_up_to(file, .Some(offset.to_i64()), size)? }
+        }
+        .Seek { file, from, offset } => .At(System.lseek(file, offset, from)?.to_u64())
+        .Sync { file } => {
+            let _ = System.fcntl(file, F_BARRIERFSYNC, 0)?
+            .Fine
+        }
+        .Truncate { file } => {
+            let here = System.lseek(file, 0, 1)?
+            let _ = System.ftruncate(file, here)?
+            .Fine
+        }
+        .Allocate { file, offset, length } => {
+            if offset < 0 || length < 0 || offset > std.i64.MAX - length { fail std.os.Errno { code: EINVAL } }
+            let here = System.lseek(file, 0, 1)?
+            let end = System.lseek(file, 0, 2)?
+            let _ = System.lseek(file, here, 0)?
+            if offset + length <= end { return .Fine }
+            // In one piece if possible, from the end of the file on.
+            let store = Store { how: 2, relative_to: 3, offset: 0, length: offset + length - end, got: 0 }
+            if (try System.fcntl_store(file, F_PREALLOCATE, mut store)) is .Err(_) {
+                store.how = 4
+                let _ = System.fcntl_store(file, F_PREALLOCATE, mut store)?
+            }
+            let _ = System.ftruncate(file, offset + length)?
+            .Fine
+        }
+        .About { path, follow } => {
+            let st = std.sys.CStat { words: [0; 18] }
+            let _ = if follow { System.stat(path, mut st)? } else { System.lstat(path, mut st)? }
+            .About(about(st, (try System.access(path, 4)) is .Ok(_), (try System.access(path, 2)) is .Ok(_)))
+        }
+        .AboutOpen { file } => {
+            let st = std.sys.CStat { words: [0; 18] }
+            let _ = System.fstat(file, mut st)?
+            let mode = (st.words[0] >> 32 & 0xffff).to_u32()
+            let user = (st.words[2] & 0xffff_ffff).to_u32()
+            let group = (st.words[2] >> 32 & 0xffff_ffff).to_u32()
+            let shift: u32 = if user == System.geteuid() { 6 } else if group == System.getegid() { 3 } else { 0 }
+            .About(about(st, (mode >> shift) & 4 != 0, (mode >> shift) & 2 != 0))
+        }
+        .Link { from, to, symbolic } => {
+            let _ = if symbolic { System.symlink(from, to)? } else { System.link(from, to)? }
+            .Fine
+        }
+        .Rename { from, to } => {
+            if (try System.rename(from, to)) is .Err(e) { fail std.os.Errno { code: if e.code == ENOTEMPTY { EEXIST } else if from[0] == 47 && from[1] == 0 { EINVAL } else { e.code } } }
+            .Fine
+        }
+        .Permit { path, mode } => {
+            if (try System.chmod(path, mode & 0o6777)) is .Err(_) { let _ = System.chmod(path, mode & 0o777)? }
+            .Fine
+        }
+        .Own { path, user, group } => {
+            let _ = System.chown(path, user, group)?
+            .Fine
+        }
+        .Touch { path, accessed, modified } => {
+            let _ = System.utime(path, Times { accessed, modified })?
+            .Fine
+        }
+        .ReadLink { path } => {
+            let room: u64 = 256
+            loop {
+                let bytes: Vec<u8> = std.Vec.filled(room, 0)
+                let n = System.readlink(path, mut bytes[..])?.to_u64()
+                if n < room {
+                    bytes.truncate(n)
+                    return .Bytes(move bytes)
+                }
+                room *= 2
+            }
+        }
+        .List { path } => .Names(list(path)?)
+        .MakeDirectory { path } => {
+            let _ = System.mkdir(path, 0o777)?
+            .Fine
+        }
+        .Delete { path, directory: false } => {
+            if (try System.unlink(path)) is .Err(e) { fail std.os.Errno { code: if e.code == EISDIR { EPERM } else { e.code } } }
+            .Fine
+        }
+        .Delete { path, .. } => {
+            if (try System.rmdir(path)) is .Err(e) { fail std.os.Errno { code: if e.code != ENOTEMPTY && e.code != EEXIST { e.code } else if is_here(path) { EINVAL } else { EEXIST } } }
+            .Fine
+        }
+        .Enter { path } => {
+            let _ = System.chdir(path)?
+            .Fine
+        }
+        .Here => {
+            let bytes: Vec<u8> = std.Vec.filled(4096, 0)
+            if System.getcwd(mut bytes[..]) == 0 { fail std.os.Errno { code: ERANGE } }
+            bytes.truncate(std.bytes.find_byte_opt(bytes, 0) ?? 0)
+            .Bytes(move bytes)
+        }
+        .ReadWhole { path } => {
+            let file = open_file(path, vm.READ)?
+            let bytes = try read_up_to(file, .None, std.u64.MAX)
+            let _ = try System.close(file)
+            .Bytes(bytes?)
+        }
+    }
+}
+
+fn open_file(path: [u8], modes: u32) -> i32 needs { System } fails { std.os.Errno } {
+    let flags = if modes & vm.WRITE == 0 { 0 } else if modes & vm.READ == 0 { O_WRONLY | O_CREAT | O_TRUNC } else { O_RDWR | O_CREAT }
+    if modes & vm.APPEND != 0 { flags = flags & ~O_TRUNC | O_APPEND }
+    if modes & vm.EXCLUSIVE != 0 { flags = flags | O_EXCL }
+    if modes & vm.SYNC != 0 { flags = flags | O_SYNC }
+    if modes & vm.DIRECTORY != 0 { flags = flags | O_DIRECTORY }
+    let file = loop {
+        match try System.open(path, flags | O_CLOEXEC, if modes & vm.DIRECTORY != 0 { 0o777 } else { 0o666 }) {
+            .Ok(file) => break file
+            .Err(e) => if e.code != EINTR { fail move e }
+        }
+    }
+    if modes & (vm.ANYTHING | vm.DIRECTORY) == 0 {
+        let st = std.sys.CStat { words: [0; 18] }
+        if (try System.fstat(file, mut st)) is .Ok(_) {
+            if st.words[0] >> 32 & 0xf000 == 0x4000 {
+                let _ = try System.close(file)
+                fail std.os.Errno { code: EISDIR }
+            }
+        }
+    }
+    file
+}
+
+/// Reads until there are `most` bytes or nothing more comes, from where the file is or from a place.
+fn read_up_to(file: i32, at: Option<i64>, most: u64) -> Vec<u8> needs { System } fails { std.os.Errno } {
+    let bytes: Vec<u8> = []
+    let step: u64 = 65_536
+    // Also if nothing is wanted, for the system says whether the file may be read at all.
+    let asked = false
+    while bytes.len() < most || !asked {
+        asked = true
+        let from = bytes.len()
+        let problem: Option<std.os.Errno> = .None
+        bytes.write_zeroed_u8(std.num.min(step, most - from)) { mut room =>
+            match try { if at is .Some(place) { System.pread(file, mut room, place + from.to_i64())? } else { System.read(file, mut room)? } } {
+                .Ok(n) => n.to_u64()
+                .Err(e) => {
+                    problem = .Some(move e)
+                    0
+                }
+            }
+        }
+        if problem is .Some(e) {
+            if e.code == EINTR {
+                asked = false
+                continue
+            }
+            fail e
+        }
+        if bytes.len() == from { break }
+        step = std.num.min(2 * step, 16_777_216)
+    }
+    bytes
+}
+
+fn write_all(file: i32, at: Option<i64>, bytes: [u8]) needs { System } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        // The system refuses to write 2 GB or more at once.
+        let part = bytes[done..std.num.min(bytes.len(), done + 0x4000_0000)]
+        match try { if at is .Some(place) { System.pwrite(file, part, place + done.to_i64())? } else { System.write(file, part)? } } {
+            .Ok(n) => done += n.to_u64()
+            .Err(e) => if e.code != EINTR { fail move e }
+        }
+    }
+}
+
+/// What a `struct stat` says.
+fn about(st: std.sys.CStat, readable: bool, writable: bool) -> vm.FileAbout {
+    let mode = st.words[0] >> 32 & 0xffff
+    let kind = match mode & 0xf000 { 0x2000 | 0x6000 => "device", 0x4000 => "directory", 0x8000 => "regular", 0xa000 => "symlink", _ => "other" }
+    vm.FileAbout {
+        size: st.words[12].to_u64(), kind: kind.clone(), readable, writable, accessed: st.words[4], modified: st.words[6], changed: st.words[8],
+        numbers: [
+            mode.to_u64(), (st.words[0] >> 48 & 0xffff).to_u64(), (st.words[0] & 0xffff_ffff).to_u64(), (st.words[3] & 0xffff_ffff).to_u64(),
+            (st.words[1] & 0xffff_ffff).to_u64(), (st.words[2] & 0xffff_ffff).to_u64(), (st.words[2] >> 32 & 0xffff_ffff).to_u64(),
+        ],
+    }
+}
+
+/// The names in a directory, the last one first.
+fn list(path: [u8]) -> Vec<Vec<u8>> needs { std.Unsafe, System } fails { std.os.Errno } {
+    let file = System.open(path, O_DIRECTORY | O_CLOEXEC, 0)?
+    let d = System.fdopendir(file)
+    if d == 0 {
+        let _ = try System.close(file)
+        fail std.os.Errno { code: EINVAL }
+    }
+    let names: Vec<Vec<u8>> = []
+    loop {
+        let entry = System.readdir(d)
+        if entry == 0 { break }
+        let bytes = text_at(entry + 21)
+        if bytes[..] != b"." && bytes[..] != b".." { names.push(move bytes) }
+    }
+    let _ = System.closedir(d)
+    names.reverse()
+    names
+}
+
+/// The text at an address that C has given.
+fn text_at(address: u64) -> Vec<u8> needs { std.Unsafe } {
+    let bytes: Vec<u8> = []
+    if address == 0 { return bytes }
+    let at = std.ffi.Ptr.from_raw<u8>(address)
+    while at.read_at(bytes.len()) != 0 { bytes.push(at.read_at(bytes.len())) }
+    bytes
+}
+
+/// Whether there may be time for a dump.
+fn wants_dump() -> bool needs { std.sys.Env } { (std.sys.Env.var("ERL_CRASH_DUMP_SECONDS") ?? "") != "0" }
+
+/// Leaves a file that says why everything ended, unless the environment forbids it. It has the form of OTP's crash dumps, but
+/// only what stands at the top.
+fn leave_dump(engine: vm.Vm, why: Vec<u8>) needs { std.sys.Env, std.sys.Stdio, std.Unsafe, System } fails { std.sys.IoError } {
+    if (std.sys.Env.var("ERL_CRASH_DUMP_BYTES") ?? "") == "0" { return }
+    let path = std.sys.Env.var("ERL_CRASH_DUMP") ?? "erl_crash.dump"
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\nCrash dump is being written to: $path..."))?
+    let text = std.bytes.of_str("=erl_crash_dump:0.5\n")
+    text.push_bytes(text_at(System.ctime(Seconds { since_1970: engine.core.clock.system / 1_000_000_000 })))
+    text.push_bytes(std.bytes.of_str("Slogan: "))
+    text.push_bytes(why)
+    text.push_bytes(std.bytes.of_str("System version: ${engine.world.system_version()}Taints: (none)\nAtoms: ${engine.core.atoms.count()}\nCalling Thread: scheduler:1\n=end\n"))
+    let place = std.bytes.of_str(path)
+    place.push(0)
+    // For writing, new or emptied.
+    let .Ok(file) = try System.open(place, 0x601, 0o640) else { return }
+    let _ = try write_all(file, .None, text)
+    let _ = try System.close(file)
+    std.sys.Stdio.write_err_bytes(b"done\r\n")?
+}
+
+/// Whatever the runtime itself says has lines that end as a terminal needs them.
+fn with_returns(text: Vec<u8>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for b in text {
+        if b == 10 { all.push(13) }
+        all.push(b)
+    }
+    all
+}
+
+/// What the standard files are.
+fn terminal() -> vm.Terminal needs { std.Unsafe, System } {
+    let is_terminal: [Option<bool>; 3] = [.None; 3]
+    for i in 0..3i32 { if (try System.fcntl(i, F_GETFL, 0)) is .Ok(_) { is_terminal[i.to_u64()] = .Some(System.isatty(i) == 1) } }
+    // LC_CTYPE as the environment says, and then CODESET.
+    let _ = System.setlocale(2, b"\x00")
+    vm.Terminal { is_terminal, utf8: text_at(System.nl_langinfo(0)) == b"UTF-8".to_vec() }
+}
+
+/// What it runs on.
+fn machine() -> vm.Machine needs { System } {
+    let release = Number { bytes: [0; 64] }
+    let size = Size { n: 64 }
+    let version: [u64; 3] = [0; 3]
+    if (try System.sysctlbyname(b"kern.osrelease\x00", mut release, mut size, 0, 0)) is .Ok(_) {
+        let part: u64 = 0
+        for b in release.bytes { if b == 46 && part < 2 { part += 1 } else if b >= 48 && b <= 57 { version[part] = version[part] * 10 + (b - 48).to_u64() } else { break } }
+    }
+    // _SC_NPROCESSORS_ONLN
+    vm.Machine { version, processors: std.num.max(1, System.sysconf(58)).to_u64(), process: System.getpid().to_u64() }
+}
+
+/// Whether this is the current directory.
+fn is_here(path: [u8]) -> bool needs { System } {
+    let there = std.sys.CStat { words: [0; 18] }
+    let here = std.sys.CStat { words: [0; 18] }
+    if (try System.stat(path, mut there)) is .Err(_) || (try System.stat(b".\x00", mut here)) is .Err(_) { return false }
+    there.words[1] == here.words[1] && there.words[0] & 0xffff_ffff == here.words[0] & 0xffff_ffff
+}

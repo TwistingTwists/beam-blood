@@ -1,0 +1,156 @@
+/// The system's compression library, as OTP uses it. The engine says what to do: [[vm.CodecWork]].
+namespace vm.cli
+
+/// Streams are of C: the library keeps their address, so they must not move.
+shareable extern service Z {
+    fn deflateInit2_(s: u64, level: i32, method: i32, bits: i32, memory: i32, strategy: i32, @ptr version: [u8], size: i32) -> i32 = "deflateInit2_"
+    fn inflateInit2_(s: u64, bits: i32, @ptr version: [u8], size: i32) -> i32 = "inflateInit2_"
+    fn deflate(s: u64, flush: i32) -> i32 = "deflate"
+    fn inflate(s: u64, flush: i32) -> i32 = "inflate"
+    fn deflateEnd(s: u64) -> i32 = "deflateEnd"
+    fn inflateEnd(s: u64) -> i32 = "inflateEnd"
+    fn deflateReset(s: u64) -> i32 = "deflateReset"
+    fn inflateReset(s: u64) -> i32 = "inflateReset"
+    fn deflateParams(s: u64, level: i32, strategy: i32) -> i32 = "deflateParams"
+    fn deflateSetDictionary(s: u64, @ptr bytes: [u8], n: u32) -> i32 = "deflateSetDictionary"
+    fn inflateSetDictionary(s: u64, @ptr bytes: [u8], n: u32) -> i32 = "inflateSetDictionary"
+    fn inflateGetDictionary(s: u64, @ptr mut bytes: [u8], mut n: Length) -> i32 = "inflateGetDictionary"
+    fn compress2(@ptr mut to: [u8], mut size: Size, @ptr from: [u8], n: u64, level: i32) -> i32 = "compress2"
+    fn adler32(sum: u64, @ptr bytes: [u8], n: u32) -> u64 = "adler32"
+}
+shareable extern service Memory {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+}
+
+@derive(Copy) @repr(C)
+struct Length { n: u32 }
+
+/// Where the library has its version: only the first digit counts.
+const ZLIB: [u8; 7] = b"1.2.12\x00"
+/// The size of a `z_stream`, and where its parts are, in words.
+const STREAM_BYTES: i32 = 112
+const NEXT_IN: u64 = 0
+const LEFT_IN: u64 = 1
+const NEXT_OUT: u64 = 3
+const LEFT_OUT: u64 = 4
+const SUM: u64 = 12
+
+/// A stream of the library: its address, and whether it expands.
+@derive(Copy)
+struct Stream { at: u64, expands: bool }
+
+fn plain(code: i32) -> vm.CodecDone { vm.CodecDone { code, sum: 0, taken: 0, made: [] } }
+
+fn flow(mut streams: Map<u64, Stream>, codec: u64, move work: vm.CodecWork) -> vm.CodecDone needs { std.Unsafe, Z, Memory } {
+    let here = (try streams.get(codec)).ok()
+    match move work {
+        .Deflate { level, method, bits, memory, strategy } => {
+            let at = Memory.calloc(1, STREAM_BYTES.to_u64())
+            if at == 0 { return plain(-4) }
+            began(mut streams, codec, Stream { at, expands: false }, Z.deflateInit2_(at, level, method, bits, memory, strategy, ZLIB, STREAM_BYTES))
+        }
+        .Inflate { bits } => {
+            let at = Memory.calloc(1, STREAM_BYTES.to_u64())
+            if at == 0 { return plain(-4) }
+            began(mut streams, codec, Stream { at, expands: true }, Z.inflateInit2_(at, bits, ZLIB, STREAM_BYTES))
+        }
+        other => {
+            let .Some(s) = here else { return plain(-2) }
+            use_stream(mut streams, codec, s, move other)
+        }
+    }
+}
+
+/// All of it at once, if the result is so much shorter that it is worth the header.
+fn squeeze(bytes: Vec<u8>, level: i32) -> Option<Vec<u8>> needs { Z } {
+    if bytes.len() < 6 { return .None }
+    let size = Size { n: bytes.len() - 5 }
+    let packed: Vec<u8> = Vec.filled(size.n, 0)
+    if Z.compress2(mut packed, mut size, bytes, bytes.len(), level) != 0 { return .None }
+    packed.truncate(size.n)
+    .Some(move packed)
+}
+
+/// Keeps a new stream, unless the library has refused it.
+fn began(mut streams: Map<u64, Stream>, codec: u64, s: Stream, code: i32) -> vm.CodecDone needs { Memory } {
+    if code == 0 { let _ = streams.insert(codec, s) } else { Memory.free(s.at) }
+    plain(code)
+}
+
+fn use_stream(mut streams: Map<u64, Stream>, codec: u64, s: Stream, move work: vm.CodecWork) -> vm.CodecDone needs { std.Unsafe, Z, Memory } {
+    let words = std.ffi.MutPtr.from_raw<u64>(s.at)
+    match move work {
+        .SetDictionary { bytes, sum } => {
+            let code = if s.expands { Z.inflateSetDictionary(s.at, bytes, bytes.len().to_u32()) } else { Z.deflateSetDictionary(s.at, bytes, bytes.len().to_u32()) }
+            vm.CodecDone { code, sum: if sum { Z.adler32(0, bytes, bytes.len().to_u32()) } else { words.read_at(SUM) }, taken: 0, made: [] }
+        }
+        .GetDictionary => {
+            let bytes: Vec<u8> = Vec.filled(32_768, 0)
+            let n = Length { n: 0 }
+            let code = Z.inflateGetDictionary(s.at, mut bytes, mut n)
+            bytes.truncate(n.n.to_u64())
+            vm.CodecDone { code, sum: 0, taken: 0, made: move bytes }
+        }
+        .Reset => plain(if s.expands { Z.inflateReset(s.at) } else { Z.deflateReset(s.at) })
+        .Params { level, strategy } => {
+            // All that was left has been taken out before. If the library writes a byte here nevertheless, that is wrong.
+            let spare = Memory.calloc(1, 8)
+            words.write_at(NEXT_OUT, spare)
+            words.write_at(LEFT_OUT, 1)
+            let code = Z.deflateParams(s.at, level, strategy)
+            let left = words.read_at(LEFT_OUT) & 0xffff_ffff
+            Memory.free(spare)
+            vm.CodecDone { code, sum: 0, taken: 1 - left, made: [] }
+        }
+        .Step { blocks, limit, most, waiting, flush, reset } => {
+            if reset {
+                let code = Z.inflateReset(s.at)
+                if code != 0 { return plain(if code == -5 { -3 } else { code }) }
+            }
+            step(s, words, blocks, limit, most, waiting, flush)
+        }
+        .End => {
+            let code = if s.expands { Z.inflateEnd(s.at) } else { Z.deflateEnd(s.at) }
+            Memory.free(s.at)
+            let _ = streams.remove(codec)
+            plain(code)
+        }
+        _ => plain(-2)
+    }
+}
+
+/// Feeds the library with one block after the other, until it has read enough or filled the output. When nothing is left to
+/// read, it gives what it still has.
+fn step(s: Stream, words: std.ffi.MutPtr<u64>, blocks: Vec<Vec<u8>>, limit: u64, most: u64, waiting: u64, flush: i32) -> vm.CodecDone needs { std.Unsafe, Z, Memory } {
+    let output = Memory.calloc(std.num.max(most, 1), 1)
+    if output == 0 { return plain(-4) }
+    words.write_at(NEXT_OUT, output)
+    words.write_at(LEFT_OUT, most)
+    let taken: u64 = 0
+    let code: i32 = 0
+    for b in blocks {
+        if code != 0 || taken >= limit { break }
+        let input = Memory.calloc(b.len(), 1)
+        let _ = Memory.copy_in(input, b, b.len())
+        words.write_at(NEXT_IN, input)
+        words.write_at(LEFT_IN, b.len())
+        code = if s.expands { Z.inflate(s.at, 0) } else { Z.deflate(s.at, 0) }
+        taken += b.len() - (words.read_at(LEFT_IN) & 0xffff_ffff)
+        Memory.free(input)
+    }
+    if code == 0 && taken == waiting && words.read_at(LEFT_OUT) & 0xffff_ffff > 0 {
+        words.write_at(NEXT_IN, 0)
+        words.write_at(LEFT_IN, 0)
+        code = if s.expands { Z.inflate(s.at, flush) } else { Z.deflate(s.at, flush) }
+    }
+    let n = most - (words.read_at(LEFT_OUT) & 0xffff_ffff)
+    let made: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = Memory.copy_out(mut made, output, n) }
+    Memory.free(output)
+    words.write_at(NEXT_IN, 0)
+    words.write_at(NEXT_OUT, 0)
+    vm.CodecDone { code, sum: words.read_at(SUM), taken, made: move made }
+}

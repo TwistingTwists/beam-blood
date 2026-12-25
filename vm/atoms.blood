@@ -1,0 +1,285 @@
+/// The atom table, shared by all processes and never emptied.
+namespace vm
+
+pub struct Atoms {
+    priv names: Vec<str>,
+    priv index: Map<str, u32>,
+    /// The one that is the name of this node, and the number that distinguishes it from earlier nodes of that name.
+    priv node: u32,
+    priv creation: u64,
+}
+
+/// Atoms the engine itself uses, in the order of the numbers below. [[Atoms.new]] makes them first.
+priv const KNOWN: [str; 224] = [
+    "false", "true", "undefined", "ok", "error", "exit", "throw", "badarg", "badarith", "badmatch", "function_clause",
+    "case_clause", "if_clause", "try_clause", "badfun", "badarity", "undef", "badmap", "badkey", "badrecord",
+    "noproc", "noconnection", "system_limit", "normal", "kill", "killed", "nocatch", "timeout_value", "infinity",
+    "EXIT", "DOWN", "start", "module", "name", "arity", "type", "env", "local", "external", "new_index", "index",
+    "new_uniq", "uniq", "pid", "file", "line", "erlang", "apply", "halt", "fault", "big", "little", "signed",
+    "unsigned", "latin1", "unicode", "utf8", "utf16", "utf32", "second", "millisecond", "microsecond", "nanosecond",
+    "native", "machine", "version", "otp_release", "schedulers", "schedulers_online", "wordsize",
+    "system_architecture", "emu_flavor", "emu_type", "process_count", "atom_count", "smp_support", "threads",
+    "process_limit", "decimals", "scientific", "compact", "short", "safe", "used", "compressed", "minor_version",
+    "deterministic", "exports", "attributes", "compile", "md5", "native_addresses", "scope", "parts", "nomatch",
+    "incomplete", "all", "position", "dynamic", "error_info", "cause", "none", "low", "high", "max", "general",
+    "reference", "nif", "os_type", "unix", "darwin", "linux", "exact_reductions", "reductions", "heap_size",
+    "total_heap_size", "stack_size", "message_queue_len", "links", "monitors", "registered_name", "current_function",
+    "invalid_offset", "bad_offset", "persistent_term", "atom", "binary", "integer", "float", "boolean", "copy",
+    "erl_erts_errors", "erl_stdlib_errors", "erl_kernel_errors", "badopt",
+    "process", "port", "nonode@nohost", "net_kernel", "flush", "info", "tag", "alias", "explicit_unalias", "reply",
+    "demonitor", "reply_demonitor", "link", "monitor", "priority", "min_heap_size", "min_bin_vheap_size",
+    "max_heap_size", "fullsweep_after", "message_queue_data", "trap_exit", "error_handler", "save_calls", "sensitive",
+    "async_dist", "on_heap", "off_heap", "size", "include_shared_binaries", "error_logger", "timeout", "async",
+    "cancel_timer", "noconnect", "nosuspend", "time_offset", "clock_service", "io_request", "io_reply", "put_chars",
+    "requests", "getopts", "setopts", "enotsup", "request", "console", "echo", "set", "bag", "duplicate_bag",
+    "ordered_set", "public", "protected", "private", "named_table", "keypos", "heir", "badfile", "nofile",
+    "not_loaded", "running", "waiting", "runnable", "abs", "read_timer", "garbage_collect", "dictionary",
+    "positive", "monotonic", "on_load_failure", "suspended", "asynchronous", "unless_suspending", "spawn_reply", "reply_tag",
+    "system", "$$_", "$$$$", "_", "$$end_of_table", "trace", "match", "re_pattern", "badsig",
+    "seconds", "milli_seconds", "micro_seconds", "nano_seconds", "perf_counter",
+]
+priv const FALSE: u32 = 0
+priv const TRUE: u32 = 1
+priv const UNDEFINED: u32 = 2
+priv const OK: u32 = 3
+priv const ERROR: u32 = 4
+priv const EXIT: u32 = 5
+priv const THROW: u32 = 6
+priv const BADARG: u32 = 7
+priv const BADARITH: u32 = 8
+priv const BADMATCH: u32 = 9
+priv const FUNCTION_CLAUSE: u32 = 10
+priv const CASE_CLAUSE: u32 = 11
+priv const IF_CLAUSE: u32 = 12
+priv const TRY_CLAUSE: u32 = 13
+priv const BADFUN: u32 = 14
+priv const BADARITY: u32 = 15
+priv const UNDEF: u32 = 16
+priv const BADMAP: u32 = 17
+priv const BADKEY: u32 = 18
+priv const BADRECORD: u32 = 19
+priv const NOPROC: u32 = 20
+priv const NOCONNECTION: u32 = 21
+priv const SYSTEM_LIMIT: u32 = 22
+priv const NORMAL: u32 = 23
+priv const KILL: u32 = 24
+priv const KILLED: u32 = 25
+priv const NOCATCH: u32 = 26
+priv const TIMEOUT_VALUE: u32 = 27
+priv const INFINITY: u32 = 28
+priv const EXIT_SIGNAL: u32 = 29
+priv const DOWN: u32 = 30
+priv const START: u32 = 31
+priv const MODULE: u32 = 32
+priv const NAME: u32 = 33
+priv const ARITY: u32 = 34
+priv const TYPE: u32 = 35
+priv const ENV: u32 = 36
+priv const LOCAL: u32 = 37
+priv const EXTERNAL: u32 = 38
+priv const NEW_INDEX: u32 = 39
+priv const INDEX: u32 = 40
+priv const NEW_UNIQ: u32 = 41
+priv const UNIQ: u32 = 42
+priv const PID: u32 = 43
+priv const FILE: u32 = 44
+priv const LINE: u32 = 45
+priv const ERLANG: u32 = 46
+priv const APPLY: u32 = 47
+priv const HALT: u32 = 48
+priv const FAULT: u32 = 49
+priv const BIG: u32 = 50
+priv const LITTLE: u32 = 51
+priv const SIGNED: u32 = 52
+priv const UNSIGNED: u32 = 53
+priv const LATIN1: u32 = 54
+priv const UNICODE: u32 = 55
+priv const UTF8: u32 = 56
+priv const UTF16: u32 = 57
+priv const UTF32: u32 = 58
+priv const SECOND: u32 = 59
+priv const MILLISECOND: u32 = 60
+priv const MICROSECOND: u32 = 61
+priv const NANOSECOND: u32 = 62
+priv const NATIVE: u32 = 63
+priv const MACHINE: u32 = 64
+priv const VERSION: u32 = 65
+priv const OTP_RELEASE: u32 = 66
+priv const SCHEDULERS: u32 = 67
+priv const SCHEDULERS_ONLINE: u32 = 68
+priv const WORDSIZE: u32 = 69
+priv const SYSTEM_ARCHITECTURE: u32 = 70
+priv const EMU_FLAVOR: u32 = 71
+priv const EMU_TYPE: u32 = 72
+priv const PROCESS_COUNT: u32 = 73
+priv const ATOM_COUNT: u32 = 74
+priv const SMP_SUPPORT: u32 = 75
+priv const THREADS: u32 = 76
+priv const PROCESS_LIMIT: u32 = 77
+priv const DECIMALS: u32 = 78
+priv const SCIENTIFIC: u32 = 79
+priv const COMPACT: u32 = 80
+priv const SHORT: u32 = 81
+priv const SAFE: u32 = 82
+priv const USED: u32 = 83
+priv const COMPRESSED: u32 = 84
+priv const MINOR_VERSION: u32 = 85
+priv const DETERMINISTIC: u32 = 86
+priv const EXPORTS: u32 = 87
+priv const ATTRIBUTES: u32 = 88
+priv const COMPILE: u32 = 89
+priv const MD5: u32 = 90
+priv const NATIVE_ADDRESSES: u32 = 91
+priv const SCOPE: u32 = 92
+priv const PARTS: u32 = 93
+priv const NOMATCH: u32 = 94
+priv const INCOMPLETE: u32 = 95
+priv const ALL: u32 = 96
+priv const POSITION: u32 = 97
+priv const DYNAMIC: u32 = 98
+priv const ERROR_INFO: u32 = 99
+priv const CAUSE: u32 = 100
+priv const NONE: u32 = 101
+priv const LOW: u32 = 102
+priv const HIGH: u32 = 103
+priv const MAX: u32 = 104
+priv const GENERAL: u32 = 105
+priv const REFERENCE: u32 = 106
+priv const NIF: u32 = 107
+priv const OS_TYPE: u32 = 108
+priv const UNIX: u32 = 109
+priv const DARWIN: u32 = 110
+priv const LINUX: u32 = 111
+priv const EXACT_REDUCTIONS: u32 = 112
+priv const REDUCTIONS: u32 = 113
+priv const HEAP_SIZE: u32 = 114
+priv const TOTAL_HEAP_SIZE: u32 = 115
+priv const STACK_SIZE: u32 = 116
+priv const MESSAGE_QUEUE_LEN: u32 = 117
+priv const LINKS: u32 = 118
+priv const MONITORS: u32 = 119
+priv const REGISTERED_NAME: u32 = 120
+priv const CURRENT_FUNCTION: u32 = 121
+priv const INVALID_OFFSET: u32 = 122
+priv const BAD_OFFSET: u32 = 123
+priv const PERSISTENT_TERM: u32 = 124
+priv const ATOM: u32 = 125
+priv const BINARY: u32 = 126
+priv const INTEGER: u32 = 127
+priv const FLOAT: u32 = 128
+priv const BOOLEAN: u32 = 129
+priv const COPY: u32 = 130
+priv const ERL_ERTS_ERRORS: u32 = 131
+priv const ERL_STDLIB_ERRORS: u32 = 132
+priv const ERL_KERNEL_ERRORS: u32 = 133
+priv const BADOPT: u32 = 134
+priv const PROCESS: u32 = 135
+priv const PORT_TYPE: u32 = 136
+priv const NONODE: u32 = 137
+priv const NET_KERNEL: u32 = 138
+priv const FLUSH: u32 = 139
+priv const INFO: u32 = 140
+priv const TAG: u32 = 141
+priv const ALIAS: u32 = 142
+priv const EXPLICIT_UNALIAS: u32 = 143
+priv const REPLY: u32 = 144
+priv const DEMONITOR: u32 = 145
+priv const REPLY_DEMONITOR: u32 = 146
+priv const LINK: u32 = 147
+priv const MONITOR: u32 = 148
+priv const PRIORITY: u32 = 149
+priv const MIN_HEAP_SIZE: u32 = 150
+priv const MIN_BIN_VHEAP_SIZE: u32 = 151
+priv const MAX_HEAP_SIZE: u32 = 152
+priv const FULLSWEEP_AFTER: u32 = 153
+priv const MESSAGE_QUEUE_DATA: u32 = 154
+priv const TRAP_EXIT: u32 = 155
+priv const ERROR_HANDLER: u32 = 156
+priv const SAVE_CALLS: u32 = 157
+priv const SENSITIVE: u32 = 158
+priv const ASYNC_DIST: u32 = 159
+priv const ON_HEAP: u32 = 160
+priv const OFF_HEAP: u32 = 161
+priv const SIZE: u32 = 162
+priv const INCLUDE_SHARED_BINARIES: u32 = 163
+priv const ERROR_LOGGER: u32 = 164
+priv const TIMEOUT: u32 = 165
+priv const ASYNC: u32 = 166
+priv const CANCEL_TIMER: u32 = 167
+priv const NOCONNECT: u32 = 168
+priv const NOSUSPEND: u32 = 169
+priv const TIME_OFFSET: u32 = 170
+priv const CLOCK_SERVICE: u32 = 171
+priv const IO_REQUEST: u32 = 172
+priv const IO_REPLY: u32 = 173
+priv const PUT_CHARS: u32 = 174
+priv const REQUESTS: u32 = 175
+priv const GETOPTS: u32 = 176
+priv const SETOPTS: u32 = 177
+priv const ENOTSUP: u32 = 178
+priv const REQUEST: u32 = 179
+priv const CONSOLE: u32 = 180
+priv const ECHO: u32 = 181
+priv const SET_TYPE: u32 = 182
+priv const BAG: u32 = 183
+priv const DUPLICATE_BAG: u32 = 184
+priv const ORDERED_SET: u32 = 185
+priv const PUBLIC: u32 = 186
+priv const PROTECTED: u32 = 187
+priv const PRIVATE: u32 = 188
+priv const NAMED_TABLE: u32 = 189
+priv const KEYPOS: u32 = 190
+priv const HEIR: u32 = 191
+priv const BADFILE: u32 = 192
+priv const NOFILE: u32 = 193
+priv const NOT_LOADED: u32 = 194
+priv const RUNNING: u32 = 195
+priv const WAITING: u32 = 196
+priv const RUNNABLE: u32 = 197
+priv const ABS: u32 = 198
+priv const READ_TIMER: u32 = 199
+priv const GARBAGE_COLLECT: u32 = 200
+priv const DICTIONARY: u32 = 201
+priv const POSITIVE: u32 = 202
+priv const MONOTONIC: u32 = 203
+priv const ON_LOAD_FAILURE: u32 = 204
+priv const SUSPENDED: u32 = 205
+priv const ASYNCHRONOUS: u32 = 206
+priv const UNLESS_SUSPENDING: u32 = 207
+priv const SPAWN_REPLY: u32 = 208
+priv const REPLY_TAG: u32 = 209
+priv const SYSTEM: u32 = 210
+/// `'$_'`, `'$$'`, `'_'` and `'$end_of_table'`.
+priv const WHOLE_ROW: u32 = 211
+priv const ALL_VARIABLES: u32 = 212
+priv const ANY: u32 = 213
+priv const END_OF_TABLE: u32 = 214
+priv const TRACE: u32 = 215
+priv const MATCH: u32 = 216
+priv const RE_PATTERN: u32 = 217
+priv const BADSIG: u32 = 218
+priv const SECONDS: u32 = 219
+priv const MILLI_SECONDS: u32 = 220
+priv const MICRO_SECONDS: u32 = 221
+priv const NANO_SECONDS: u32 = 222
+priv const PERF_COUNTER: u32 = 223
+
+pub fn Atoms.new() -> Atoms {
+    let atoms = Atoms { names: [], index: Map.new(), node: NONODE, creation: 0 }
+    for name in KNOWN { let _ = atoms.intern(name) }
+    atoms
+}
+
+/// The number of an atom, made if new.
+pub fn Atoms.intern(mut atoms: Atoms, name: str) -> u32 {
+    if atoms.find(name) is .Some(i) { return i }
+    let i = atoms.names.len().to_u32()
+    atoms.names.push(name.clone())
+    let _ = atoms.index.insert(name.clone(), i)
+    i
+}
+
+pub fn Atoms.find(atoms: Atoms, name: str) -> Option<u32> { atoms.index.lookup_str(name) }
+/// How many there are.
+pub fn Atoms.count(atoms: Atoms) -> u64 { atoms.names.len() }
+pub fn Atoms.name(atoms: Atoms, i: u32) -> view str { atoms.names[i.to_u64()] }
