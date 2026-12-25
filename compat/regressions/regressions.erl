@@ -1,0 +1,149 @@
+%% Calls whose answers once differed from OTP's. Prints one line for each call: what it is about, the arguments, the answer.
+%% run.py runs this on OTP and on this project's VM and compares.
+-module(regressions).
+-export([start/0]).
+
+start() ->
+    segments(), characters(), update_element(), angles(), keys(), hashes(), iterators(), sizes(), ok.
+
+say(About, Arguments, F) ->
+    Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
+    erlang:display({About, Arguments, Answer}).
+
+%% Without the map, whose keys each system shows in its own order.
+reason({badmap, _}) -> badmap;
+reason(Reason) -> Reason.
+
+about([{M, F, A, Info} | _]) -> {M, F, if is_list(A) -> length(A); true -> A end, lists:keyfind(error_info, 1, Info)};
+about(Other) -> Other.
+
+%% The compiler must not know what this returns. For one, it takes `maps:to_list([0 | Map])` for a call that always fails and leaves
+%% out what is done with the result.
+hidden(X) -> put(hidden, X), get(hidden).
+
+%% ---- a binary with more than one bad segment: which one the error names
+
+segments() ->
+    Two = [a, 1.5, <<1, 2:4>>, 7, -1, 1 bsl 70, 16#d800, 1.0e300],
+    [say(segments, {Text, A, B, C}, fun() -> F(A, B, C) end)
+     || {Text, F} <- constructions(), A <- Two, B <- Two, C <- [7, x, <<1:3>>]].
+
+constructions() ->
+    [{"A,0:0/float", fun(A, _, _) -> <<A, 0:0/float>> end},
+     {"A,B:C/float", fun(A, B, C) -> <<A, B:C/float>> end},
+     {"A:16,B:C", fun(A, B, C) -> <<A:16, B:C>> end},
+     {"A:C,B:B", fun(A, B, C) -> <<A:C, B:B>> end},
+     {"A/binary,B:8", fun(A, B, _) -> <<A/binary, B:8>> end},
+     {"A:8,B/binary", fun(A, B, _) -> <<A:8, B/binary>> end},
+     {"A:8,B/utf8", fun(A, B, _) -> <<A:8, B/utf8>> end},
+     {"A/utf16,B/utf8", fun(A, B, _) -> <<A/utf16, B/utf8>> end},
+     {"A/utf16,B/utf32", fun(A, B, _) -> <<A/utf16, B/utf32>> end},
+     {"A/utf16,B:8", fun(A, B, _) -> <<A/utf16, B:8>> end},
+     {"A:8,B/binary,C/binary", fun(A, B, C) -> <<A:8, B/binary, C/binary>> end},
+     {"A/binary,B/binary,C", fun(A, B, C) -> <<A/binary, B/binary, C>> end},
+     {"A:32/float,B:2/binary", fun(A, B, _) -> <<A:32/float, B:2/binary>> end},
+     {"A:3/binary,B:C/binary", fun(A, B, C) -> <<A:3/binary, B:C/binary>> end},
+     {"A:16/float,B:8,C:1/binary", fun(A, B, C) -> <<A:16/float, B:8, C:1/binary>> end},
+     %% OTP 29 builds small neighbours of these from the last to the first.
+     {"A:8/little,B:7/little", fun(A, B, _) -> <<A:8/little, B:7/little>> end},
+     {"A:7/little,B:8/little", fun(A, B, _) -> <<A:7/little, B:8/little>> end},
+     {"A:32/little,B:32/little", fun(A, B, _) -> <<A:32/little, B:32/little>> end},
+     {"A:32/little,B:33/little", fun(A, B, _) -> <<A:32/little, B:33/little>> end},
+     {"A:16/little,B:16/little,C:8/little", fun(A, B, C) -> <<A:16/little, B:16/little, C:8/little>> end},
+     {"A:16/little,B:4/little,C:8/little", fun(A, B, C) -> <<A:16/little, B:4/little, C:8/little>> end},
+     {"A:16/little,9,B:16/little,C:8/little", fun(A, B, C) -> <<A:16/little, 9, B:16/little, C:8/little>> end},
+     {"A:16/little,1:4/little,B:8/little", fun(A, B, _) -> <<A:16/little, 1:4/little, B:8/little>> end},
+     {"A:16/little,B:16", fun(A, B, _) -> <<A:16/little, B:16>> end}].
+
+%% ---- characters that are cut short or wrong, over the ends of the parts of a list
+
+characters() ->
+    Bytes = [0, $a, 127, 128, 160, 191, 192, 194, 195, 224, 226, 237, 240, 244, 245, 255],
+    Lists = [[<<226>>, <<128>>, 0], <<192>>, [<<192>>], [[<<226, 130>>], [172 | <<226>>]], [<<226>>, [<<130>>, [<<172>>]]], [<<240>>, <<159>>, <<152>>],
+        [<<240, 159>>, [<<152>>], <<128, $z>>], [<<226>>, <<$a>>], [<<226>>, []], [<<226>>, 300], [<<226>>, x], [$a, <<255>>, $b, [$c]], [$a, [<<195>>, $b] | <<$c>>]]
+        ++ [[<<A>>, <<B>>] || A <- Bytes, B <- Bytes] ++ [<<A, B>> || A <- Bytes, B <- Bytes]
+        ++ [[<<A>>, <<B>>, C, <<"z">>] || A <- [192, 195, 226, 240, 245], B <- [$a, 128, 191, 192], C <- [0, 128, 300, [], x]],
+    [say(characters, {F, L, Encoding}, fun() -> unicode:F(L, Encoding) end)
+     || L <- Lists, F <- [characters_to_list, characters_to_binary], Encoding <- [utf8, latin1, utf16, {utf32, little}]].
+
+%% ---- ets:update_element/3 with a position that cannot be
+
+update_element() ->
+    Changes = [{0, x}, {1, x}, {2, x}, {3, x}, {-1, x}, {a, x}, {1 bsl 70, x}, [], [{0, x}], [{2, x}, {0, x}], [{2, x}, {9, x}], [{2, x}, {1, x}], [{2, x} | y], [x], x],
+    [begin
+         T = ets:new(t, [Type]),
+         ets:insert(T, {key, 1}),
+         say(update_element, {Type, Key, Change}, fun() -> {ets:update_element(T, Key, Change), ets:tab2list(T)} end)
+     end || Type <- [set, ordered_set, bag], Key <- [key, absent], Change <- Changes].
+
+%% ---- math:atan2/2, to the last bit
+
+angles() ->
+    Numbers = [0.0, -0.0, 1.0, -1.0, 0.1, 3.3, 1.0e-300, 5.0e-324, 1.0e300, -1.7976931348623157e308, 7, -31, 1 bsl 70, a],
+    Pairs = [{Y, X} || Y <- lists:seq(1, 31), X <- lists:seq(-31, 31)] ++ [{Y, X} || Y <- Numbers, X <- Numbers]
+        ++ [{math:sqrt(N) - 20, math:sqrt(N * 7) / 3 - 10} || N <- lists:seq(1, 1000)],
+    [say(angle, {bits(Y), bits(X)}, fun() -> bits(math:atan2(Y, X)) end) || {Y, X} <- Pairs].
+
+bits(X) when is_float(X) -> <<X/float>>;
+bits(X) -> X.
+
+%% ---- integers that no float can hold, as keys
+
+keys() ->
+    Big = [1 bsl 53, (1 bsl 59) - 1, 1 bsl 59, 1 bsl 60, 1 bsl 64, 1 bsl 1100],
+    Whole = [S * (N + D) || N <- [0 | Big], D <- [-1, 0, 1, 2, 3], S <- [1, -1]],
+    Floats = [F || N <- Whole, F <- [try float(N) catch error:_ -> 1.0e308 end]],
+    [say(key, {F, K, bits(E)}, fun() -> lists:F(K, 1, [{x, 0}, {E, found}]) end)
+     || {K, E} <- [{K, E} || K <- Whole, E <- lists:usort(Floats)] ++ [{K, E} || K <- lists:usort(Floats), E <- Whole] ++ [{K, E} || K <- Whole, E <- Whole],
+        F <- [keyfind, keymember, keysearch], abs(K - E) =< 4096].
+
+%% ---- hashes of maps
+
+hashes() ->
+    Keys = [1, 2, 1.0, 0.0, -0.0, a, b, "text", <<"binary">>, <<1:3>>, {1, 2}, [], [x], 1 bsl 64, -(1 bsl 64), #{}, #{a => 1}],
+    Maps = [maps:from_list([{K, V} || K <- lists:sublist(Keys, From, Count)]) || From <- lists:seq(1, 17), Count <- lists:seq(0, 17), V <- [0, a, #{b => 1.5}]]
+        ++ [maps:from_list([{{I, N}, I} || I <- lists:seq(1, N)]) || N <- [31, 32, 33, 34, 64, 100, 1000]],
+    [say(hash, N, fun() -> {erlang:phash2(M), erlang:phash2([M], 1 bsl 32), erlang:phash2(M, 1000)} end) || {N, M} <- lists:zip(lists:seq(1, length(Maps)), Maps)].
+
+%% ---- iterators that maps:iterator/1 did not make
+
+iterators() ->
+    Paths = [0, 1, 2, 3, 4, 31, 32, 33, (1 bsl 59) - 1, 1 bsl 59, 1 bsl 64, 1 bsl 200, -1, -(1 bsl 59), -(1 bsl 59) - 1, -(1 bsl 70), a, 1.0, [], [1], [2, 1], [absent], [1 | x]],
+    [iterator(N, P, fun lists:sort/1) || N <- [0, 1, 3, 32], P <- Paths],
+    %% In a larger map which keys a path leaves out depends on the order of the keys, which is each system's own.
+    [iterator(N, P, fun lists:sort/1) || N <- [33, 100, 1000], P <- [0, 1 bsl 64, -(1 bsl 59), -(1 bsl 59) - 1, -(1 bsl 70), a, 1.0, [], [1], [2, 1], [absent], [1 | x]]],
+    [iterator(1000, P, fun(L) -> L =/= [] andalso length(lists:usort(L)) =:= length(L) end) || P <- lists:seq(1, 9)],
+    %% And going on from where maps:next/1 stopped is the same as going on with what it returned.
+    [begin
+         M = maps:from_list([{I, I} || I <- lists:seq(1, N)]),
+         say(iterator, {steps, N}, fun() -> steps(maps:next(maps:iterator(M)), N) end)
+     end || N <- [33, 100, 1000]].
+
+iterator(N, P, Show) ->
+    I = hidden([P | maps:from_list([{K, K} || K <- lists:seq(1, N)])]),
+    say(iterator, {to_list, N, P}, fun() -> Show(maps:to_list(I)) end),
+    say(iterator, {fold, N, P}, fun() -> Show(maps:fold(fun(K, V, A) -> [{K, V} | A] end, [], I)) end),
+    say(iterator, {valid, N, P}, fun() -> maps:is_iterator_valid(I) end).
+
+steps(none, 0) -> done;
+steps({_, _, I}, Left) ->
+    %% The rest as a list has to have as many as are left.
+    Left = 1 + length(rest(I)),
+    steps(maps:next(I), Left - 1).
+
+rest(I) -> maps:to_list(hidden(I)).
+
+%% ---- sizes of more than 64 bits, which the compiler writes into the code
+
+sizes() ->
+    [say(sizes, {N, byte_size(B)}, fun() -> long(N, B) end) || N <- lists:seq(1, 7), B <- [<<>>, <<7>>, <<7, 8:64>>, <<1:7>>, <<7:80>>]].
+
+long(1, <<X, _:(1 bsl 64)>>) -> X;
+long(2, <<X, _:(1 bsl 64), _/binary>>) -> X;
+long(3, <<X, _:(1 bsl 64), _/bits>>) -> X;
+long(4, <<_:(1 bsl 64 - 1), X/bits>>) -> X;
+long(5, <<X, Y:(1 bsl 64)/unit:8, _/bits>>) -> {X, Y};
+long(6, <<X:4, Y:(1 bsl 90)/bits>>) -> {X, Y};
+long(7, <<X, _:(1 bsl 200)/binary>>) -> X;
+long(_, <<X:3, Rest/bits>>) -> {short, X, Rest};
+long(_, _) -> none.
