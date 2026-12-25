@@ -1,0 +1,92 @@
+/// Native actors for workloads 7 (fairness) and 8 (latency under load).
+namespace bench
+
+/// Every actor of the crowd. One engine runs one state type, so different actors are an enum.
+pub enum Crowd {
+    /// Computes without end, `work` steps of [[minstd]] at a time, and reads no messages.
+    Greedy { x: u64, count: u64, work: u64 },
+    /// Answers a request at once.
+    Small { id: u64 },
+    Probe(Prober),
+}
+
+/// Sends `burst` requests to the next small actors, waits for all the answers, and repeats.
+pub struct Prober {
+    priv targets: Vec<actor.Pid>,
+    priv at: u64,
+    priv burst: u64,
+    priv open: u64,
+    priv want: u64,
+    /// True to record the time until the answer is back, false for the time until the small actor
+    /// had the request.
+    priv round_trip: bool,
+    priv samples: Vec<u64>,
+}
+
+pub enum CrowdMsg {
+    Begin,
+    Request { sent: u64, from: actor.Pid },
+    /// `sent` as in the request, `got` when the small actor had it.
+    Reply { sent: u64, got: u64 },
+    Samples(Vec<u64>),
+}
+
+impl actor.Message for CrowdMsg { fn reclaim(move m: CrowdMsg) {} }
+
+priv fn Prober.fire(mut me: Prober, mut cx: actor.Context<actor.Machine<Crowd>, CrowdMsg, Never>) {
+    for _ in 0..me.burst {
+        let to = me.targets[me.at]
+        me.at = (me.at + 1) % me.targets.len()
+        assert cx.post(to, .Request { sent: std.perf.now_ns(), from: cx.self_pid() })
+    }
+    me.open = me.burst
+}
+
+priv fn Prober.on(mut me: Prober, move input: actor.Step<CrowdMsg, Never>, mut cx: actor.Context<actor.Machine<Crowd>, CrowdMsg, Never>) {
+    if input is .Got(.Message(.Begin)) { me.fire(mut cx) }
+    if input is .Got(.Message(.Reply { sent, got })) {
+        me.samples.push(if me.round_trip { std.perf.now_ns() - sent } else { got - sent })
+        me.open -= 1
+        if me.open > 0 { return }
+        if me.samples.len() < me.want { me.fire(mut cx) } else { assert cx.post(cx.host(), .Samples(std.mem.replace(mut me.samples, []))) }
+    }
+}
+
+priv fn Crowd.on(mut me: Crowd, move input: actor.Step<CrowdMsg, Never>, mut cx: actor.Context<actor.Machine<Crowd>, CrowdMsg, Never>) -> actor.Next {
+    if me is .Greedy { x, count, work } {
+        let y = x
+        for _ in 0..work { y = minstd(y) }
+        me = .Greedy { x: y, count: count + work, work }
+        return .Continue
+    }
+    if me is .Small { .. } {
+        if input is .Got(.Message(.Request { sent, from })) { assert cx.post(from, .Reply { sent, got: std.perf.now_ns() }) }
+        return .Receive
+    }
+    // An enum payload cannot be changed where it lies, so the prober is taken out and put back.
+    if move std.mem.replace(mut me, .Small { id: 0 }) is .Probe(p) {
+        Prober.on(mut p, move input, mut cx)
+        me = .Probe(move p)
+    }
+    .Receive
+}
+
+impl actor.Behavior<CrowdMsg, Never> for Crowd {
+    fn step(mut me: Self, move input: actor.Step<CrowdMsg, Never>, mut cx: actor.Context<actor.Machine<Self>, CrowdMsg, Never>) -> Result<actor.Next, Never> { .Ok(Crowd.on(mut me, move input, mut cx)) }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_crowd(mut r: Report, a: Args) fails { BadArgs } {
+    let work = a.num("work")?
+    let burst = a.num("burst")?
+    let want = a.num("samples")?
+    let round_trip = a.text("measure")? == "round_trip"
+    let rt = actor.Runtime.new<actor.Native<Crowd>, actor.Machine<Crowd>, CrowdMsg, Never>(actor.Native<Crowd> {}, roomy())
+    crowd(mut r, mut rt, a, if round_trip { "round_trip" } else { "delay" },
+        { seed => actor.Machine.new(Crowd.Greedy { x: seed, count: 0, work }) },
+        { id => actor.Machine.new(Crowd.Small { id }) },
+        { targets => actor.Machine.new(Crowd.Probe(Prober { targets: targets.clone(), at: 0, burst, open: 0, want, round_trip, samples: Vec.with_capacity<u64>(want + burst) })) },
+        { => CrowdMsg.Begin },
+        { m => if m is .Samples(v) { v.clone() } else { [] } },
+        { p => if p.state is .Greedy { x, count, .. } { (count, x) } else { (0, 0) } })?
+}

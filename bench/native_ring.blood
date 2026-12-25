@@ -1,0 +1,35 @@
+/// Native actors for workload 5, the ring.
+namespace bench
+
+/// Passes tokens to its neighbour. A token that has made its hops goes to the host.
+pub struct Node { priv id: u64, priv next: actor.Pid }
+
+@derive(Copy)
+pub enum RingMsg {
+    Next(actor.Pid),
+    /// `sum` adds up the ids of the nodes it passed.
+    Token { hops: u64, sum: u64 },
+}
+
+impl actor.Message for RingMsg { fn reclaim(move m: RingMsg) {} }
+
+impl actor.Behavior<RingMsg, Never> for Node {
+    fn step(mut me: Self, move input: actor.Step<RingMsg, Never>, mut cx: actor.Context<actor.Machine<Self>, RingMsg, Never>) -> Result<actor.Next, Never> {
+        match input {
+            .Got(.Message(.Token { hops, sum })) => {
+                let to = if hops == 0 { cx.host() } else { me.next }
+                assert cx.post(to, .Token { hops: if hops == 0 { 0 } else { hops - 1 }, sum: sum + me.id })
+            }
+            .Got(.Message(.Next(pid))) => me.next = pid
+            _ => {}
+        }
+        .Ok(.Receive)
+    }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_ring(mut r: Report, a: Args) fails { BadArgs } {
+    let rt = actor.Runtime.new<actor.Native<Node>, actor.Machine<Node>, RingMsg, Never>(actor.Native<Node> {}, roomy())
+    let nobody = rt.host()
+    ring(mut r, mut rt, a, { _, i => actor.Machine.new(Node { id: i, next: nobody }) }, { next => RingMsg.Next(next) }, { hops => .Token { hops, sum: 0 } }) { move m => if m is .Token { sum, .. } { sum } else { 0 } }?
+}

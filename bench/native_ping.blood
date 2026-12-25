@@ -1,0 +1,76 @@
+/// Native actors for workloads 4 (small messages between two actors) and 6 (large ones).
+namespace bench
+
+/// Plays a ball back until it has made its last flight.
+pub struct Player { priv seen: u64 }
+
+/// The same content as the Erlang `{ball, Left, From}`.
+@derive(Copy)
+pub struct Ball { priv left: u64, priv from: actor.Pid }
+
+impl actor.Message for Ball { fn reclaim(move m: Ball) {} }
+
+impl actor.Behavior<Ball, Never> for Player {
+    fn step(mut me: Self, move input: actor.Step<Ball, Never>, mut cx: actor.Context<actor.Machine<Self>, Ball, Never>) -> Result<actor.Next, Never> {
+        if input is .Got(.Message(ball)) {
+            me.seen += 1
+            if ball.left > 0 { assert cx.post(ball.from, Ball { left: ball.left - 1, from: cx.self_pid() }) }
+        }
+        .Ok(.Receive)
+    }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_ping(mut r: Report, a: Args) fails { BadArgs } {
+    let rt = actor.Runtime.new<actor.Native<Player>, actor.Machine<Player>, Ball, Never>(actor.Native<Player> {}, roomy())
+    volley(mut r, mut rt, a, { _, _ => actor.Machine.new(Player { seen: 0 }) }, { _ => actor.Machine.new(Player { seen: 0 }) }, { left, from => Ball { left, from } }) { p => p.state.seen }?
+}
+
+/// The same fields as the Erlang `{Id, Value, Flag}`.
+@derive(Copy)
+pub struct Row { priv id: u64, priv value: u64, priv flag: bool }
+
+pub fn rows(n: u64) -> Vec<Row> {
+    let v: Vec<Row> = Vec.with_capacity<Row>(n)
+    for i in 0..n { v.push(Row { id: i + 1, value: i * 7, flag: i % 2 == 0 }) }
+    v
+}
+
+/// Returns a large message. If `copies`, it sends a deep copy and frees what it received: what this
+/// runtime costs a sender that must keep its data.
+pub struct Carrier { priv sum: u64, priv copies: bool }
+
+pub struct Crate { priv left: u64, priv from: actor.Pid, priv rows: Vec<Row> }
+
+impl actor.Message for Crate { fn reclaim(move m: Crate) {} }
+
+priv fn Carrier.on(mut me: Carrier, move input: actor.Step<Crate, Never>, mut cx: actor.Context<actor.Machine<Carrier>, Crate, Never>) {
+    match move input {
+        .Got(.Message(c)) => {
+            let Crate { left, from, rows } = move c
+            // One read proves the content arrived without turning the workload into a sum over it.
+            me.sum += rows[0].id
+            if left > 0 {
+                let back = if me.copies { rows.clone() } else { move rows }
+                assert cx.post(from, Crate { left: left - 1, from: cx.self_pid(), rows: move back })
+            }
+        }
+        _ => {}
+    }
+}
+
+impl actor.Behavior<Crate, Never> for Carrier {
+    fn step(mut me: Self, move input: actor.Step<Crate, Never>, mut cx: actor.Context<actor.Machine<Self>, Crate, Never>) -> Result<actor.Next, Never> {
+        Carrier.on(mut me, move input, mut cx)
+        .Ok(.Receive)
+    }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_large(mut r: Report, a: Args) fails { BadArgs } {
+    let n = a.num("rows")?
+    let copies = a.text("kind")? == "deep-copy"
+    let rt = actor.Runtime.new<actor.Native<Carrier>, actor.Machine<Carrier>, Crate, Never>(actor.Native<Carrier> {}, roomy())
+    volley(mut r, mut rt, a, { _, _ => actor.Machine.new(Carrier { sum: 0, copies }) }, { _ => actor.Machine.new(Carrier { sum: 0, copies }) }, { left, from => Crate { left, from, rows: rows(n) } }) { p => p.state.sum }?
+    r.info("payload_bytes", n * std.mem.size_of<Row>())
+}

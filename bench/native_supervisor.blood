@@ -1,0 +1,128 @@
+/// Native actors for workload 9: a supervisor, its children, and an actor that makes them fail.
+namespace bench
+
+pub enum Family {
+    Boss(actor.Supervisor<Birth>),
+    Child(Birth),
+    Prober(Breaker),
+}
+
+/// What a child is started with, first or again.
+@derive(Copy)
+pub struct Birth { priv index: u64, priv prober: actor.Pid }
+
+/// Makes children fail in turn, one at a time.
+pub struct Breaker {
+    priv children: Vec<actor.Pid>,
+    priv up: u64,
+    priv at: u64,
+    /// When the last child failed.
+    priv fell: u64,
+    priv want: u64,
+    priv samples: Vec<u64>,
+}
+
+pub enum FamilyMsg {
+    /// A child has started.
+    Up { index: u64, pid: actor.Pid },
+    Crash,
+    /// A child is about to fail, at this time.
+    Fell(u64),
+    /// Asks a replacement to show that it handles messages.
+    Probe { fell: u64 },
+    Handled { delay: u64 },
+    Samples(Vec<u64>),
+}
+
+impl actor.Message for FamilyMsg { fn reclaim(move m: FamilyMsg) {} }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Woe { Crashed, Supervision }
+
+priv fn family_child(b: Birth) -> actor.Machine<Family> { actor.Machine.new(Family.Child(b)) }
+
+priv fn family_boss(mut s: actor.Supervisor<Birth>, input: actor.Step<FamilyMsg, Woe>, mut cx: actor.Context<actor.Machine<Family>, FamilyMsg, Woe>) fails { Woe } {
+    match input {
+        .Start => s.start(mut cx, { b => family_child(b) }) catch { _ => fail .Supervision }
+        .Got(.Down { pid, exit, .. }) => { let _ = s.on_down(pid, exit, mut cx, { b => family_child(b) }) catch { _ => fail .Supervision } }
+        _ => {}
+    }
+}
+
+priv fn family_child_on(b: Birth, input: actor.Step<FamilyMsg, Woe>, mut cx: actor.Context<actor.Machine<Family>, FamilyMsg, Woe>) fails { Woe } {
+    match input {
+        .Start => assert cx.post(b.prober, .Up { index: b.index, pid: cx.self_pid() })
+        .Got(.Message(.Crash)) => {
+            assert cx.post(b.prober, .Fell(std.perf.now_ns()))
+            fail .Crashed
+        }
+        .Got(.Message(.Probe { fell })) => assert cx.post(b.prober, .Handled { delay: std.perf.now_ns() - fell })
+        _ => {}
+    }
+}
+
+priv fn Breaker.on(mut me: Breaker, input: actor.Step<FamilyMsg, Woe>, mut cx: actor.Context<actor.Machine<Family>, FamilyMsg, Woe>) {
+    let all = me.children.len()
+    match input {
+        .Got(.Message(.Up { index, pid })) => {
+            // Asked before the bookkeeping, as in the Erlang version.
+            if me.up >= all { assert cx.post(pid, .Probe { fell: me.fell }) }
+            me.children[index] = pid
+            me.up += 1
+            if me.up == all { assert cx.post(me.children[0], .Crash) }
+        }
+        .Got(.Message(.Fell(at))) => me.fell = at
+        .Got(.Message(.Handled { delay })) => {
+            me.samples.push(delay)
+            if me.samples.len() == me.want {
+                assert cx.post(cx.host(), .Samples(std.mem.replace(mut me.samples, [])))
+            } else {
+                me.at = (me.at + 1) % all
+                assert cx.post(me.children[me.at], .Crash)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Family.on(mut me: Family, move input: actor.Step<FamilyMsg, Woe>, mut cx: actor.Context<actor.Machine<Family>, FamilyMsg, Woe>) -> actor.Next fails { Woe } {
+    if me is .Child(b) {
+        family_child_on(b, input, mut cx)?
+        return .Receive
+    }
+    // An enum payload cannot be changed where it lies, so the state is taken out and put back. If the
+    // supervisor fails its state is not needed again.
+    match move std.mem.replace(mut me, .Child(Birth { index: 0, prober: cx.host() })) {
+        .Boss(s) => {
+            family_boss(mut s, input, mut cx)?
+            me = .Boss(move s)
+        }
+        .Prober(p) => {
+            Breaker.on(mut p, input, mut cx)
+            me = .Prober(move p)
+        }
+        .Child(_) => {}
+    }
+    .Receive
+}
+
+impl actor.Behavior<FamilyMsg, Woe> for Family {
+    fn step(mut me: Self, move input: actor.Step<FamilyMsg, Woe>, mut cx: actor.Context<actor.Machine<Self>, FamilyMsg, Woe>) -> Result<actor.Next, Woe> { try Family.on(mut me, move input, mut cx) }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_recovery(mut r: Report, a: Args) fails { BadArgs } {
+    let children = a.num("children")?
+    let want = a.num("restarts")?
+    let rt = actor.Runtime.new<actor.Native<Family>, actor.Machine<Family>, FamilyMsg, Woe>(actor.Native<Family> {}, roomy())
+    let nobody = rt.host()
+    recovery(mut r, mut rt,
+        { => actor.Machine.new(Family.Prober(Breaker { children: Vec.filled(children, nobody), up: 0, at: 0, fell: 0, want, samples: Vec.with_capacity<u64>(want) })) },
+        { prober =>
+            let specs: Vec<actor.ChildSpec<Birth>> = []
+            for index in 0..children { specs.push(actor.ChildSpec<Birth> { start: Birth { index, prober } }) }
+            // The window is one second, as short as OTP allows. The clock is in milliseconds.
+            actor.Machine.new(Family.Boss(actor.Supervisor.new(specs, actor.Intensity { max: want.to_u32() + 1, window: 1000 })))
+        },
+        { m => if m is .Samples(v) { v.clone() } else { [] } })
+}

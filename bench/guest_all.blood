@@ -1,0 +1,210 @@
+/// The guest interpreter's actors: programs in `guest`'s toy instruction set, for every workload it
+/// can express. It has no clock and no supervisor, so 7, 8 and 9 are out of its reach.
+///
+/// Registers that hold constants are set once before the loop, as a compiler would. Messages are
+/// tuples without the leading tag an Erlang programmer would write: with 8 registers there is no room
+/// for it.
+namespace bench
+
+/// Instructions in a turn. The BEAM allows 4000 function calls, and a call is several instructions.
+const GUEST_BUDGET: u32 = 2000
+/// Words a process may keep. Large enough for the messages of workload 6.
+const GUEST_HEAP: u64 = 4_000_000
+
+/// A runtime with module `main`, which exports `go` at its first instruction.
+priv fn guest_boot(code: (u32, u32) -> Vec<guest.Op>) -> (actor.Runtime<guest.Vm, guest.Process, guest.Fragment, guest.Fragment>, u32, u32) {
+    let vm = guest.Vm.new(GUEST_HEAP)
+    let main = vm.atom("main")
+    let go = vm.atom("go")
+    let loaded = try vm.registry.load(guest.Module { name: main, code: code(main, go), exports: [(go, 0)] })
+    assert loaded is .Ok(1)
+    (actor.Runtime.new(move vm, actor.Config { budget: GUEST_BUDGET, ..roomy() }), main, go)
+}
+
+priv fn guest_process(mut vm: guest.Vm, main: u32, go: u32, move arg: guest.Fragment) -> guest.Process {
+    match move vm.process(main, go, move arg) {
+        .Some(p) => move p
+        .None => { assert false
+            guest_process(mut vm, main, go, guest.Fragment.immediate(guest.Term.nil())) }
+    }
+}
+
+priv fn small(n: u64) -> guest.Term { guest.Term.small(n.to_i64()).unwrap_or(guest.Term.nil()) }
+priv fn whole(n: u64) -> guest.Fragment { guest.Fragment.immediate(small(n)) }
+
+/// `{A, B, ..}` of small integers and pids, ready to send.
+priv fn message(numbers: [u64], pids: [actor.Pid]) -> guest.Fragment {
+    let h = guest.Heap.new()
+    let items: Vec<guest.Term> = []
+    for n in numbers { items.push(small(n)) }
+    for p in pids { items.push(h.pid(p)) }
+    let t = h.tuple(items)
+    h.export(t)
+}
+
+priv fn number_at(h: guest.Heap, t: guest.Term, i: u64) -> u64 { ((h.element(t, i) ?? guest.Term.nil()).as_small() ?? -1).to_u64() }
+
+/// Waits for one message and ends.
+priv fn guest_idle_code() -> Vec<guest.Op> { [.Receive { to: 0 }, .Halt] }
+
+pub fn guest_lifecycle(mut r: Report, a: Args) fails { BadArgs } {
+    let (rt, main, go) = guest_boot { _, _ => guest_idle_code() }
+    lifecycle(mut r, mut rt, a, { vm, i => guest_process(mut vm, main, go, whole(i)) }, { => whole(0) })?
+}
+
+pub fn guest_memory(mut r: Report, a: Args) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let (rt, main, go) = guest_boot { _, _ => guest_idle_code() }
+    memory(mut r, mut rt, a, { vm, i => guest_process(mut vm, main, go, whole(i)) })?
+}
+
+/// go(_): plays `{Left, From}` back as `{Left - 1, Me}`. Counts in r5.
+priv fn guest_player_code() -> Vec<guest.Op> {
+    [
+        .Me { to: 2 },
+        .Int { to: 5, n: 0 },
+        .Int { to: 6, n: 0 },
+        .Int { to: 7, n: 1 },
+        // 4:
+        .Receive { to: 0 },
+        .Add { to: 5, a: 5, b: 7 },
+        .Element { to: 1, tuple: 0, i: 0 },
+        .IfLess { a: 6, b: 1, ip: 9 },
+        .Jump { ip: 4 },
+        // 9:
+        .Element { to: 3, tuple: 0, i: 1 },
+        .Sub { to: 1, a: 1, b: 7 },
+        .Tuple { to: 4, from: 1, n: 2 },
+        .Send { pid: 3, what: 4 },
+        .Jump { ip: 4 },
+    ]
+}
+
+pub fn guest_ping(mut r: Report, a: Args) fails { BadArgs } {
+    let (rt, main, go) = guest_boot { _, _ => guest_player_code() }
+    volley(mut r, mut rt, a, { vm, _ => guest_process(mut vm, main, go, whole(0)) }, { vm => guest_process(mut vm, main, go, whole(0)) },
+        { left, from => message([left], [from]) }) { p => (p.register(5).as_small() ?? -1).to_u64() }?
+}
+
+/// go(_): plays `{Left, From, Rows}` back with the same rows. Adds the first row's id to r5.
+priv fn guest_carrier_code() -> Vec<guest.Op> {
+    [
+        .Me { to: 2 },
+        .Int { to: 5, n: 0 },
+        // 2:
+        .Receive { to: 0 },
+        .Element { to: 3, tuple: 0, i: 2 },
+        .Uncons { head: 6, tail: 7, list: 3 },
+        .Element { to: 6, tuple: 6, i: 0 },
+        .Add { to: 5, a: 5, b: 6 },
+        .Element { to: 1, tuple: 0, i: 0 },
+        .Int { to: 6, n: 0 },
+        .Int { to: 7, n: 1 },
+        .IfLess { a: 6, b: 1, ip: 12 },
+        .Jump { ip: 2 },
+        // 12:
+        .Element { to: 0, tuple: 0, i: 1 },
+        .Sub { to: 1, a: 1, b: 7 },
+        // {Left - 1, Me, Rows} is r1 to r3.
+        .Tuple { to: 4, from: 1, n: 3 },
+        .Send { pid: 0, what: 4 },
+        .Jump { ip: 2 },
+    ]
+}
+
+/// A list of `{Id, Value, Flag}`, as in the Erlang version. Atoms 1 and 0 stand for the booleans.
+priv fn crate(left: u64, from: actor.Pid, n: u64) -> guest.Fragment {
+    let h = guest.Heap.new()
+    let list = guest.Term.nil()
+    for k in 0..n {
+        let i = n - 1 - k
+        let row = h.tuple([small(i + 1), small(i * 7), guest.Term.atom(if i % 2 == 0 { 1 } else { 0 })])
+        list = h.cons(row, list)
+    }
+    let who = h.pid(from)
+    let t = h.tuple([small(left), who, list])
+    h.export(t)
+}
+
+pub fn guest_large(mut r: Report, a: Args) fails { BadArgs } {
+    let n = a.num("rows")?
+    let (rt, main, go) = guest_boot { _, _ => guest_carrier_code() }
+    volley(mut r, mut rt, a, { vm, _ => guest_process(mut vm, main, go, whole(0)) }, { vm => guest_process(mut vm, main, go, whole(0)) },
+        { left, from => crate(left, from, n) }) { p => (p.register(5).as_small() ?? -1).to_u64() }?
+    // Copied once into the message and once out of it.
+    r.value("message_copied", "B", 2 * 8 * crate(0, rt.host(), n).size(), 1)
+}
+
+/// go({Id, Host}): takes its neighbour's pid, then passes on `{Hops - 1, Sum + Id}`.
+priv fn guest_node_code() -> Vec<guest.Op> {
+    [
+        .Element { to: 3, tuple: 0, i: 0 },
+        .Element { to: 4, tuple: 0, i: 1 },
+        .Int { to: 6, n: 0 },
+        .Int { to: 7, n: 1 },
+        .Receive { to: 5 },
+        // 5:
+        .Receive { to: 0 },
+        .Element { to: 1, tuple: 0, i: 0 },
+        .Element { to: 2, tuple: 0, i: 1 },
+        .Add { to: 2, a: 2, b: 3 },
+        .IfLess { a: 6, b: 1, ip: 13 },
+        .Tuple { to: 0, from: 1, n: 2 },
+        .Send { pid: 4, what: 0 },
+        .Jump { ip: 5 },
+        // 13:
+        .Sub { to: 1, a: 1, b: 7 },
+        .Tuple { to: 0, from: 1, n: 2 },
+        .Send { pid: 5, what: 0 },
+        .Jump { ip: 5 },
+    ]
+}
+
+pub fn guest_ring(mut r: Report, a: Args) fails { BadArgs } {
+    let (rt, main, go) = guest_boot { _, _ => guest_node_code() }
+    let host = rt.host()
+    ring(mut r, mut rt, a, { vm, i => guest_process(mut vm, main, go, message([i], [host])) },
+        { next =>
+            let h = guest.Heap.new()
+            let t = h.pid(next)
+            h.export(t)
+        },
+        { hops => message([hops, 0], []) }) { move m =>
+            let h = guest.Heap.new()
+            let t = h.import(move m)
+            number_at(h, t, 1)
+        }?
+}
+
+/// go({Left, Count, Host}): starts `{Left - 1, Count + 1, Host}` and ends, or reports and waits.
+priv fn guest_chain_code(main: u32, go: u32) -> Vec<guest.Op> {
+    [
+        .Element { to: 1, tuple: 0, i: 0 },
+        .Element { to: 2, tuple: 0, i: 1 },
+        .Element { to: 3, tuple: 0, i: 2 },
+        .Int { to: 6, n: 0 },
+        .Int { to: 7, n: 1 },
+        .IfLess { a: 6, b: 1, ip: 11 },
+        // Held: {Me, Count} to the host, then wait for the next length.
+        .Me { to: 1 },
+        .Tuple { to: 4, from: 1, n: 2 },
+        .Send { pid: 3, what: 4 },
+        .Receive { to: 1 },
+        .Int { to: 2, n: 0 },
+        // 11:
+        .Sub { to: 1, a: 1, b: 7 },
+        .Add { to: 2, a: 2, b: 7 },
+        .Tuple { to: 4, from: 1, n: 3 },
+        .Spawn { to: 5, module: main, function: go, arg: 4 },
+        .Halt,
+    ]
+}
+
+pub fn guest_churn(mut r: Report, a: Args) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let (rt, main, go) = guest_boot { main, go => guest_chain_code(main, go) }
+    let host = rt.host()
+    churn(mut r, mut rt, a, { vm, left => guest_process(mut vm, main, go, message([left, 0], [host])) }, { n => whole(n) }) { move m =>
+        let h = guest.Heap.new()
+        let t = h.import(move m)
+        (h.as_pid(h.element(t, 0) ?? guest.Term.nil()) ?? actor.Pid.from_raw(0), number_at(h, t, 1))
+    }?
+}

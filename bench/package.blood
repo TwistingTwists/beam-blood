@@ -1,0 +1,8 @@
+// `Env` reads the arguments and `Stdio` talks to the driver. The clock needs no capability:
+// `std.perf.now_ns` is an intrinsic. The runtime itself still declares `caps: []`.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "actor" }, Dep { name: "guest" }]
+}

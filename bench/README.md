@@ -1,0 +1,148 @@
+# Benchmarks
+
+The Blood actor runtime against the BEAM on equivalent work. The engine for BEAM modules is timed by
+[`vm/`](vm) alone, with its results in [`vm/README.md`](../vm/README.md#speed). For the runtime one command does
+everything:
+
+```sh
+bench/run.sh            # full: 7 repetitions, sizes up to 1M actors, target under 15 minutes
+bench/run.sh --quick    # small sizes, 2 repetitions, under a minute: does the harness work?
+bench/run.sh --only ping,ring --subjects blood-native,beam --reps 3
+bench/run.sh --list     # every point with its parameters
+```
+
+It builds the programs, runs them and writes `raw.jsonl` (every sample of every run), `summary.json` and
+`summary.md` to `bench/out/`, which is not committed. Recorded runs are in [results/](results), without the
+samples, and discussed in [the documentation](../docs/benchmark_methodology.md). The first line of `raw.jsonl` and the head of the
+summary hold the host, versions, flags, load and swap activity. The summary itself says when it should
+not be believed: quick mode, a busy host, swapping, or runs that landed on slow cores.
+
+For numbers worth recording: mains power, nothing else running, load below 1 before the start. It needs
+macOS (the footprint is read with `proc_pid_rusage`), Python 3.9 or later, and OTP 28.5 from mise or asdf,
+or `BENCH_OTP_BIN` set to the directory that holds `erl`.
+
+## Subjects
+
+| Subject | What it is |
+| --- | --- |
+| `blood-native` | Package `actor` with `actor.Native`: actors are state machines compiled to machine code |
+| `blood-guest` | Package `guest`: an interpreter for a toy instruction set on the same runtime, budget 2000 |
+| `beam` | OTP 28.5 with its JIT, one scheduler |
+| `beam-default` | The same with default flags, all cores. Context only, one repetition, never compared |
+| `beam-polling` | `beam` without `+IOs false`, workload 4 only. Shows why that flag is there |
+
+**These are not three implementations of one thing.** What differs before any measurement:
+
+- A native Blood actor is a struct and a function. It has no stack, no heap of its own and no garbage
+  collector. A BEAM process is a general process: selective receive, preemption anywhere, tracing, links,
+  code replacement, a stack and a collected heap. Much of what the BEAM column costs buys those.
+- The Blood runtime is single-threaded. The BEAM on one scheduler still carries the locks and atomics that
+  let it use all cores. `beam-default` shows what it does with them; Blood has nothing to put beside that.
+- Blood messages are typed and moved. BEAM messages are any term and copied.
+- The guest interpreter is nearer to what a BEAM-compatible VM on this runtime would do: one process type,
+  a heap per process, copied messages, a budget in instructions. It is still not a fair stand-in for one.
+  It has no JIT, dispatches with a plain `match`, and has no bignums, no selective receive, no binaries and
+  only 8 registers. Its numbers are not a forecast for a real one.
+
+## Method
+
+- **One core on both sides.** Blood uses one thread. Nothing pins a thread to a kind of core on this
+  system, so the summary reports runs whose mean clock was low.
+- **Each repetition is a new process.** Subjects take turns within a repetition, and the order rotates.
+- **Both sides read the same clock**, `CLOCK_UPTIME_RAW`. Its step is about 42 ns and the summary reports
+  it, with the cost of reading it. What is shorter than that is timed in batches: workload 4 and 6 samples
+  are means of a batch, so their percentiles say how batches vary, not single messages.
+- **Work is checked.** Every program reports results that follow from the work: sums over message contents,
+  counts of starts and ends, and for greedy actors the state of a generator that the driver recomputes. A
+  run with a wrong result is a failure, not a sample. That is also what keeps an optimiser honest.
+- **Memory is measured from outside**, at points where the program waits, with the same meter for all: the
+  footprint is dirty plus compressed memory. Each runtime's own accounting is beside it.
+- **Too large is skipped, not swapped.** A size whose need, going by the size before it, exceeds 60% of the
+  available memory is skipped with a reason. A run that exceeds it anyway is stopped.
+- Blood is a release build, which keeps overflow and bounds checks on.
+
+### Flags
+
+`+S 1:1 +SDcpu 1:1 +SDio 1`: one scheduler of each kind. `+sbwt none` and its two variants: no spinning
+while idle. `+IOs false`: with one scheduler online, the emulator by default polls for I/O from the
+scheduler itself, with a system call between turns. These workloads do no I/O, and leaving it on would make
+the BEAM look several times slower than it is on short turns. Compare `beam` with `beam-polling`.
+
+Process options: the harness's own processes get large initial heaps, so that collecting the harness's
+bookkeeping is not charged to the BEAM. All measured processes use defaults, except where a column says
+`hibernated` or `high priority`. Processes are plain receive loops. `gen_server` would cost more.
+
+## Workloads
+
+**1. Creation.** `spawn` is the call alone, `spawn_and_start` includes every actor's first turn. `cold` is the
+first time, `warm` after all have ended once. *Comparable*: time to have N actors waiting. *Not*: Blood
+creates from the host, outside any actor, the BEAM from a process. Blood's tables double as they grow, which
+`cold` includes.
+
+**2. Memory per idle actor.** *Comparable*: footprint per actor for an actor whose state is one number. *Not*:
+that number flatters Blood, because a BEAM process has a heap with room to work in and Blood's actor has
+nothing. Add the size of a real state to both. The hibernated column is the BEAM at its smallest. At 1k actors
+the footprint mostly shows free space the allocator already had; use the larger sizes. Blood's tables never
+shrink. Its cost per actor varies with how far N is from the last doubling.
+
+**3. Termination.** `stop_by_message` sends each actor a message on which it ends, `kill` ends it from outside.
+*Not comparable*: `kill` in Blood is a synchronous call by the host, on the BEAM a signal the process must be
+scheduled to handle.
+
+**4. Ping-pong.** Two actors, one message of two fields, alone and beside 100k idle actors. *Comparable*:
+send, wake, schedule, receive. The guest's message lacks the tag the Erlang one has.
+
+**5. Throughput.** A ring where every actor holds a token, in spawn order and shuffled. *Comparable*: small
+messages with every actor busy, one message per turn (`turns_per_message`). Shuffled is the honest case:
+real actors do not send to their neighbour in memory.
+
+**6. Large messages.** 1k and 10k rows of two integers and a flag. Blood `move` gives the data away and copies
+only the message's `message_inline_bytes`; BEAM `list` copies all of it, twice for the guest (out of the
+sender, into the receiver). That pair alone would mislead, so the others are here:
+
+- `deep copy` is Blood when the sender keeps its data, which it must whenever it sends to two receivers.
+- `binary` is the BEAM's best case for bytes: a reference is sent.
+- `literal` is its best case for structured constants, from `persistent_term`: also only a reference.
+
+**A move helps one receiver. The BEAM's shared binaries and literals help any number of them.** Blood's
+standard library has `Shared<T>`, which a message might carry. That has not been tried here. Rows are
+24 bytes in Blood and 48 on the BEAM as a list; `message_copied` and `heap_bytes_per_send` say what was
+copied.
+
+**7. Fairness.** The delay from sending to handling, for small actors among greedy ones. *Comparable*: the
+work per step is chosen (64 iterations) so that a default turn of either holds about 4000 iterations of the
+same arithmetic. *Not*: Blood's turn is 64 steps of an actor, whatever a step costs, and it cannot stop one. `1 greedy with long steps` shows that: **the BEAM
+preempts it and Blood does not.** The delay is then as long as the author of the step made it. This is the
+most important difference for anyone running code they did not write.
+
+**8. Latency under load.** Round trip to a small actor while others compute. Without priorities both wait for
+one turn of every greedy actor, there and back. **With `high priority` the BEAM answers without waiting for
+them. Blood's runtime has no priorities**, so there is no Blood column to put beside it.
+
+**9. Supervisor recovery.** From the clock read in a failing child to the clock read in its replacement when
+it handles a message. *Comparable*: one-for-one restart by `actor.Supervisor` and OTP's `supervisor`, with an
+intensity that allows every restart. *Not*: OTP's supervisor also handles calls, shutdown and reports; reports
+are off. Children are bare linked processes, a `gen_server` child would add its start handshake. OTP slows down as
+the restarts inside the window add up: compare 1k with 10k restarts. Real windows allow a handful.
+
+**10. Churn.** Chains of actors that each start a successor and end, at a constant population. *Comparable*:
+time per life, and whether the footprint is the same after every segment. The rows `footprint after segment-k`
+are that series.
+
+## Adding a subject or a workload
+
+A subject is a program that takes a workload and `key=value` arguments and speaks lines on standard output:
+
+```
+info NAME INTEGER                 a fact, in bytes unless it is about the clock
+check NAME INTEGER                a result; `expected` in run.py says what it must be
+lcg SEED COUNT X                  proof of COUNT steps of the generator
+value NAME UNIT PER TOTAL         one number, TOTAL / PER
+dist NAME UNIT PER S1 S2 ...      samples, each to be divided by PER
+mark LABEL                        waits for a line on standard input; the footprint is read meanwhile
+done
+```
+
+To add one: an entry in `SUBJECTS` and in the `variants` of the points it can run, both in `run.py`. A new
+Blood engine needs no new measuring code: `host.blood` is generic over the engine, and `guest_all.blood` shows
+how one takes part by supplying its processes and messages.

@@ -1,0 +1,52 @@
+/// `bench SUBJECT WORKLOAD key=value ...`, run by `run.py`.
+///
+/// To add a subject: write `<subject>_*.blood` with its actors, call the same functions of
+/// `host.blood` from them, and give it a line in [[run]].
+namespace bench
+
+priv fn run(mut r: Report, a: Args) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let subject = a.word(0)?
+    let workload = a.word(1)?
+    r.clock()
+    match subject {
+        "native" => match workload {
+            "lifecycle" => native_lifecycle(mut r, a)?
+            "memory" => native_memory(mut r, a)?
+            "ping" => native_ping(mut r, a)?
+            "ring" => native_ring(mut r, a)?
+            "large" => native_large(mut r, a)?
+            "crowd" => native_crowd(mut r, a)?
+            "recovery" => native_recovery(mut r, a)?
+            "churn" => native_churn(mut r, a)?
+            _ => fail BadArgs { what: "no workload $workload for $subject" }
+        }
+        "guest" => match workload {
+            "lifecycle" => guest_lifecycle(mut r, a)?
+            "memory" => guest_memory(mut r, a)?
+            "ping" => guest_ping(mut r, a)?
+            "ring" => guest_ring(mut r, a)?
+            "large" => guest_large(mut r, a)?
+            "churn" => guest_churn(mut r, a)?
+            _ => fail BadArgs { what: "no workload $workload for $subject" }
+        }
+        _ => fail BadArgs { what: "no subject $subject" }
+    }
+    // The driver reads the peak footprint here, while the process still exists.
+    r.mark("end")?
+    r.out.push_str("done\n")
+    r.flush()?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let r = Report.new()
+    try {
+        run(mut r, Args.new(std.os.args()))?
+        0
+    } catch {
+        BadArgs { what } => {
+            std.sys.Stdio.eprintln("bench: $what")
+            2
+        }
+        std.sys.IoError { .. } => 1
+    }
+}

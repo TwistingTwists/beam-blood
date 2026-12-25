@@ -1,0 +1,279 @@
+/// The host's half of each workload: what is spawned, sent, timed and reported.
+///
+/// All of it is generic over the engine. An engine takes part in a workload by supplying the
+/// processes and messages as closures, see `native_*.blood`. Nothing here knows how an actor is
+/// written, so a second engine is measured by the same code as the first.
+namespace bench
+
+/// Room for one message from every actor to the host.
+pub fn roomy() -> actor.Config { actor.Config { mailbox_capacity: 4_000_000 } }
+
+priv fn must<P>(move r: Result<actor.Pid, actor.SpawnError<P>>) -> actor.Pid {
+    match move r {
+        .Ok(pid) => pid
+        .Err(_) => { assert false
+            actor.Pid.from_raw(0) }
+    }
+}
+
+/// Spawns what `make` builds. An engine that loads code needs itself at hand to build a process.
+@inline
+priv fn start<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut rt: actor.Runtime<E, P, M, F>, i: u64, make: (mut E, u64) -> P) -> actor.Pid {
+    let process = make(mut rt.engine, i)
+    must(rt.spawn(move process))
+}
+
+/// Runs until every actor is suspended.
+priv fn settle_all<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut rt: actor.Runtime<E, P, M, F>) {
+    let end = rt.run(std.u64.MAX)
+    assert end == actor.Outcome.Idle
+}
+
+/// Workloads 1 and 3: creation and termination, first with empty tables and then with grown ones.
+pub fn lifecycle<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, idle: (mut E, u64) -> P, stop: () -> M) fails { BadArgs } {
+    let n = a.num("n")?
+    let pids: Vec<actor.Pid> = Vec.with_capacity<actor.Pid>(n)
+    for _ in 0..3u64 {
+        for i in 0..200u64 { pids.push(start(mut rt, i, idle)) }
+        settle_all(mut rt)
+        for pid in pids { assert rt.post(pid, stop()) }
+        settle_all(mut rt)
+        pids.clear()
+    }
+    for round in 0..2u64 {
+        let how = if round == 0 { "cold" } else { "warm" }
+        let t0 = std.perf.now_ns()
+        for i in 0..n { pids.push(start(mut rt, i, idle)) }
+        let t1 = std.perf.now_ns()
+        settle_all(mut rt)
+        let t2 = std.perf.now_ns()
+        r.value("spawn_$how", "ns", t1 - t0, n)
+        r.value("spawn_and_start_$how", "ns", t2 - t0, n)
+        r.check("live_$how", rt.live())
+        let t3 = std.perf.now_ns()
+        if round == 0 {
+            for pid in pids { assert rt.post(pid, stop()) }
+            settle_all(mut rt)
+        } else {
+            for pid in pids { assert rt.kill(pid) }
+        }
+        let t4 = std.perf.now_ns()
+        r.value(if round == 0 { "stop_by_message" } else { "kill" }, "ns", t4 - t3, n)
+        pids.clear()
+    }
+    r.check("live_after", rt.live())
+}
+
+/// Workload 2: footprint of idle actors. No address is kept, so the difference between the two marks
+/// is the actors and nothing of the harness's.
+pub fn memory<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, idle: (mut E, u64) -> P) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let n = a.num("n")?
+    let first = start(mut rt, 0, idle)
+    settle_all(mut rt)
+    assert rt.kill(first)
+    let own = rt.table_bytes()
+    r.mark("base")?
+    for i in 0..n { let _ = start(mut rt, i, idle) }
+    settle_all(mut rt)
+    r.mark("full")?
+    r.value("own_accounting", "B", rt.table_bytes() - own, n)
+    r.info("process_bytes", std.mem.size_of<P>())
+    r.check("live", rt.live())
+}
+
+/// Workloads 4 and 6: two actors pass one message back and forth. `go` starts a batch of `sends`
+/// messages. A batch is timed as a whole, because one message is shorter than a step of the clock.
+pub fn volley<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, idle: (mut E, u64) -> P, player: (mut E) -> P, go: (u64, actor.Pid) -> M, seen: P -> u64) fails { BadArgs } {
+    let sends = a.num("sends")?
+    let batches = a.num("batches")?
+    let one = start(mut rt, 0, { e, _ => player(mut e) })
+    let two = start(mut rt, 0, { e, _ => player(mut e) })
+    for i in 0..a.num("idle")? { let _ = start(mut rt, i, idle) }
+    settle_all(mut rt)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(batches)
+    let bytes: u64 = 0
+    let copies: u64 = 0
+    // The first tenth warms the caches and the pools and is not reported.
+    let warm = batches / 10 + 1
+    for b in 0..warm + batches {
+        // Building the message is the harness's work, so it stays outside the timed region.
+        let first = go(sends - 1, two)
+        let b0 = std.perf.heap_bytes()
+        let c0 = std.perf.buffer_copies()
+        let t0 = std.perf.now_ns()
+        assert rt.post(one, move first)
+        settle_all(mut rt)
+        let t1 = std.perf.now_ns()
+        if b >= warm {
+            samples.push(t1 - t0)
+            bytes += std.perf.heap_bytes() - b0
+            copies += std.perf.buffer_copies() - c0
+        }
+    }
+    r.dist("one_way_batch_mean", "ns", sends, samples)
+    r.value("heap_bytes_per_send", "B", bytes, sends * batches)
+    r.value("buffer_copies_per_send", "copies", copies, sends * batches)
+    r.info("message_inline_bytes", std.mem.size_of<M>())
+    let total: u64 = 0
+    if rt.peek(one) is .Some(p) { total += seen(p) }
+    if rt.peek(two) is .Some(p) { total += seen(p) }
+    r.check("seen", total)
+}
+
+/// The minimal standard generator. Its products stay below 2^47, which is a small integer on the BEAM
+/// too, so both sides do the same arithmetic without allocating.
+@inline
+pub fn minstd(x: u64) -> u64 { x * 48271 % 2_147_483_647 }
+
+/// The ring's order: ids as they were spawned, or sorted by a pseudo-random key.
+priv fn ring_order(n: u64, shuffled: bool) -> Vec<u64> {
+    let keyed: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    let x: u64 = 1
+    for i in 0..n {
+        x = minstd(x)
+        keyed.push((if shuffled { x } else { i }, i))
+    }
+    keyed.sort_by { p, q => if p.0 == q.0 { p.1.cmp(q.1) } else { p.0.cmp(q.0) } }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in keyed { order.push(k.1) }
+    order
+}
+
+/// Workload 5: every actor in a ring starts with one token and passes on what it gets. A token ends
+/// after `hops` hops at the host. Counts each send once: the host's, the ring's, and the one to the
+/// host.
+///
+/// Tokens are handed out against the direction of travel. An actor then always sends to one that has
+/// already had its turn. Handed out the other way, a token meets the next actor's own token before
+/// that actor runs, the two travel together from then on, and the ring turns into a few crowds whose
+/// size depends on `n` and `hops`. `turns_per_message` shows that this does not happen.
+pub fn ring<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, node: (mut E, u64) -> P, link: actor.Pid -> M, token: u64 -> M, done: (move M) -> u64) fails { BadArgs } {
+    let n = a.num("n")?
+    let hops = a.num("hops")?
+    let pids: Vec<actor.Pid> = Vec.with_capacity<actor.Pid>(n)
+    for i in 0..n { pids.push(start(mut rt, i, node)) }
+    let order = ring_order(n, a.num("shuffled")? == 1)
+    for k in 0..n { assert rt.post(pids[order[k]], link(pids[order[(k + 1) % n]])) }
+    settle_all(mut rt)
+    let total: u64 = 0
+    for round in 0..a.num("rounds")? + 1 {
+        // Round 0 is the warm-up: two hops, enough to grow the pools.
+        let h = if round == 0 { 2 } else { hops }
+        let turns = rt.counters().turns
+        let t0 = std.perf.now_ns()
+        for k in 0..n { assert rt.post(pids[order[n - 1 - k]], token(h)) }
+        settle_all(mut rt)
+        let ended: u64 = 0
+        while rt.receive() is .Some(e) {
+            if move e is .Message(m) {
+                total += done(move m)
+                ended += 1
+            }
+        }
+        let t1 = std.perf.now_ns()
+        assert ended == n
+        if round > 0 {
+            r.value("message", "ns", t1 - t0, n * (h + 2))
+            r.value("turns_per_message", "turns", rt.counters().turns - turns, n * (h + 1))
+        }
+    }
+    r.check("token_sum", total)
+}
+
+/// Runs in slices until the host is sent a message, for workloads where some actors never stop.
+/// `tick` runs between slices.
+priv fn run_until_told<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut rt: actor.Runtime<E, P, M, F>, slice: u64) -> M {
+    let origin = std.perf.now_ns()
+    loop {
+        if rt.receive() is .Some(e) {
+            if move e is .Message(m) { return move m }
+        }
+        // The runtime has no clock. Milliseconds since the start are what supervisors see.
+        rt.advance_clock((std.perf.now_ns() - origin) / 1_000_000)
+        let _ = rt.run(slice)
+    }
+}
+
+/// Workloads 7 and 8: `greedy` actors compute without end while `probe` exchanges messages with small
+/// actors and collects how long each took.
+pub fn crowd<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, metric: str, greedy: u64 -> P, small: u64 -> P, probe: Vec<actor.Pid> -> P, start: () -> M, samples: M -> Vec<u64>, work: P -> (u64, u64)) fails { BadArgs } {
+    let targets: Vec<actor.Pid> = []
+    for i in 0..a.num("small")? { targets.push(must(rt.spawn(small(i)))) }
+    let hogs: Vec<actor.Pid> = []
+    for i in 0..a.num("greedy")? { hogs.push(must(rt.spawn(greedy(i + 1)))) }
+    let prober = must(rt.spawn(probe(targets)))
+    // Lets the greedy ones reach their steady state first.
+    let _ = rt.run(a.num("warm")?)
+    let units = hogs_done(rt, hogs, work)
+    let t0 = std.perf.now_ns()
+    assert rt.post(prober, start())
+    let told = run_until_told(mut rt, a.num("slice")?)
+    let t1 = std.perf.now_ns()
+    let got = samples(told)
+    r.dist(metric, "ns", 1, got)
+    r.check("samples", got.len())
+    let more = hogs_done(rt, hogs, work) - units
+    // Below 20 ms the counts, which move a step at a time, are too coarse to divide by.
+    if more > 0 && t1 - t0 > 20_000_000 { r.value("greedy_iteration", "ns", t1 - t0, more) }
+    for i in 0..hogs.len() {
+        if rt.peek(hogs[i]) is .Some(p) {
+            let (count, x) = work(p)
+            r.lcg(i + 1, count, x)
+        }
+    }
+}
+
+priv fn hogs_done<E, P, M, F>(rt: actor.Runtime<E, P, M, F>, hogs: Vec<actor.Pid>, work: P -> (u64, u64)) -> u64 {
+    let units: u64 = 0
+    for h in hogs {
+        if rt.peek(h) is .Some(p) { units += work(p).0 }
+    }
+    units
+}
+
+/// Workload 9: a prober makes one child after another fail and times each replacement.
+pub fn recovery<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, prober: () -> P, supervisor: actor.Pid -> P, samples: M -> Vec<u64>) {
+    let watcher = must(rt.spawn(prober()))
+    let _ = must(rt.spawn(supervisor(watcher)))
+    let t0 = std.perf.now_ns()
+    let told = run_until_told(mut rt, 10_000)
+    let t1 = std.perf.now_ns()
+    let got = samples(told)
+    r.dist("recovery", "ns", 1, got)
+    r.value("restart_cycle", "ns", t1 - t0, got.len())
+    r.check("restarts", got.len())
+}
+
+/// Workload 10: `live` chains of actors, each actor starting its successor and ending. Between
+/// segments every chain is held by one waiting actor, so the population is the same at every mark.
+pub fn churn<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, link: (mut E, u64) -> P, go: u64 -> M, held: (move M) -> (actor.Pid, u64)) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let live = a.num("live")?
+    let generations = a.num("generations")?
+    for _ in 0..live { let _ = start(mut rt, 0, link) }
+    let born: u64 = 0
+    // Segment 0 is the warm-up. It grows every table to what the population needs.
+    for segment in 0..a.num("segments")? + 1 {
+        settle_all(mut rt)
+        let ends: Vec<actor.Pid> = Vec.with_capacity<actor.Pid>(live)
+        while rt.receive() is .Some(e) {
+            if move e is .Message(m) {
+                let (pid, count) = held(move m)
+                ends.push(pid)
+                born += count
+            }
+        }
+        assert ends.len() == live && rt.live() == live
+        r.mark("segment-$segment")?
+        let t0 = std.perf.now_ns()
+        for pid in ends { assert rt.post(pid, go(generations)) }
+        settle_all(mut rt)
+        let t1 = std.perf.now_ns()
+        if segment > 0 { r.value("spawn_and_finish", "ns", t1 - t0, live * generations) }
+    }
+    settle_all(mut rt)
+    while rt.receive() is .Some(e) {
+        if move e is .Message(m) { born += held(move m).1 }
+    }
+    r.check("born", born)
+    r.check("live", rt.live())
+}

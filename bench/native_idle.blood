@@ -1,0 +1,73 @@
+/// Native actors for workloads 1, 2 and 3 (idle actors) and 10 (chains of short lives).
+namespace bench
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Never { Never }
+
+/// An actor with a number for a state that waits for a message and ends when it gets one.
+pub struct Idle { priv sum: u64 }
+
+@derive(Copy)
+pub enum IdleMsg { Stop }
+
+impl actor.Message for IdleMsg { fn reclaim(move m: IdleMsg) {} }
+
+impl actor.Behavior<IdleMsg, Never> for Idle {
+    fn step(mut me: Self, move input: actor.Step<IdleMsg, Never>, mut cx: actor.Context<actor.Machine<Self>, IdleMsg, Never>) -> Result<actor.Next, Never> {
+        match input {
+            .Start | .Continue => .Ok(.Receive)
+            .Got(_) => { me.sum += 1
+                .Ok(.Stop) }
+        }
+    }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_lifecycle(mut r: Report, a: Args) fails { BadArgs } {
+    let rt = actor.Runtime.new<actor.Native<Idle>, actor.Machine<Idle>, IdleMsg, Never>(actor.Native<Idle> {}, roomy())
+    lifecycle(mut r, mut rt, a, { _, i => actor.Machine.new(Idle { sum: i }) }, { => IdleMsg.Stop })?
+}
+
+pub fn native_memory(mut r: Report, a: Args) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let rt = actor.Runtime.new<actor.Native<Idle>, actor.Machine<Idle>, IdleMsg, Never>(actor.Native<Idle> {}, roomy())
+    memory(mut r, mut rt, a, { _, i => actor.Machine.new(Idle { sum: i }) })?
+}
+
+/// One link of a chain. It starts its successor and ends, or waits if it is the last.
+pub struct Link { priv left: u64, priv count: u64 }
+
+@derive(Copy)
+pub enum LinkMsg {
+    /// Start a chain of this many further actors.
+    Go(u64),
+    /// To the host: a chain has ended at `pid` after `count` births.
+    Held { pid: actor.Pid, count: u64 },
+}
+
+impl actor.Message for LinkMsg { fn reclaim(move m: LinkMsg) {} }
+
+priv fn Link.on(mut me: Link, input: actor.Step<LinkMsg, Never>, mut cx: actor.Context<actor.Machine<Link>, LinkMsg, Never>) -> actor.Next {
+    if input is .Got(.Message(.Go(n))) {
+        me.left = n
+        me.count = 0
+    }
+    if me.left == 0 {
+        assert cx.post(cx.host(), .Held { pid: cx.self_pid(), count: me.count })
+        return .Receive
+    }
+    match cx.spawn(actor.Machine.new(Link { left: me.left - 1, count: me.count + 1 })) {
+        .Ok(_) => .Stop
+        .Err(_) => { assert false
+            .Stop }
+    }
+}
+
+impl actor.Behavior<LinkMsg, Never> for Link {
+    fn step(mut me: Self, move input: actor.Step<LinkMsg, Never>, mut cx: actor.Context<actor.Machine<Self>, LinkMsg, Never>) -> Result<actor.Next, Never> { .Ok(Link.on(mut me, input, mut cx)) }
+    fn finish(move me: Self) {}
+}
+
+pub fn native_churn(mut r: Report, a: Args) needs { std.sys.Stdio } fails { BadArgs, std.sys.IoError } {
+    let rt = actor.Runtime.new<actor.Native<Link>, actor.Machine<Link>, LinkMsg, Never>(actor.Native<Link> {}, roomy())
+    churn(mut r, mut rt, a, { _, n => actor.Machine.new(Link { left: n, count: 0 }) }, { n => LinkMsg.Go(n) }) { move m => if m is .Held { pid, count } { (pid, count) } else { (actor.Pid.from_raw(0), 0) } }?
+}
