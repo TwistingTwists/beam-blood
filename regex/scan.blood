@@ -1,0 +1,1072 @@
+/// Reads a pattern from left to right and makes a list of items from it.
+///
+/// All mistakes in the way a pattern is written are found here, in the order in which they are met.
+/// Where a message points to is not always where one would look for it. It is where PCRE2 stops
+/// reading, and `re:compile/2` hands that on, so each `fail` below goes with a place on purpose.
+namespace regex
+
+/// What a group that is still open will put back when it closes.
+@derive(Copy)
+priv struct Nest {
+    depth: u32,
+    flags: u32,
+    /// For `(?|`: the number of groups before it, and the most that any alternative came to.
+    reset: bool = false,
+    before: u32 = 0,
+    most: u32 = 0,
+    /// The assertion of a condition, which cannot be repeated.
+    condition: bool = false,
+    /// `(*asr:` stands for two groups.
+    double: bool = false,
+}
+
+pub struct Scanner {
+    priv flags: u32,
+    priv newline: Newline,
+    priv at: u64,
+    priv items: Vec<Item> = [],
+    /// The number of capturing groups so far, which `(?|` can set back.
+    priv groups: u32 = 0,
+    priv names: Vec<Named> = [],
+    priv nests: Vec<Nest> = [],
+    priv depth: u32 = 0,
+    /// Where each of the numbers below ten is referred to first. That is what a message about it says.
+    priv first_reference: [u32; 10] = [0; 10],
+    priv behind: bool = false,
+    /// `(?|` was used, so that a number can stand for more than one group.
+    priv shared: bool = false,
+    /// The next group has to be the assertion of a condition: 2 right behind `(?(`, 1 after a callout.
+    priv expect: i32 = 0,
+    /// The last item can be repeated.
+    priv repeatable: bool = false,
+    /// The last item is a repeat that `?` or `+` can still change.
+    priv repeated: bool = false,
+    /// Between `\Q` and `\E`.
+    priv quoted: bool = false,
+}
+
+/// An escape sequence: a character if `letter` is 0, the number of a group if it is `REFERENCE`, and
+/// otherwise the letter itself.
+@derive(Copy)
+priv struct Escaped { letter: u8, c: u32 }
+priv const REFERENCE: u8 = 1
+
+/// What `{` turns out to be.
+priv enum Braces { Text, Counts { min: u32, max: u32, end: u64 }, Wrong { code: u32, at: u64 } }
+
+fn Scanner.stop(s: Scanner, code: u32) -> Stop { Stop { code, at: s.at } }
+
+fn Scanner.utf(s: Scanner) -> bool { s.flags & UTF != 0 }
+
+fn Scanner.push(mut s: Scanner, tag: Tag) { s.items.push(Item { tag }) }
+
+/// The byte at the place reached, or 0 at the end. No byte that is asked for is 0.
+fn Scanner.peek(s: Scanner, p: [u8]) -> u8 { if s.at < p.len() { p[s.at] } else { 0 } }
+
+/// Skips one byte and what is left of its character. This may end one behind the end.
+fn Scanner.skip_forward(mut s: Scanner, p: [u8]) {
+    s.at += 1
+    if s.utf() { while s.at < p.len() && p[s.at] & 0xc0 == 0x80 { s.at += 1 } }
+}
+
+priv fn skip_blanks(p: [u8], at: u64) -> u64 {
+    let i = at
+    while i < p.len() && is_blank(p[i]) { i += 1 }
+    i
+}
+
+priv fn starts(p: [u8], at: u64, text: [u8]) -> bool { at <= p.len() && p.len() - at >= text.len() && p[at..at + text.len()] == text }
+
+/// A number of a group at `at`, which moves behind it. With `base` it may have a sign, and then counts
+/// from the groups there are. `.None` leaves `at` alone.
+priv fn read_number(p: [u8], mut at: u64, base: Option<u32>, max: u32, code: u32) -> Option<u32> fails { Stop } {
+    let i = at
+    let sign: u8 = 0
+    let limit = max
+    if base is .Some(b) && i < p.len() && (p[i] == '+' || p[i] == '-') {
+        sign = p[i]
+        i += 1
+        if sign == '+' { limit = max - std.num.min(b, max) }
+    }
+    if i >= p.len() || !is_digit(p[i].to_u32()) { return .None }
+    let n: u32 = 0
+    let over = false
+    while i < p.len() && is_digit(p[i].to_u32()) {
+        if !over {
+            n = n * 10 + (p[i] - '0').to_u32()
+            over = n > limit
+        }
+        i += 1
+    }
+    at = i
+    if over { fail Stop { code, at: i } }
+    if sign == 0 { return .Some(n) }
+    if n == 0 { fail Stop { code: 26, at: i } }
+    let b = base ?? 0
+    if sign == '+' { return .Some(n + b) }
+    if n > b { fail Stop { code: 15, at: i } }
+    .Some(b + 1 - n)
+}
+
+/// The counts of a repeat, with `at` behind the brace. Anything that has not quite the form of one is text.
+priv fn read_counts(p: [u8], at: u64) -> Braces {
+    let i = skip_blanks(p, at)
+    let j = i
+    while j < p.len() && is_digit(p[j].to_u32()) { j += 1 }
+    let least = j > i
+    j = skip_blanks(p, j)
+    if j >= p.len() { return .Text }
+    let exact = p[j] == '}'
+    if exact && !least { return .Text }
+    let second = j
+    if !exact {
+        if p[j] != ',' { return .Text }
+        second = skip_blanks(p, j + 1)
+        j = second
+        while j < p.len() && is_digit(p[j].to_u32()) { j += 1 }
+        if j == second && !least { return .Text }
+        j = skip_blanks(p, j)
+        if j >= p.len() || p[j] != '}' { return .Text }
+    }
+    let end = j + 1
+    try {
+        let min = read_number(p, mut i, .None, MAX_REPEAT, 5)? ?? 0
+        if exact { return .Counts { min, max: min, end } }
+        let max = read_number(p, mut second, .None, MAX_REPEAT, 5)? ?? ENDLESS
+        if max < min { return .Wrong { code: 4, at: second } }
+        .Counts { min, max, end }
+    } catch { Stop { code, at } => .Wrong { code, at } }
+}
+
+/// Reads digits for a character up to a closing brace. `shift` is 4 for hexadecimal ones and 3 for octal ones.
+fn Scanner.braced(mut s: Scanner, p: [u8], shift: u32, ending: u32) -> u32 fails { Stop } {
+    if s.at >= p.len() || p[s.at] == '}' { fail s.stop(78) }
+    let top: u32 = if s.utf() { TOP } else { 255 }
+    let c: u32 = 0
+    let over = false
+    while s.at < p.len() && hex(p[s.at]) < 1 << shift {
+        c = c << shift | hex(p[s.at])
+        s.at += 1
+        if c > top {
+            over = true
+            break
+        }
+    }
+    s.at = skip_blanks(p, s.at)
+    if over {
+        while s.at < p.len() && hex(p[s.at]) < 1 << shift { s.at += 1 }
+        fail s.stop(34)
+    }
+    if s.utf() && c >= 0xd800 && c <= 0xdfff { fail s.stop(73) }
+    if s.at < p.len() && p[s.at] == '}' {
+        s.at += 1
+        return c
+    }
+    s.skip_forward(p)
+    fail s.stop(ending)
+}
+
+/// An escape sequence, from behind the backslash.
+fn Scanner.escape(mut s: Scanner, p: [u8], class: bool) -> Escaped fails { Stop } {
+    if s.at >= p.len() { fail s.stop(1) }
+    let d = decode_as(p, s.at, s.utf())
+    s.at += d.len
+    let c = d.c
+    let plain = Escaped { letter: 0, c }
+    if c < '0' || c > 'z' { return plain }
+    match c {
+        'a' => Escaped { letter: 0, c: 7 },
+        'e' => Escaped { letter: 0, c: 27 },
+        'f' => Escaped { letter: 0, c: 12 },
+        'n' => Escaped { letter: 0, c: 10 },
+        'r' => Escaped { letter: 0, c: 13 },
+        't' => Escaped { letter: 0, c: 9 },
+        'A' | 'B' | 'C' | 'D' | 'E' | 'G' | 'H' | 'K' | 'P' | 'Q' | 'R' | 'S' | 'V' | 'W' | 'X' | 'Z' | 'b' | 'd' | 'h' | 'k' | 'p'
+            | 's' | 'v' | 'w' | 'z' => Escaped { letter: c.to_u8(), c },
+        'N' => s.escape_n(p, class)?,
+        'F' | 'L' | 'U' | 'l' | 'u' => { fail s.stop(37) }
+        'g' => if class { plain } else { s.escape_g(p)? },
+        '0' => s.octal(p, 0)?,
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => s.escape_digit(p, c, class)?,
+        'o' => {
+            if s.peek(p) != '{' { fail s.stop(55) }
+            s.at = skip_blanks(p, s.at + 1)
+            Escaped { letter: 0, c: s.braced(p, 3, 64)? }
+        }
+        'x' => {
+            if s.peek(p) == '{' {
+                s.at = skip_blanks(p, s.at + 1)
+                return Escaped { letter: 0, c: s.braced(p, 4, 67)? }
+            }
+            let v = hex(s.peek(p))
+            if v > 15 { fail s.stop(78) }
+            s.at += 1
+            let w = hex(s.peek(p))
+            if w > 15 { return Escaped { letter: 0, c: v } }
+            s.at += 1
+            Escaped { letter: 0, c: v << 4 | w }
+        }
+        'c' => {
+            if s.at >= p.len() { fail s.stop(2) }
+            let k = p[s.at]
+            if k < 32 || k > 126 {
+                s.skip_forward(p)
+                fail s.stop(68)
+            }
+            s.at += 1
+            Escaped { letter: 0, c: (if is_lower(k.to_u32()) { k - 32 } else { k } ^ 0x40).to_u32() }
+        }
+        _ => if is_upper(c) || is_lower(c) { fail s.stop(3) } else { plain },
+    }
+}
+
+/// `\N` is any character but a newline, unless braces with something else than counts follow.
+fn Scanner.escape_n(mut s: Scanner, p: [u8], class: bool) -> Escaped fails { Stop } {
+    let any = Escaped { letter: 'N', c: 'N' }
+    if s.peek(p) != '{' { return any }
+    let i = skip_blanks(p, s.at + 1)
+    if starts(p, i, b"U+") {
+        s.at = i + 2
+        if s.utf() { return Escaped { letter: 0, c: s.braced(p, 4, 67)? } }
+        while s.at < p.len() && hex(p[s.at]) < 16 { s.at += 1 }
+        s.at = skip_blanks(p, s.at)
+        if s.peek(p) == '}' { s.at += 1 }
+        fail s.stop(93)
+    }
+    if !class {
+        match read_counts(p, s.at + 1) {
+            .Counts { .. } => { return any }
+            .Wrong { code, .. } => { fail s.stop(code) }
+            .Text => {}
+        }
+    }
+    s.at += 1
+    fail s.stop(37)
+}
+
+/// `\g` with a number refers to a group. With angle brackets or quotes it calls one, and with a name in
+/// braces it is the same as `\k`.
+fn Scanner.escape_g(mut s: Scanner, p: [u8]) -> Escaped fails { Stop } {
+    let next = s.peek(p)
+    if s.at >= p.len() { fail s.stop(57) }
+    if next == '<' || next == '\'' { return Escaped { letter: 'g', c: 'g' } }
+    let n: u32 = 0
+    if next == '{' {
+        let i = skip_blanks(p, s.at + 1)
+        // A message about the number points to the brace, not behind the number.
+        let found = try { read_number(p, mut i, .Some(s.groups), MAX_GROUP, 61)? } catch { Stop { code, .. } => { fail s.stop(code) } }
+        let .Some(number) = found else { return Escaped { letter: 'k', c: 'k' } }
+        n = number
+        s.at = skip_blanks(p, i)
+        if s.peek(p) != '}' { fail s.stop(119) }
+        s.at += 1
+    } else {
+        let at = s.at
+        let .Some(number) = read_number(p, mut at, .Some(s.groups), MAX_GROUP, 61)? else { fail s.stop(57) }
+        n = number
+        s.at = at
+    }
+    if n == 0 { fail s.stop(15) }
+    Escaped { letter: REFERENCE, c: n }
+}
+
+/// A digit other than 0 refers to a group, unless it is a number of two digits or more for which there
+/// is no group yet. Then it is a character in octal.
+fn Scanner.escape_digit(mut s: Scanner, p: [u8], c: u32, class: bool) -> Escaped fails { Stop } {
+    if !class {
+        let at = s.at - 1
+        let n = try { read_number(p, mut at, .None, MAX_GROUP, 61)? ?? 0 } catch { Stop { .. } => { MAX_GROUP + 1 } }
+        if n < 10 || c >= '8' || n <= s.groups {
+            s.at = at
+            if n > MAX_GROUP { fail s.stop(61) }
+            return Escaped { letter: REFERENCE, c: n }
+        }
+    }
+    if c >= '8' { return Escaped { letter: 0, c } }
+    s.octal(p, c - '0')?
+}
+
+fn Scanner.octal(mut s: Scanner, p: [u8], first: u32) -> Escaped fails { Stop } {
+    let c = first
+    for _ in 0..2 {
+        let next = s.peek(p)
+        if next < '0' || next > '7' { break }
+        c = c * 8 + (next - '0').to_u32()
+        s.at += 1
+    }
+    if c > 255 && !s.utf() { fail s.stop(51) }
+    Escaped { letter: 0, c }
+}
+
+/// The property behind `\p` or `\P`, as an item.
+fn Scanner.property(mut s: Scanner, p: [u8], negated: bool) -> Item fails { Stop } {
+    if s.at >= p.len() { fail s.stop(46) }
+    let d = decode_as(p, s.at, s.utf())
+    s.at += d.len
+    let name: Vec<u8> = []
+    let caret = false
+    let colon: Option<u64> = .None
+    if d.c == '{' {
+        if s.at >= p.len() { fail s.stop(46) }
+        loop {
+            // More than any name has, so it is not worth telling apart.
+            if name.len() == 49 { fail s.stop(46) }
+            if s.at >= p.len() { fail s.stop(46) }
+            let d = decode_as(p, s.at, s.utf())
+            let c = d.c
+            s.at += d.len
+            if c == '_' || c == '-' || is_space(c) { continue }
+            if name.len() == 0 && !caret && c == '^' {
+                caret = true
+                continue
+            }
+            if c == '}' { break }
+            if c < '&' || c > 'z' { fail s.stop(46) }
+            if (c == ':' || c == '=') && colon is .None { colon = .Some(name.len()) }
+            name.push(if is_upper(c) { c + 32 } else { c }.to_u8())
+        }
+    } else if is_upper(d.c) || is_lower(d.c) { name.push(d.c.to_u8() | 0x20) } else { fail s.stop(46) }
+    let only: Option<u8> = .None
+    if colon is .Some(i) {
+        let value = name.view_of()[i + 1..].to_vec()
+        let before = name.view_of()[..i]
+        if before == b"bidiclass" || before == b"bc" {
+            let whole: Vec<u8> = b"bidi"
+            for c in value { whole.push(c) }
+            value = move whole
+        } else if before == b"script" || before == b"sc" { only = .Some(ASK_SCRIPT) } else if before == b"scriptextensions" || before == b"scx" {
+            only = .Some(ASK_EXTENSIONS)
+        } else { fail s.stop(47) }
+        name = move value
+    }
+    let .Some((kind, value)) = find_property(name) else { fail s.stop(47) }
+    if only is .Some(k) {
+        if kind != ASK_EXTENSIONS { fail s.stop(47) }
+        kind = k
+    }
+    Item { tag: .Prop, flag: negated != caret, a: kind.to_u32(), b: value.to_u32() }
+}
+
+/// `\d`, `\s`, `\w` and their opposites ask for properties of Unicode if the options say so.
+fn Scanner.kind_of(s: Scanner, letter: u8) -> Item {
+    let low = letter | 0x20
+    let ascii = if low == 'd' { ASCII_D } else if low == 's' { ASCII_S } else { ASCII_W }
+    if s.flags & UCP == 0 || s.flags & ascii != 0 { return Item { tag: .Escape, a: letter.to_u32() } }
+    let flag = letter != low
+    if low == 'd' { return Item { tag: .Prop, flag, a: ASK_CATEGORY.to_u32(), b: ND.to_u32() } }
+    Item { tag: .Prop, flag, a: if low == 's' { ASK_SPACE } else { ASK_WORD }.to_u32() }
+}
+
+@derive(Copy)
+priv struct Name { start: u64, len: u64 }
+
+/// A name, from the character before it, up to `ending` if that is not 0. The names of verbs, for which
+/// `group` is false, are ASCII and have no ending.
+fn Scanner.name(mut s: Scanner, p: [u8], ending: u8, group: bool) -> Name fails { Stop } {
+    s.at += 1
+    let braced = ending == '}'
+    if braced { s.at = skip_blanks(p, s.at) }
+    if s.at >= p.len() { fail s.stop(if group { 62 } else { 60 }) }
+    let start = s.at
+    if s.utf() && group {
+        let d = decode(p, s.at)
+        if category(d.c) == ND {
+            s.at += d.len
+            fail s.stop(44)
+        }
+        while s.at < p.len() {
+            let d = decode(p, s.at)
+            let which = category(d.c)
+            if which != ND && GROUP_OF[which.to_u64()] != GROUP_L && d.c != '_' { break }
+            s.at += d.len
+        }
+    } else {
+        if group && is_digit(p[s.at].to_u32()) {
+            s.at += 1
+            fail s.stop(44)
+        }
+        while s.at < p.len() && is_word(p[s.at].to_u32()) { s.at += 1 }
+    }
+    let name = Name { start, len: s.at - start }
+    if name.len > MAX_NAME { fail s.stop(48) }
+    if group {
+        if name.len == 0 { fail s.stop(62) }
+        if braced { s.at = skip_blanks(p, s.at) }
+        if ending != 0 {
+            if s.peek(p) != ending || s.at >= p.len() { fail s.stop(42) }
+            s.at += 1
+        }
+    }
+    name
+}
+
+/// A list of groups in parentheses.
+fn Scanner.group_list(mut s: Scanner, p: [u8]) fails { Stop } {
+    if s.at >= p.len() || p[s.at] != '(' { fail s.stop(118) }
+    loop {
+        s.at += 1
+        let start = s.at
+        if s.at >= p.len() { fail s.stop(117) }
+        let i = s.at
+        if read_number(p, mut i, .Some(s.groups), MAX_GROUP, 61)? is .Some(n) {
+            s.at = i
+            if n == 0 { fail s.stop(15) }
+            s.items.push(Item { tag: .ListNumber, a: n, at: start.to_u32() })
+        } else {
+            let ending: u8 = if p[s.at] == '<' { '>' } else if p[s.at] == '\'' { '\'' } else { fail s.stop(117) }
+            let name = s.name(p, ending, true)?
+            s.items.push(Item { tag: .ListName, a: name.len.to_u32(), at: name.start.to_u32() })
+        }
+        if s.at >= p.len() { fail s.stop(14) }
+        if p[s.at] == ')' { break }
+        if p[s.at] != ',' { fail s.stop(24) }
+    }
+    s.at += 1
+}
+
+/// Remembers the options for the end of a group.
+fn Scanner.nest(mut s: Scanner) fails { Stop } {
+    if s.nests.len() >= MAX_NESTS { fail s.stop(84) }
+    s.nests.push(Nest { depth: s.depth, flags: s.flags })
+}
+
+/// Reads the whole pattern, from behind the options at its start.
+fn Scanner.run(mut s: Scanner, p: [u8]) fails { Stop } {
+    let utf = s.utf()
+    while s.at < p.len() {
+        if s.depth > MAX_DEPTH { fail s.stop(19) }
+        let d = decode_as(p, s.at, utf)
+        let c = d.c
+        s.at += d.len
+        let next = s.peek(p)
+        if s.quoted {
+            if c == '\\' && next == 'E' {
+                s.quoted = false
+                s.at += 1
+            } else {
+                s.items.push(Item { tag: .Char, a: c })
+                s.repeatable = true
+                s.repeated = false
+            }
+            continue
+        }
+        if c == '\\' && (next == 'Q' || next == 'E') {
+            if s.expect > 0 && next == 'Q' && !starts(p, s.at, b"Q\\E") {
+                s.at -= 1
+                fail s.stop(28)
+            }
+            s.quoted = next == 'Q'
+            s.at += 1
+            continue
+        }
+        if s.flags & EXTENDED != 0 {
+            if is_space(c) || c == 0x85 || c | 1 == 0x200f || c | 1 == 0x2029 { continue }
+            if c == '#' {
+                s.skip_line(p)
+                continue
+            }
+        }
+        if c == '(' && starts(p, s.at, b"?#") {
+            s.at = p.find_byte(s.at + 1, p.len(), ')')
+            if s.at >= p.len() { fail s.stop(18) }
+            s.at += 1
+            continue
+        }
+        if s.expect > 0 { s.check_condition(p, c, d.len)? }
+        let expected = s.expect
+        s.expect = 0
+        let repeatable = s.repeatable
+        s.repeatable = false
+        let repeated = s.repeated
+        s.repeated = false
+        if repeated && (c == '?' || c == '+') {
+            s.items[s.items.len() - 1].how = if c == '?' { .Lazy } else { .Possessive }
+            continue
+        }
+        match c {
+            '\\' => s.backslash(p)?,
+            '^' => s.push(.Caret),
+            '$' => s.push(.Dollar),
+            '.' => {
+                s.push(.Dot)
+                s.repeatable = true
+            }
+            '*' => s.repeat(0, ENDLESS, repeatable)?,
+            '+' => s.repeat(1, ENDLESS, repeatable)?,
+            '?' => s.repeat(0, 1, repeatable)?,
+            '{' => match read_counts(p, s.at) {
+                .Text => s.literal(c),
+                .Wrong { code, at } => { fail Stop { code, at } }
+                .Counts { min, max, end } => {
+                    s.at = end
+                    s.repeat(min, max, repeatable)?
+                }
+            },
+            '[' => s.bracket(p)?,
+            '(' => s.open(p, expected)?,
+            '|' => {
+                if s.nests.len() > 0 {
+                    let i = s.nests.len() - 1
+                    let n = s.nests[i]
+                    if n.reset && n.depth == s.depth {
+                        s.nests[i].most = std.num.max(n.most, s.groups)
+                        s.groups = n.before
+                    }
+                }
+                s.push(.Alt)
+            }
+            ')' => s.close()?,
+            _ => s.literal(c),
+        }
+    }
+    if s.depth > 0 { fail s.stop(14) }
+    s.push(.End)
+}
+
+fn Scanner.literal(mut s: Scanner, c: u32) {
+    s.items.push(Item { tag: .Char, a: c })
+    s.repeatable = true
+}
+
+/// A comment ends with a newline, whatever that is.
+fn Scanner.skip_line(mut s: Scanner, p: [u8]) {
+    while s.at < p.len() {
+        let n = newline_at(p, s.at, p.len(), s.newline, s.utf())
+        if n > 0 {
+            s.at += n
+            return
+        }
+        s.skip_forward(p)
+    }
+}
+
+fn Scanner.repeat(mut s: Scanner, min: u32, max: u32, repeatable: bool) fails { Stop } {
+    if !repeatable { fail s.stop(9) }
+    let last = s.items.len() - 1
+    if s.items[last].tag is .Accept {
+        // There is no way to repeat this one, so a group is made of it. A name before it goes in as well.
+        let start = if last > 0 && s.items[last - 1].tag is .Mark && s.items[last].flag { last - 1 } else { last }
+        let own = s.items[start..].to_vec()
+        s.items.truncate(start)
+        s.push(.NoCapture)
+        for i in own { s.items.push(i) }
+        s.push(.Close)
+    }
+    s.items.push(Item { tag: .Repeat, a: min, b: max })
+    s.repeated = true
+}
+
+/// Behind `(?(` there has to be an assertion.
+fn Scanner.check_condition(mut s: Scanner, p: [u8], c: u32, len: u64) fails { Stop } {
+    let good = c == '(' && p.len() - s.at >= 3 && match p[s.at] {
+        '*' => is_lower(p[s.at + 1].to_u32()),
+        '?' => match p[s.at + 1] {
+            'C' => s.expect == 2,
+            '=' | '!' => true,
+            '<' => p[s.at + 2] == '=' || p[s.at + 2] == '!',
+            _ => false,
+        },
+        _ => false,
+    }
+    if good { return }
+    if s.expect != 2 { s.at -= len }
+    fail s.stop(28)
+}
+
+fn Scanner.backslash(mut s: Scanner, p: [u8]) fails { Stop } {
+    let e = s.escape(p, false)?
+    match e.letter {
+        0 => s.literal(e.c),
+        REFERENCE => {
+            if e.c < 10 && s.first_reference[e.c.to_u64()] == 0 { s.first_reference[e.c.to_u64()] = s.at.to_u32() }
+            s.items.push(Item { tag: .Backref, a: e.c, at: s.at.to_u32() })
+            s.repeatable = true
+        }
+        'C' | 'X' | 'H' | 'h' | 'N' | 'R' | 'V' | 'v' => {
+            s.items.push(Item { tag: .Escape, a: e.c })
+            s.repeatable = true
+        }
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            s.items.push(s.kind_of(e.letter))
+            s.repeatable = true
+        }
+        'p' | 'P' => {
+            s.items.push(s.property(p, e.letter == 'P')?)
+            s.repeatable = true
+        }
+        'g' | 'k' => {
+            let next = s.peek(p)
+            if next != '{' && next != '<' && next != '\'' { fail s.stop(if e.letter == 'g' { 57 } else { 69 }) }
+            let ending: u8 = if next == '<' { '>' } else if next == '{' { '}' } else { next }
+            let call = e.letter == 'g' && next != '{'
+            if call {
+                let i = s.at + 1
+                let found = try { read_number(p, mut i, .Some(s.groups), MAX_GROUP, 61)? } catch { Stop { code, .. } => { fail s.stop(code) } }
+                if found is .Some(n) {
+                    s.at = i
+                    if s.peek(p) != ending { fail s.stop(119) }
+                    s.at += 1
+                    s.items.push(Item { tag: .Recurse, a: n, at: s.at.to_u32() })
+                    s.repeatable = true
+                    return
+                }
+            }
+            let name = s.name(p, ending, true)?
+            s.items.push(Item { tag: if call { .RecurseName } else { .BackrefName }, a: name.len.to_u32(), at: name.start.to_u32() })
+            s.repeatable = true
+        }
+        _ => s.items.push(Item { tag: .Escape, a: e.c }),
+    }
+}
+
+/// What is behind an opening parenthesis.
+fn Scanner.open(mut s: Scanner, p: [u8], expected: i32) fails { Stop } {
+    if s.at >= p.len() { fail s.stop(14) }
+    if p[s.at] == '*' {
+        // Alone it is no group at all, and then the star has nothing to repeat.
+        if p.len() - s.at <= 1 || p[s.at + 1] == ')' { return }
+        return if is_lower(p[s.at + 1].to_u32()) { s.named_group(p, expected)? } else { s.verb(p)? }
+    }
+    if p[s.at] != '?' {
+        s.depth += 1
+        return if s.flags & NO_CAPTURE == 0 { s.capture()? } else { s.push(.NoCapture) }
+    }
+    s.at += 1
+    if s.at >= p.len() { fail s.stop(14) }
+    match p[s.at] {
+        'P' => {
+            s.at += 1
+            if s.at >= p.len() { fail s.stop(14) }
+            match p[s.at] {
+                '<' => s.define(p, '>')?,
+                '>' => s.call_name(p)?,
+                '=' => {
+                    let name = s.name(p, ')', true)?
+                    s.items.push(Item { tag: .BackrefName, a: name.len.to_u32(), at: name.start.to_u32() })
+                    s.repeatable = true
+                }
+                _ => {
+                    s.skip_forward(p)
+                    fail s.stop(41)
+                }
+            }
+        }
+        'R' => {
+            s.at += 1
+            if s.peek(p) != ')' && s.peek(p) != '(' { fail s.stop(58) }
+            s.call(p, 0)?
+        }
+        '+' => {
+            if s.at + 1 >= p.len() {
+                s.at += 1
+                fail s.stop(14)
+            }
+            if !is_digit(p[s.at + 1].to_u32()) {
+                s.at += 1
+                s.skip_forward(p)
+                fail s.stop(29)
+            }
+            s.call_number(p)?
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => s.call_number(p)?,
+        '&' => s.call_name(p)?,
+        'C' => s.callout(p, expected)?,
+        '(' => s.condition(p)?,
+        '>' => s.simple_group(.Atomic),
+        '=' => s.assertion(.Ahead, expected)?,
+        '*' => s.assertion(.AheadLoose, expected)?,
+        '!' => s.assertion(.AheadNot, expected)?,
+        '<' => {
+            let kind: Tag = if p.len() - s.at <= 1 { .End } else {
+                match p[s.at + 1] { '=' => .Behind, '!' => .BehindNot, '*' => .BehindLoose, _ => .End }
+            }
+            if kind is .End { return s.define(p, '>')? }
+            s.look_behind(kind, expected)?
+        }
+        '\'' => s.define(p, '\'')?,
+        '[' => {
+            s.at += 1
+            s.class(p, .Perl)?
+        }
+        _ => {
+            if p[s.at] == '-' && p.len() - s.at > 1 && is_digit(p[s.at + 1].to_u32()) { return s.call_number(p)? }
+            s.options(p)?
+        }
+    }
+}
+
+fn Scanner.simple_group(mut s: Scanner, tag: Tag) {
+    s.push(tag)
+    s.depth += 1
+    s.at += 1
+}
+
+fn Scanner.assertion(mut s: Scanner, tag: Tag, expected: i32) fails { Stop } {
+    s.push(tag)
+    s.at += 1
+    s.depth += 1
+    s.after_assertion(expected)?
+}
+
+/// From the `<` or, for one that is spelled out, from the character before the colon.
+fn Scanner.look_behind(mut s: Scanner, tag: Tag, expected: i32) fails { Stop } {
+    s.behind = true
+    s.items.push(Item { tag, at: (s.at - 2).to_u32() })
+    s.at += 2
+    s.depth += 1
+    s.after_assertion(expected)?
+}
+
+/// The assertion of a condition is remembered, because it cannot be repeated.
+fn Scanner.after_assertion(mut s: Scanner, expected: i32) fails { Stop } {
+    if expected <= 0 { return }
+    s.nest()?
+    s.nests[s.nests.len() - 1].condition = true
+}
+
+fn Scanner.capture(mut s: Scanner) fails { Stop } {
+    if s.groups >= MAX_GROUP { fail s.stop(97) }
+    s.groups += 1
+    s.items.push(Item { tag: .Capture, a: s.groups })
+}
+
+priv const GROUP_NAMES: [(str, Tag); 14] = [
+    ("pla", .Ahead), ("positive_lookahead", .Ahead), ("nla", .AheadNot), ("negative_lookahead", .AheadNot),
+    ("napla", .AheadLoose), ("non_atomic_positive_lookahead", .AheadLoose), ("plb", .Behind), ("positive_lookbehind", .Behind),
+    ("nlb", .BehindNot), ("negative_lookbehind", .BehindNot), ("naplb", .BehindLoose), ("non_atomic_positive_lookbehind", .BehindLoose),
+    ("scs", .Scan), ("scan_substring", .Scan),
+]
+
+/// A group with a name for what it does, `(*pla:` and the like.
+fn Scanner.named_group(mut s: Scanner, p: [u8], expected: i32) fails { Stop } {
+    let name = s.name(p, 0, false)?
+    if s.at >= p.len() { fail s.stop(14) }
+    if p[s.at] != ':' {
+        s.skip_forward(p)
+        fail s.stop(95)
+    }
+    let text = p[name.start..name.start + name.len]
+    let tag: Tag = .End
+    for (known, t) in GROUP_NAMES { if std.bytes.cmp(text, known) is .Equal { tag = t } }
+    let run = text == b"sr" || text == b"script_run"
+    let atomic_run = text == b"asr" || text == b"atomic_script_run"
+    let atomic = text == b"atomic"
+    if tag is .End && !run && !atomic_run && !atomic { fail s.stop(95) }
+    if expected > 0 && !(tag is .Ahead | .AheadNot | .Behind | .BehindNot) { fail s.stop(28) }
+    if atomic { return s.simple_group(.Atomic) }
+    if run || atomic_run {
+        s.push(.ScriptRun)
+        s.depth += 1
+        s.at += 1
+        if atomic_run {
+            s.push(.Atomic)
+            s.nest()?
+            s.nests[s.nests.len() - 1].double = true
+        }
+        return
+    }
+    if tag is .Scan {
+        s.at += 1
+        s.push(.Scan)
+        s.group_list(p)?
+        s.depth += 1
+        return s.after_assertion(expected)?
+    }
+    if tag is .Behind | .BehindNot | .BehindLoose {
+        s.at -= 1
+        return s.look_behind(tag, expected)?
+    }
+    s.assertion(tag, expected)?
+}
+
+fn Scanner.verb(mut s: Scanner, p: [u8]) fails { Stop } {
+    let name = s.name(p, 0, false)?
+    if s.at >= p.len() || p[s.at] != ':' && p[s.at] != ')' { fail s.stop(60) }
+    let text = p[name.start..name.start + name.len]
+    let tag: Tag = if text == b"" || text == b"MARK" { .Mark } else if text == b"ACCEPT" { .Accept } else if text == b"F" || text == b"FAIL" {
+        .Fail
+    } else if text == b"COMMIT" { .Commit } else if text == b"PRUNE" { .Prune } else if text == b"SKIP" { .Skip } else if text == b"THEN" {
+        .Then
+    } else { fail s.stop(60) }
+    // An empty argument is the same as none.
+    if p[s.at] == ':' && starts(p, s.at + 1, b")") { s.at += 1 }
+    if tag is .Mark && p[s.at] != ':' { fail s.stop(66) }
+    s.repeatable = tag is .Accept
+    let with = p[s.at] == ':'
+    s.at += 1
+    if !with { return s.push(tag) }
+    let start = s.at
+    let end = p.find_byte(start, p.len(), ')')
+    s.at = end
+    if end >= p.len() { fail s.stop(60) }
+    if end - start > MAX_MARK { fail s.stop(76) }
+    s.at = end + 1
+    let argument = Item { tag, flag: true, a: (end - start).to_u32(), at: start.to_u32() }
+    if tag is .Accept | .Fail {
+        // These take no argument themselves. It is a mark before them.
+        s.items.push(Item { tag: .Mark, ..argument })
+        s.items.push(Item { tag, flag: true })
+    } else { s.items.push(argument) }
+}
+
+/// Changes of options, `(?i)` and `(?i:`, and the groups that have nothing else to say.
+fn Scanner.options(mut s: Scanner, p: [u8]) fails { Stop } {
+    s.depth += 1
+    s.nest()?
+    let top = s.nests.len() - 1
+    if p[s.at] == '|' {
+        s.nests[top].reset = true
+        s.nests[top].before = s.groups
+        s.nests[top].most = s.groups
+        s.shared = true
+        s.push(.NoCapture)
+        s.at += 1
+        return
+    }
+    let old = s.flags
+    let set: u32 = 0
+    let unset: u32 = 0
+    let minus = false
+    let hyphen = true
+    if p[s.at] == '^' {
+        s.flags &= ~(CASELESS | MULTILINE | NO_CAPTURE | DOTALL | EXTENDED | EXTENDED_MORE | RESTRICT)
+        hyphen = false
+        s.at += 1
+    }
+    while s.at < p.len() && p[s.at] != ')' && p[s.at] != ':' {
+        let c = p[s.at]
+        s.at += 1
+        let bits: u32 = match c {
+            '-' => {
+                if !hyphen { fail s.stop(94) }
+                minus = true
+                hyphen = false
+                0
+            }
+            'a' => {
+                let which = match s.peek(p) {
+                    'D' => ASCII_D,
+                    'P' => ASCII_POSIX | ASCII_DIGIT,
+                    'S' => ASCII_S,
+                    'T' => ASCII_DIGIT,
+                    'W' => ASCII_W,
+                    _ => 0,
+                }
+                if which != 0 { s.at += 1 }
+                if which != 0 { which } else { ASCII_D | ASCII_S | ASCII_W | ASCII_DIGIT | ASCII_POSIX }
+            }
+            'J' => DUPNAMES,
+            'i' => CASELESS,
+            'm' => MULTILINE,
+            'n' => NO_CAPTURE,
+            'r' => RESTRICT,
+            's' => DOTALL,
+            'U' => UNGREEDY,
+            'x' => if s.peek(p) == 'x' {
+                s.at += 1
+                EXTENDED | EXTENDED_MORE
+            } else { EXTENDED },
+            _ => { fail s.stop(11) }
+        }
+        if minus { unset |= bits } else { set |= bits }
+    }
+    // One x takes back what two of them set.
+    if set & (EXTENDED | EXTENDED_MORE) == EXTENDED || unset & EXTENDED != 0 { unset |= EXTENDED_MORE }
+    s.flags = (s.flags | set) & ~unset
+    if s.at >= p.len() { fail s.stop(14) }
+    let alone = p[s.at] == ')'
+    s.at += 1
+    if alone {
+        // This was no group. The options hold until the one around it closes, which may have put
+        // its own away already.
+        s.depth -= 1
+        if top > 0 && s.nests[top - 1].depth == s.depth { s.nests.truncate(top) } else { s.nests[top].depth = s.depth }
+    } else { s.push(.NoCapture) }
+    if s.flags != old { s.items.push(Item { tag: .Options, a: s.flags }) }
+}
+
+fn Scanner.close(mut s: Scanner) fails { Stop } {
+    s.repeatable = true
+    let count = s.nests.len()
+    if count > 0 && s.nests[count - 1].depth == s.depth {
+        let n = s.nests[count - 1]
+        s.flags = n.flags
+        if n.reset && n.most > s.groups { s.groups = n.most }
+        if n.condition { s.repeatable = false }
+        if n.double { s.push(.Close) }
+        s.nests.truncate(count - 1)
+    }
+    if s.depth == 0 { fail s.stop(22) }
+    s.depth -= 1
+    s.push(.Close)
+}
+
+fn Scanner.call_number(mut s: Scanner, p: [u8]) fails { Stop } {
+    let base: Option<u32> = if is_digit(p[s.at].to_u32()) { .None } else { .Some(s.groups) }
+    let i = s.at
+    let n = read_number(p, mut i, base, MAX_GROUP, 61)? ?? 0
+    s.at = i
+    s.call(p, n)?
+}
+
+/// A call of a group, from behind its number.
+fn Scanner.call(mut s: Scanner, p: [u8], n: u32) fails { Stop } {
+    s.items.push(Item { tag: .Recurse, a: n, at: s.at.to_u32() })
+    s.end_call(p)?
+}
+
+fn Scanner.call_name(mut s: Scanner, p: [u8]) fails { Stop } {
+    let name = s.name(p, 0, true)?
+    s.items.push(Item { tag: .RecurseName, a: name.len.to_u32(), at: name.start.to_u32() })
+    s.end_call(p)?
+}
+
+fn Scanner.end_call(mut s: Scanner, p: [u8]) fails { Stop } {
+    s.repeatable = true
+    if s.peek(p) == '(' { s.group_list(p)? }
+    if s.peek(p) != ')' { fail s.stop(14) }
+    s.at += 1
+}
+
+/// Nobody can set a function to call, so a callout does nothing. It only has to be written well.
+fn Scanner.callout(mut s: Scanner, p: [u8], expected: i32) fails { Stop } {
+    s.at += 1
+    if s.at >= p.len() { fail s.stop(14) }
+    s.expect = expected - 1
+    let start = s.at
+    // The length that PCRE2 gives it: six bytes, or eleven more than a string with its first delimiter.
+    let size: u64 = 6
+    if p[s.at] != ')' && !is_digit(p[s.at].to_u32()) {
+        let ending: u8 = match p[s.at] {
+            '`' | '\'' | '"' | '^' | '%' | '#' | '$' => p[s.at],
+            '{' => '}',
+            _ => {
+                s.skip_forward(p)
+                fail s.stop(82)
+            }
+        }
+        loop {
+            s.at += 1
+            if s.at >= p.len() { fail Stop { code: 81, at: start } }
+            if p[s.at] == ending {
+                s.at += 1
+                if s.at >= p.len() || p[s.at] != ending { break }
+            }
+        }
+        size = s.at - start + 9
+    } else {
+        let n: u32 = 0
+        while s.at < p.len() && is_digit(p[s.at].to_u32()) {
+            n = n * 10 + (p[s.at] - '0').to_u32()
+            s.at += 1
+            if n > 255 { fail s.stop(38) }
+        }
+    }
+    if s.peek(p) != ')' { fail s.stop(39) }
+    s.at += 1
+    // Later messages can point to the string.
+    s.items.push(Item { tag: .Callout, a: size.to_u32(), at: if size > 6 { start.to_u32() } else { 0 } })
+}
+
+/// The version of PCRE2 that this follows.
+priv const VERSION_MAJOR: u32 = 10
+priv const VERSION_MINOR: u32 = 47
+
+fn Scanner.condition(mut s: Scanner, p: [u8]) fails { Stop } {
+    s.at += 1
+    if s.at >= p.len() { fail s.stop(14) }
+    s.depth += 1
+    let c = p[s.at]
+    if c == '?' || c == '*' {
+        s.push(.CondAssert)
+        s.at -= 1
+        s.expect = 2
+        return
+    }
+    let i = s.at
+    if read_number(p, mut i, .Some(s.groups), MAX_GROUP, 61)? is .Some(n) {
+        s.at = i
+        if n == 0 { fail s.stop(15) }
+        s.items.push(Item { tag: .CondNumber, a: n, at: (s.at - 2).to_u32() })
+    } else if p.len() - s.at >= 10 && starts(p, s.at, b"VERSION") && p[s.at + 7] != ')' { s.version(p)? } else {
+        let recursion = c == 'R' && p.len() - s.at > 1 && p[s.at + 1] == '&'
+        let ending: u8 = if recursion { ')' } else if c == '<' { '>' } else if c == '\'' { c } else { ')' }
+        if recursion { s.at += 1 } else if ending == ')' { s.at -= 1 }
+        let name = s.name(p, ending, true)?
+        let text = p[name.start..name.start + name.len]
+        let tag: Tag = .CondName
+        if ending == ')' {
+            s.at -= 1
+            if recursion { tag = .CondRecName } else if text == b"DEFINE" { tag = .CondDefine } else if text[0] == 'R' {
+                tag = .CondRecNumber
+                for d in text[1..] { if !is_digit(d.to_u32()) { tag = .CondName } }
+            }
+        }
+        s.items.push(Item { tag, a: name.len.to_u32(), at: name.start.to_u32() })
+    }
+    if s.peek(p) != ')' { fail s.stop(24) }
+    s.at += 1
+}
+
+fn Scanner.version(mut s: Scanner, p: [u8]) fails { Stop } {
+    s.at += 7
+    let least = p[s.at] == '>'
+    if least { s.at += 1 }
+    if p[s.at] != '=' {
+        if !least { s.skip_forward(p) }
+        fail s.stop(79)
+    }
+    s.at += 1
+    if !is_digit(s.peek(p).to_u32()) {
+        if !least { s.skip_forward(p) }
+        fail s.stop(79)
+    }
+    let i = s.at
+    let major = read_number(p, mut i, .None, 1000, 79)? ?? 0
+    s.at = i
+    let minor: u32 = 0
+    if s.peek(p) == '.' {
+        s.at += 1
+        if s.at >= p.len() { fail s.stop(79) }
+        if !is_digit(p[s.at].to_u32()) {
+            s.skip_forward(p)
+            fail s.stop(79)
+        }
+        i = s.at
+        minor = read_number(p, mut i, .None, 1000, 79)? ?? 0
+        s.at = i
+    }
+    if s.at >= p.len() { fail s.stop(79) }
+    if p[s.at] != ')' {
+        s.skip_forward(p)
+        fail s.stop(79)
+    }
+    let equal = VERSION_MAJOR == major && VERSION_MINOR == minor
+    let flag = equal || least && (VERSION_MAJOR > major || VERSION_MAJOR == major && VERSION_MINOR >= minor)
+    s.items.push(Item { tag: .CondVersion, flag })
+}
+
+/// A capturing group with a name.
+fn Scanner.define(mut s: Scanner, p: [u8], ending: u8) fails { Stop } {
+    let name = s.name(p, ending, true)?
+    s.capture()?
+    s.depth += 1
+    if s.names.len() >= MAX_NAMES { fail s.stop(49) }
+    let text = p[name.start..name.start + name.len]
+    let first: Option<u64> = .None
+    for i in 0..s.names.len() {
+        let n = s.names[i]
+        if n.first == i && p[n.start..n.start + n.len] == text {
+            if n.number == s.groups { return }
+            if s.flags & DUPNAMES == 0 { fail s.stop(43) }
+            first = .Some(i)
+            break
+        }
+        if n.number == s.groups { fail s.stop(65) }
+    }
+    if first is .Some(f) {
+        s.names[f].twice = true
+        for i in f..s.names.len() { if s.names[i].first == f && s.names[i].number == s.groups { return } }
+    }
+    s.names.push(Named { start: name.start, len: name.len, number: s.groups, first: first ?? s.names.len(), twice: first is .Some(_) })
+}

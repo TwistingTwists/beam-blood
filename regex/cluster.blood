@@ -1,0 +1,137 @@
+/// What a reader sees as one character, `\X`, and text in one script, `(*script_run:`.
+namespace regex
+
+// The kinds in `ROW_BREAK` that need more than the table.
+priv const BREAK_EXTEND: u8 = 3
+priv const BREAK_REGIONAL: u8 = 11
+priv const BREAK_JOINER: u8 = 13
+priv const BREAK_PICTURE: u8 = 14
+
+/// Extend, SpacingMark and ZWJ join to nearly everything before them.
+priv const JOINS: u16 = 1 << 3 | 1 << 5 | 1 << 13
+/// For each kind, those that can follow without a break, as bits.
+priv const FOLLOWS: [u16; 15] = [
+    1 << 1, 0, 0, JOINS, JOINS | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12, JOINS,
+    JOINS | 1 << 6 | 1 << 7 | 1 << 9 | 1 << 10, JOINS | 1 << 7 | 1 << 8, JOINS | 1 << 8, JOINS | 1 << 7 | 1 << 8, JOINS | 1 << 8, 1 << 11,
+    JOINS, JOINS | 1 << 14, JOINS,
+]
+
+@inline
+priv fn break_of(c: u32) -> u8 { ROW_BREAK[row(c)] }
+@inline
+priv fn joins(before: u8, after: u8) -> bool { FOLLOWS[before.to_u64()] >> after.to_u16() & 1 != 0 }
+
+/// Where the cluster ends that starts at `at`, which has to be before `end`.
+priv fn cluster_end(d: [u8], at: u64, end: u64, utf: bool) -> u64 {
+    let first = decode_as(d, at, utf)
+    let before = break_of(first.c)
+    let i = at + first.len
+    let joined = false
+    while i < end {
+        let x = decode_as(d, i, utf)
+        let after = break_of(x.c)
+        if !joins(before, after) { break }
+        if before == BREAK_JOINER && after == BREAK_PICTURE && !joined { break }
+        // Flags are pairs. How many are before this one decides, also those before the start.
+        if before == BREAK_REGIONAL && after == BREAK_REGIONAL && regionals(d, i, utf) & 1 != 0 { break }
+        joined = before == BREAK_PICTURE && after == BREAK_JOINER
+        if after != BREAK_EXTEND || before != BREAK_PICTURE { before = after }
+        i += x.len
+    }
+    std.num.min(i, end)
+}
+
+/// The number of regional indicators in a row before the one that ends at `at`.
+priv fn regionals(d: [u8], at: u64, utf: bool) -> u64 {
+    let i = back_as(d, 0, at, utf)
+    let n: u64 = 0
+    while i > 0 {
+        i = back_as(d, 0, i, utf)
+        if break_of(decode_as(d, i, utf).c) != BREAK_REGIONAL { break }
+        n += 1
+    }
+    n
+}
+
+/// Goes back over one cluster, but not over `low`. This asks the table only, as PCRE2 does, so it can stop
+/// at places where going forward would not.
+priv fn cluster_back(d: [u8], low: u64, from: u64, utf: bool) -> u64 {
+    let at = back_as(d, 0, from, utf)
+    let after = break_of(decode_as(d, at, utf).c)
+    while at > low {
+        let i = back_as(d, 0, at, utf)
+        let before = break_of(decode_as(d, i, utf).c)
+        if !joins(before, after) { break }
+        at = i
+        after = before
+    }
+    at
+}
+
+/// What the characters so far allow for the next one.
+priv enum Wanted { Anything, Shared, HanPending, HanKana, HanBopomofo, HanHangul }
+
+/// True if all characters can be of one script, and all decimal digits are of one set.
+priv fn is_script_run(d: [u8], from: u64, end: u64, utf: bool) -> bool {
+    if from >= end || from + decode_as(d, from, utf).len >= end { return true }
+    let wanted: Wanted = .Anything
+    let shared: [u64; 3] = [0; 3]
+    let digits: u64 = 0
+    let at = from
+    // `\C` can end this in a character, and that counts as a whole one.
+    while at < end {
+        let x = decode_as(d, at, utf)
+        at += x.len
+        let r = row(x.c)
+        let script = ROW_SCRIPT[r]
+        if script == SCRIPT_UNKNOWN { return false }
+        let extensions = ROW_EXTENSIONS[r].to_u64()
+        if extensions != 0 || script != SCRIPT_INHERITED && script != SCRIPT_COMMON {
+            let map = [EXTENSIONS[extensions * 2], EXTENSIONS[extensions * 2 + 1], 0]
+            if script != SCRIPT_INHERITED && script != SCRIPT_COMMON { map[(script >> 6).to_u64()] |= 1 << (script & 63).to_u64() }
+            let own: Wanted = match script {
+                SCRIPT_HAN => .HanPending,
+                SCRIPT_HIRAGANA | SCRIPT_KATAKANA => .HanKana,
+                SCRIPT_BOPOMOFO => .HanBopomofo,
+                SCRIPT_HANGUL => .HanHangul,
+                _ => .Shared,
+            }
+            match wanted {
+                .Anything => {
+                    wanted = own
+                    shared = map
+                }
+                .HanPending => {
+                    if script != SCRIPT_HAN {
+                        let bopomofo = has_script(map, SCRIPT_BOPOMOFO)
+                        let hiragana = has_script(map, SCRIPT_HIRAGANA)
+                        let katakana = has_script(map, SCRIPT_KATAKANA)
+                        let hangul = has_script(map, SCRIPT_HANGUL)
+                        if !bopomofo && !hiragana && !katakana && !hangul { return false }
+                        if bopomofo && !hiragana && !katakana && !hangul { wanted = .HanBopomofo }
+                        if !bopomofo && hiragana && katakana && !hangul { wanted = .HanKana }
+                    }
+                }
+                .HanKana => {
+                    if !has_script(map, SCRIPT_HAN) && !has_script(map, SCRIPT_HIRAGANA) && !has_script(map, SCRIPT_KATAKANA) { return false }
+                }
+                .HanBopomofo => { if !has_script(map, SCRIPT_HAN) && !has_script(map, SCRIPT_BOPOMOFO) { return false } }
+                .HanHangul => { if !has_script(map, SCRIPT_HAN) && !has_script(map, SCRIPT_HANGUL) { return false } }
+                .Shared => {
+                    let some = false
+                    for i in 0..shared.len() { if shared[i] & map[i] != 0 { some = true } }
+                    if !some { return false }
+                    if own is .Shared { for i in 0..shared.len() { shared[i] &= map[i] } } else { wanted = own }
+                }
+            }
+        }
+        if ROW_CATEGORY[r] == ND {
+            let set: u64 = 1
+            while set < NINES.len() && x.c > NINES[set - 1] { set += 1 }
+            if digits == 0 { digits = set } else if digits != set { return false }
+        }
+    }
+    true
+}
+
+priv fn has_script(map: [u64; 3], script: u8) -> bool { map[(script >> 6).to_u64()] >> (script & 63).to_u64() & 1 != 0 }

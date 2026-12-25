@@ -1,0 +1,169 @@
+/// Items that match one character, once and repeated.
+namespace regex
+
+/// The types of characters that are ASCII, as maps.
+priv const DIGITS: [u64; 4] = [0x03ff_0000_0000_0000, 0, 0, 0]
+priv const SPACES: [u64; 4] = [0x0000_0001_0000_3e00, 0, 0, 0]
+priv const WORDS: [u64; 4] = [0x03ff_0000_0000_0000, 0x07ff_fffe_87ff_fffe, 0, 0]
+
+/// Where the character ends that an instruction matches at `at`, or `NOWHERE`.
+@inline
+fn Pattern.one(p: Pattern, d: [u8], i: Inst, at: u64, end: u64) -> u64 {
+    if at >= end { return NOWHERE }
+    match i.op {
+        .Char => {
+            if i.a < 128 || !p.utf {
+                let c = d[at].to_u32()
+                return if c == i.a || c == i.b { at + 1 } else { NOWHERE }
+            }
+            let x = decode(d, at)
+            // PCRE2 compares bytes, but for a single one without case. In the middle of a character, where
+            // `\C` can lead, a byte is not the character with its number then.
+            if (x.c == i.a || x.c == i.b) && (x.len > 1 || i.flag && i.min == 1 && i.max == 1) { at + x.len } else { NOWHERE }
+        }
+        .Class => {
+            let c = d[at].to_u32()
+            if c < 128 || !p.utf { return if in_map(p.classes[i.a.to_u64()].map, c) { at + 1 } else { NOWHERE } }
+            let x = decode(d, at)
+            if in_class(x.c, p.classes[i.a.to_u64()], p.asks) { at + x.len } else { NOWHERE }
+        }
+        _ => p.other_one(d, i, at, end),
+    }
+}
+
+fn Pattern.other_one(p: Pattern, d: [u8], i: Inst, at: u64, end: u64) -> u64 {
+    match i.op {
+        .Any | .AllAny => {
+            if i.op is .Any && newline_at(d, at, end, p.newline, p.utf) != 0 { return NOWHERE }
+            return if p.utf { after(d, at, end) } else { at + 1 }
+        }
+        .AnyByte => { return at + 1 }
+        .Cluster => { return cluster_end(d, at, end, p.utf) }
+        .AnyNewline => {
+            let c = d[at]
+            if c == '\r' { return if at + 1 < end && d[at + 1] == '\n' { at + 2 } else { at + 1 } }
+            if c == '\n' { return at + 1 }
+            if p.bsr_anycrlf { return NOWHERE }
+            let x = decode_as(d, at, p.utf)
+            return if is_vspace(x.c) { at + x.len } else { NOWHERE }
+        }
+        _ => {}
+    }
+    let x = decode_as(d, at, p.utf)
+    let c = x.c
+    let matches = match i.op {
+        .NotChar => c != i.a && c != i.b,
+        .NotDigit => !is_digit(c),
+        .Digit => is_digit(c),
+        .NotSpace => !is_space(c),
+        .Space => is_space(c),
+        .NotWord => !is_word(c),
+        .Word => is_word(c),
+        .NotProp => !has(c, i.a.to_u8(), i.b.to_u8()),
+        .Prop => has(c, i.a.to_u8(), i.b.to_u8()),
+        .NotHspace => !is_hspace(c),
+        .Hspace => is_hspace(c),
+        .NotVspace => !is_vspace(c),
+        .Vspace => is_vspace(c),
+        _ => false,
+    }
+    if matches { at + x.len } else { NOWHERE }
+}
+
+/// Where the next character starts. In the middle of one, this is behind it.
+@inline
+priv fn after(d: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end && d[i] & 0xc0 == 0x80 { i += 1 }
+    i
+}
+
+/// Goes over characters as long as an instruction matches them, and over no more than `most`, which is
+/// less by their number then. If it is not 0 after that, there is no more to match. If `endless`, `most` is
+/// only there to pause, and can count bytes as well.
+fn Pattern.many(p: Pattern, d: [u8], i: Inst, from: u64, end: u64, endless: bool, mut most: u64) -> u64 {
+    let at = from
+    match i.op {
+        .Any | .AllAny => {
+            if i.op is .Any && is_wide(p.newline) || p.utf && !endless { return p.slowly(d, i, at, end, mut most) }
+            if at >= end { return at }
+            let stop = if end - at > most { at + most } else { end }
+            if i.op is .Any {
+                stop = std.bytes.find_byte(d, at, stop, match p.newline { .Cr => '\r', .Nul => 0, _ => '\n' })
+            }
+            // Where this only pauses, there is more. A pause in a character does no harm.
+            most -= stop - at
+            return stop
+        }
+        .NotChar if endless && i.a == i.b && i.a < (if p.utf { 128 } else { 256 }) => {
+            if at >= end { return at }
+            let stop = if end - at > most { at + most } else { end }
+            let found = std.bytes.find_byte(d, at, stop, i.a.to_u8())
+            most -= found - at
+            return found
+        }
+        .Class | .Digit | .Space | .Word | .NotDigit | .NotSpace | .NotWord | .NotChar | .NotHspace | .NotVspace => {}
+        _ => { return p.slowly(d, i, at, end, mut most) }
+    }
+    let map = p.quick(i, endless)
+    loop {
+        while most > 0 && at < end && in_map(map, d[at].to_u32()) {
+            at += 1
+            most -= 1
+        }
+        if most == 0 || at >= end || !p.utf || d[at] < 128 { return at }
+        if i.op is .Class {
+            let x = decode(d, at)
+            if !in_class(x.c, p.classes[i.a.to_u64()], p.asks) { return at }
+            at += x.len
+        } else {
+            let next = p.other_one(d, i, at, end)
+            if next == NOWHERE { return at }
+            at = next
+        }
+        most -= 1
+    }
+}
+
+/// The bytes that `many` can go over without another look. In UTF-8 a byte from 128 on is only part of a
+/// character. It is among them if every such character matches and nobody counts them.
+@inline
+priv fn Pattern.quick(p: Pattern, i: Inst, endless: bool) -> [u64; 4] {
+    let high: u64 = if p.utf && !endless { 0 } else { ~0 }
+    // Whether one of these matches depends on more than its first byte.
+    let some: u64 = if p.utf { 0 } else { ~0 }
+    match i.op {
+        .Class => {
+            let class = p.classes[i.a.to_u64()]
+            let map = class.map
+            if class.form is .High && map[2] & map[3] == ~0 { return [map[0], map[1], high, high] }
+            [map[0], map[1], map[2] & some, map[3] & some]
+        }
+        .Digit => DIGITS,
+        .Space => SPACES,
+        .Word => WORDS,
+        .NotDigit => [~DIGITS[0], ~0, high, high],
+        .NotSpace => [~SPACES[0], ~0, high, high],
+        .NotWord => [~WORDS[0], ~WORDS[1], high, high],
+        .NotHspace => [~0x1_0000_0200, ~0, some & ~0x1_0000_0000, some],
+        .NotVspace => [~0x3c00, ~0, some & ~0x20, some],
+        _ => {
+            let map = [~0, ~0, some, some]
+            for c in [i.a, i.b] {
+                if c < 256 { map[(c >> 6).to_u64()] &= ~(1 << (c & 63).to_u64()) }
+            }
+            map
+        }
+    }
+}
+
+fn Pattern.slowly(p: Pattern, d: [u8], i: Inst, from: u64, end: u64, mut most: u64) -> u64 {
+    let at = from
+    while most > 0 {
+        let next = p.one(d, i, at, end)
+        if next == NOWHERE { break }
+        at = next
+        most -= 1
+    }
+    at
+}

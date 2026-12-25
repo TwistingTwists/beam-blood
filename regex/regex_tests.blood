@@ -1,0 +1,286 @@
+/// The central pieces one by one. That the answers are those of OTP is what `compat/otp/regex.py` shows.
+namespace regex
+
+/// The answer as a line: the groups, `none`, or what is wrong with the pattern.
+fn answer(pattern: str, options: Options, subject: str) -> str { answer_with(pattern, options, subject, RunOptions {}, 1000) }
+fn answer_with(pattern: str, options: Options, subject: str, run: RunOptions, steps: u64) -> str {
+    match try compile(std.bytes.of_str(pattern), options) {
+        .Err(Problem { text, at }) => "$text at $at",
+        .Ok(p) => {
+            let r = Run.new(p, 0, run)
+            let status = r.step(p, std.bytes.of_str(subject), steps)
+            while status is .More { status = r.step(p, std.bytes.of_str(subject), steps) }
+            match status {
+                .Match => {
+                    let out = ""
+                    for i in 0..r.count() {
+                        let (from, to) = r.group(i)
+                        out.push(if i > 0 { " $from,$to" } else { "$from,$to" })
+                    }
+                    out
+                }
+                .NoMatch => "none",
+                .MatchLimit => "too many",
+                .DepthLimit => "too deep",
+                .RecursionLoop => "loop",
+                .Internal => "internal",
+                .BadUtf(at) => "bad at $at",
+                _ => "other",
+            }
+        }
+    }
+}
+
+test "constructs" {
+    let utf = Options { utf: true }
+    let cases: Vec<(str, Options, str, str)> = [
+        ("a(b|c)*d", Options {}, "xabcbd", "1,6 4,5"),
+        ("(a)|(b)", Options {}, "b", "0,1 -1,-1 0,1"),
+        ("(?<!a)b+?", Options {}, "abb", "2,3"),
+        ("(?<=a|bc)d", Options {}, "bcd", "2,3"),
+        ("^(?>a+)ab", Options {}, "aaab", "none"),
+        ("^a++b", Options {}, "aaab", "0,4"),
+        ("(?|(a)|(b))\\1", Options {}, "abb", "1,3 1,2"),
+        ("(?<x>a)\\k<x>(?P=x)", Options {}, "aaa", "0,3 0,1"),
+        ("(a)?(?(1)b|c)", Options {}, "ab", "0,2 0,1"),
+        ("(\\((?:[^()]|(?1))*\\))", Options {}, "x(a(b)c)", "1,8 1,8"),
+        ("(?(DEFINE)(?<d>\\d+))(?&d)-(?&d)", Options {}, "12-34", "0,5"),
+        ("a\\Kb", Options {}, "ab", "1,2"),
+        ("a(*SKIP)b|.", Options {}, "ac", "1,2"),
+        ("a(*COMMIT)b|.", Options {}, "ac", "none"),
+        ("(?:a(*THEN)b|ac)", Options {}, "ac", "0,2"),
+        ("a(*ACCEPT)b", Options {}, "a", "0,1"),
+        ("(*pla:a)[a-c]{2,}", Options {}, "abc", "0,3"),
+        ("^b$", Options { multiline: true }, "a\nb\nc", "2,3"),
+        ("a.c", Options {}, "a\nc", "none"),
+        ("a.c", Options { dotall: true }, "a\nc", "0,3"),
+        ("(*CRLF)a.*", Options {}, "a\nb\r\n", "0,3"),
+        ("a b # c", Options { extended: true }, "ab", "0,2"),
+        ("(?i)straSSe", utf, "STRASSE", "0,7"),
+        ("\\x{e9}", Options { utf: true, caseless: true }, "É", "0,2"),
+        ("^\\X$", utf, "e\u{301}", "0,3"),
+        ("\\p{Greek}+", utf, "aσω", "1,5"),
+        ("\\w+", Options { utf: true, ucp: true }, "éa", "0,3"),
+        ("\\w+", utf, "éa", "2,3"),
+        ("(?[ \\w - [aeiou] ])+", Options {}, "aXbe", "1,3"),
+        ("a*", Options { ungreedy: true }, "aa", "0,0"),
+        ("\\Qa.b\\E", Options {}, "a.b", "0,3"),
+    ]
+    for (pattern, options, subject, want) in cases {
+        std.test.assert_eq(pattern, answer(pattern, options, subject), want)
+        // It does not matter how often it stops.
+        std.test.assert_eq(pattern, answer_with(pattern, options, subject, RunOptions {}, 1), want)
+    }
+}
+
+test "patterns that do not compile" {
+    let cases: Vec<(str, Options, str)> = [
+        ("a(b", Options {}, "missing closing parenthesis at 3"),
+        ("a)b", Options {}, "unmatched closing parenthesis at 2"),
+        ("[a-", Options {}, "missing terminating ] for character class at 3"),
+        ("*a", Options {}, "quantifier does not follow a repeatable item at 1"),
+        ("a{2,1}", Options {}, "numbers out of order in {} quantifier at 5"),
+        ("(?<=a+)b", Options {}, "length of lookbehind assertion is not limited at 0"),
+        ("\\1", Options {}, "reference to non-existent subpattern at 2"),
+        ("\\p{Foo}", Options {}, "unknown property after \\P or \\p at 7"),
+        ("(*UTF)a", Options { never_utf: true }, "using UTF is disabled by the application at 6"),
+    ]
+    for (pattern, options, want) in cases { std.test.assert_eq(pattern, answer(pattern, options, ""), want) }
+}
+
+test "limits and bad subjects" {
+    let endless = RunOptions { match_limit: 1000 }
+    assert answer_with("(?:a|b|ab)*c", Options { no_start_optimize: true }, "abababababababababababab", endless, 10) == "too many"
+    let deep = RunOptions { match_limit_recursion: 5 }
+    assert answer_with("(?:a|b)*$", Options {}, "abababab", deep, 10) == "too deep"
+    let p = compile(b"a", Options { utf: true })?
+    let r = Run.new(p, 0, RunOptions {})
+    assert r.step(p, b"a\xc3", 100) == .BadUtf(1)
+    assert r.count() == 0
+    let behind = Run.new(p, 3, RunOptions {})
+    assert behind.step(p, b"a", 100) == .BadOffset
+}
+
+test "names" {
+    let p = compile(b"(?<b>x)|(?<a>y)|(?<b>z)", Options { dupnames: true })?
+    assert p.groups == 3
+    assert p.names.len() == 3
+    assert p.name(0) == b"a"
+    assert p.name(1) == b"b"
+    let r = Run.new(p, 0, RunOptions {})
+    assert r.step(p, b"z", 100) == .Match
+    assert r.pick(p, [.Name(b"b".to_vec()), .Name(b"a".to_vec()), .Name(b"c".to_vec()), .Number(3), .Number(9)]) == [(0, 1), (-1, 0), (-1, 0), (0, 1), (-1, 0)]
+    assert r.pick_names(p) == [(-1, 0), (0, 1)]
+    // Where only the pattern allows it, the name takes the first group that is set from the rest of the list.
+    let q = compile(b"(?J)(?<a>x)|(?<a>y)|(?<b>z)", Options {})?
+    let t = Run.new(q, 0, RunOptions {})
+    assert t.step(q, b"y", 100) == .Match
+    assert t.pick(q, [.Number(0), .Name(b"a".to_vec()), .Number(1), .Number(2)]) == [(0, 1), (0, 1)]
+    assert t.pick(q, [.Name(b"a".to_vec()), .Number(1)]) == [(-1, 0)]
+    assert t.pick(q, [.Name(b"a".to_vec()), .Name(b"a".to_vec()), .Number(2)]) == [(-1, 0)]
+    assert p == p.clone()
+    assert p != compile(b"(?<b>x)|(?<a>y)|(?<b>z)", Options { dupnames: true, caseless: true })?
+}
+
+test "the other case leads back" {
+    verify.property(seed: 5, trials: 20000) { mut t =>
+        let c = t.uint_span(0, TOP.to_u64()).to_u32()
+        let other = other_case(c)
+        let set = caseless_set(c, 0)
+        // Those with more than one other form are in a set together.
+        if set == 0 { other_case(other) == c } else { in_set(c, set) && in_set(other, set) && caseless_set(other, 0) == set }
+    }
+}
+
+test "UTF-8 is read as it was written" {
+    verify.property(seed: 6, trials: 20000) { mut t =>
+        let c = t.uint_span(0, TOP.to_u64()).to_u32()
+        let bytes = encode(c, true)
+        let x = decode(bytes, 0)
+        let surrogate = c >= 0xd800 && c < 0xe000
+        x.c == c && x.len == bytes.len() && back(bytes, 0, bytes.len()) == 0 && judge(bytes, 0) is .Good(_) != surrogate
+    }
+}
+
+/// A character of some blocks where much is going on.
+fn some_char(mut t: std.Tape) -> u32 {
+    let start: [u32; 18] = [0x20, 0x60, 0xa0, 0x130, 0x370, 0x400, 0x5d0, 0xe30, 0x1100, 0x1e90, 0x2020, 0x20a0, 0x2160, 0x3040, 0xac00, 0xfb00, 0x1f1e0, 0x1f468]
+    start[t.pick(start.len())] + t.pick(48).to_u32()
+}
+
+/// A member of a class, as it stands in one.
+fn some_member(mut t: std.Tape) -> Vec<u8> {
+    let words = ["\\w", "\\D", "\\s", "\\h", "\\V", "[:alpha:]", "[:^punct:]", "\\p{Lu}", "\\P{L}", "\\p{Greek}", "\\pN", "\\p{Any}", "\\p{Alphabetic}"]
+    if t.pick(2) == 0 { return std.bytes.of_str(words[t.pick(words.len())])[..].to_vec() }
+    let low = some_char(mut t)
+    let out: Vec<u8> = []
+    push_hex(mut out, low)
+    if t.pick(2) == 0 {
+        out.push('-')
+        push_hex(mut out, low + t.pick(200).to_u32())
+    }
+    out
+}
+fn push_hex(mut out: Vec<u8>, c: u32) {
+    for b in b"\\x{" { out.push(b) }
+    for i in 0..6u32 { out.push(b"0123456789abcdef"[(c >> (20 - 4 * i) & 15).to_u64()]) }
+    out.push('}')
+}
+
+fn matches(source: Vec<u8>, options: Options, subject: [u8]) -> bool {
+    let .Ok(p) = try compile(source, options) else { return false }
+    let r = Run.new(p, 0, RunOptions { anchored: true })
+    r.step(p, subject, 1 << 30) is .Match
+}
+
+test "a class has what one of its members has" {
+    verify.property(seed: 7, trials: 6000) { mut t =>
+        let options = Options { utf: true, ucp: t.pick(2) == 0, caseless: t.pick(2) == 0 }
+        let c = encode(some_char(mut t), true)
+        let class: Vec<u8> = b"[".to_vec()
+        let any = false
+        // No more than three, because PCRE2 loses some characters of long lists, and so does this.
+        for _ in 0..1 + t.pick(3) {
+            let member = some_member(mut t)
+            class.append_copy(member)
+            let alone = b"[".to_vec()
+            alone.append_copy(member)
+            alone.push(']')
+            if matches(alone, options, c) { any = true }
+        }
+        class.push(']')
+        let negated = b"[^".to_vec()
+        negated.append_copy(class[1..].to_vec())
+        matches(class, options, c) == any && matches(negated, options, c) != any
+    }
+}
+
+test "clusters cover a text" {
+    verify.property(seed: 8, trials: 6000) { mut t =>
+        let text: Vec<u8> = []
+        let special: [u32; 7] = [0x200d, 0x301, 0x1f1e9, 0x1f1ea, 0x1f469, '\r', '\n']
+        for _ in 0..1 + t.pick(6) { push_char(mut text, if t.pick(3) == 0 { special[t.pick(7)] } else { some_char(mut t) }) }
+        let plain = true
+        for i in 0..text.len() { if break_of(decode(text, i).c) == BREAK_REGIONAL || break_of(decode(text, i).c) == BREAK_JOINER { plain = false } }
+        let at: u64 = 0
+        let starts: Vec<u64> = []
+        while at < text.len() {
+            starts.push(at)
+            let next = cluster_end(text, at, text.len(), true)
+            if next <= at { return false }
+            at = next
+        }
+        // And from the end back the same way. PCRE2 joins more on this way, though:
+        // all regional indicators in a row, and a picture with any joiner in front.
+        while plain && starts.try_pop() is .Some(start) {
+            if cluster_back(text, 0, at, true) != start { return false }
+            at = start
+        }
+        true
+    }
+}
+
+test "any bytes are fine as a pattern and as a subject" {
+    verify.property(seed: 9, trials: 6000) { mut t =>
+        let special = b"()[]{}*+?|^$.\\-,:=!<>'#&PRUb12aA*xgkQE\n"
+        let source: Vec<u8> = []
+        for _ in 0..t.pick(24) { source.push(if t.pick(6) == 0 { t.pick(256).to_u8() } else { special[t.pick(special.len())] }) }
+        let options = Options { utf: t.pick(2) == 0, ucp: t.pick(2) == 0, caseless: t.pick(2) == 0, dupnames: t.pick(2) == 0, extended: t.pick(4) == 0 }
+        match try compile(source, options) {
+            .Err(Problem { text, at }) => text.len() > 0 && at <= source.len() + 1,
+            .Ok(p) => {
+                let subject: Vec<u8> = []
+                for _ in 0..t.pick(10) { subject.push(if t.pick(3) == 0 { t.pick(256).to_u8() } else { 'a' }) }
+                let r = Run.new(p, 0, RunOptions { no_utf_check: true, match_limit: 2000 })
+                while r.step(p, subject, 20) is .More {}
+                for i in 1..r.count() { if r.group(i).1 > subject.len().to_i64() { return false } }
+                true
+            }
+        }
+    }
+}
+
+/// Runs to the end with so many steps at once.
+fn all_groups(p: Pattern, subject: Vec<u8>, steps: u64) -> (Status, Vec<(i64, i64)>, u64) {
+    let r = Run.new(p, 0, RunOptions { match_limit: 5000 })
+    let status = r.step(p, subject, steps)
+    while status is .More { status = r.step(p, subject, steps) }
+    let out: Vec<(i64, i64)> = []
+    for i in 0..r.count() { out.push(r.group(i)) }
+    (status, out, r.calls)
+}
+
+test "stopping changes nothing" {
+    let sources: Vec<str> = [
+        "(a|ab|b)*?(c|$)", "(\\w+)\\s*\\1", "[ab]*?c", ".*(b)", "(?:(a)|b)*+c?", "(?<=(a)b?)c", "(?>a*)(b)?", "(a(?1)?b)", "\\b.+?\\b", "(?s)..(*MARK:x).*?(*SKIP:x)c",
+        "(?=(a+))\\1b", "(?(?=a)ab|b)+", "(a*)*c", "\\X+?b", "(?i)A+(B)\\1?",
+    ]
+    verify.property(seed: 10, trials: 3000) { mut t =>
+        let source: [u8] = sources[t.pick(sources.len())]
+        let .Ok(p) = try compile(source, Options { utf: t.pick(2) == 0 }) else { return false }
+        let subject: Vec<u8> = []
+        for _ in 0..t.pick(12) { subject.push(b"abc \n"[t.pick(5)]) }
+        all_groups(p, subject, 1 + t.pick(60)) == all_groups(p, subject, 1 << 30)
+    }
+}
+
+/// Long runs of one character, so that a step ends in the middle of a repeat and also of a character.
+test "a repeat can stop anywhere" {
+    let sources: Vec<str> = [
+        "[^b]*(b)?", "[^b]+?b", "(?i)[^b]{2,90}b", "[^é]*(é)", "[^b ]*b", "[^b ]{70,200}", "[a-é]+(b)", "\\S+(b)?", "\\S{3,100}b", "\\D+", "\\D{65}b?", "\\W+(a)", "\\W{2,80}",
+        "\\w+(b)", "\\s*b", "\\H*(b)", "\\H{5,70}", "\\V+(\\s)", "\\h+", "\\v{3,}", ".*(b)", ".{66,}a", "(?s).+b", "\\N{1,90}b", "\\X{20,}(b)", "\\R+", "\\pL+(b)", "\\PL+", "a*+b", "é+(b)?", "(a)\\1*b",
+    ]
+    let pieces: Vec<str> = ["a", "b", "é", " ", "\n", "\u{a0}", "\u{85}", "\u{3000}", "\u{2028}", "1"]
+    verify.property(seed: 12, trials: 2000) { mut t =>
+        let source: [u8] = sources[t.pick(sources.len())]
+        let .Ok(p) = try compile(source, Options { utf: t.pick(3) > 0, ungreedy: t.pick(8) == 0 }) else { return false }
+        let subject: Vec<u8> = []
+        for _ in 0..1 + t.pick(4) {
+            let piece: [u8] = pieces[t.pick(pieces.len())]
+            for _ in 0..t.pick(150) {
+                for b in piece { subject.push(b) }
+            }
+        }
+        all_groups(p, subject, 1 + t.pick(30)) == all_groups(p, subject, 1 << 30)
+    }
+}

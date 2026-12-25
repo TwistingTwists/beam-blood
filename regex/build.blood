@@ -1,0 +1,905 @@
+/// Makes instructions from the items of a pattern.
+///
+/// PCRE2 goes over a pattern twice, first to learn how long the result is, and refuses what is too long.
+/// Here it is one pass, so each step counts what PCRE2 would need next to what it makes. All sizes in
+/// "units" are of that kind. Also on the way it keeps which byte every match starts with, and which one it
+/// has to contain, because a matcher that knows them is not only faster: with verbs like `(*COMMIT)` it
+/// finds something else.
+namespace regex
+
+/// A byte that is known, or how much is not.
+@derive(Copy, Eq)
+pub struct Unit { priv c: u32 = 0, priv flags: u32 = UNIT_UNSET }
+priv const UNIT_CASELESS: u32 = 1
+/// Something of variable length is before it.
+priv const UNIT_VARY: u32 = 2
+/// There is none, or nothing was seen that could be one.
+priv const UNIT_NONE: u32 = 0xffff_fffe
+priv const UNIT_UNSET: u32 = 0xffff_ffff
+priv const NO_UNIT: Unit = Unit { c: 0, flags: UNIT_NONE }
+
+fn Unit.known(u: Unit) -> bool { u.flags < UNIT_NONE }
+
+/// The most units that a pattern can have.
+priv const MAX_UNITS: u64 = 65536
+/// How deep in units the current group may start.
+priv const MAX_BASE: u64 = 5900
+priv const MAX_SUM: u64 = 2_147_483_627
+
+/// A group that is open, and its current alternative.
+@derive(Copy)
+priv struct Open {
+    op: Op,
+    /// The instruction that opens the group, and the one that opens the alternative.
+    start: u64,
+    last: u64,
+    /// Options to go back to.
+    flags: u32,
+    number: u32 = 0,
+    alternatives: u32 = 1,
+    /// A group that has to match something counts for the one around it.
+    counts: bool = true,
+    /// `vary` before the group.
+    vary: bool = false,
+    /// For a lookbehind, the least that it goes back.
+    least: u32 = 0,
+    /// No alternative can be empty, of the whole group and of the last group in it.
+    solid: bool = true,
+    inner_solid: bool = true,
+    /// The first and the last byte that must be there, of all alternatives so far.
+    first: Unit = Unit {},
+    last_unit: Unit = Unit {},
+    /// The same for the current alternative, now and before the last item.
+    own_first: Unit = Unit {},
+    own_last: Unit = Unit {},
+    old_first: Unit = Unit {},
+    old_last: Unit = Unit {},
+    /// The last item was a group and set `own_first`.
+    set_first: bool = false,
+    accepted: bool = false,
+    /// The last item takes a character, and the one before.
+    matched: bool = false,
+    was_matched: bool = false,
+    filled: bool = false,
+    /// Where the last item starts.
+    previous: u64 = 0,
+    /// Units: of the group so far, of the last item in it, of a group that is the last item, and where
+    /// the alternative starts.
+    length: u64 = 0,
+    written: u64 = 0,
+    inner: u64 = 0,
+    base: u64 = 0,
+    skip: u64 = 0,
+    /// Where a message about a condition points to.
+    place: u64 = 0,
+}
+
+pub struct Builder {
+    priv code: Vec<Inst> = [],
+    priv classes: Vec<Class> = [],
+    priv asks: Vec<Ask> = [],
+    /// The names in the order of the table, and for each in the pattern where its first one is there.
+    priv table: Vec<Named> = [],
+    priv places: Vec<u64> = [],
+    priv flags: u32,
+    priv here: Open,
+    priv levels: Vec<Open> = [],
+    /// The current item.
+    priv at: u64 = 0,
+    /// Something of variable length was there.
+    priv vary: bool = false,
+    priv assertions: u32 = 0,
+    /// What was used in the pattern.
+    priv accept: bool = false,
+    priv recursion: bool = false,
+    priv prune: bool = false,
+    priv verbs: bool = false,
+    priv newline: bool = false,
+    /// Groups below 32 that are referred to, as bits. The lowest stands for all others.
+    priv references: u32 = 0,
+    priv top_reference: u32 = 0,
+    priv lookbehind: u32 = 0,
+    /// The length of all lists of characters, see [[Classes]].
+    priv lists: u64 = 0,
+    /// What PCRE2 finds only when it goes over the pattern again.
+    priv later: Option<Stop> = .None,
+}
+
+/// The order of the names is by their bytes. Those that are the same stay in the order of the pattern.
+priv fn sort_names(p: [u8], names: Vec<Named>) -> Vec<Named> {
+    let out = names.clone()
+    let order: Vec<(u64, u64)> = []
+    for i in 0..names.len() { order.push((i, names[i].first)) }
+    order.sort_by { x, y =>
+        let a = names[x.0]
+        let b = names[y.0]
+        let by_name = std.bytes.cmp(p[a.start..a.start + a.len], p[b.start..b.start + b.len])
+        if by_name is .Equal { x.0.cmp(y.0) } else { by_name }
+    }
+    for i in 0..names.len() { out[i] = names[order[i].0] }
+    out
+}
+
+/// The whole program. `length` is that of the pattern, `furthest` what [[Scanner.measure]] found.
+fn Scanner.build(s: Scanner, p: [u8], furthest: u32) -> Builder fails { Stop } {
+    let b = Builder { flags: s.flags, here: Open { op: .Bra, start: 0, last: 0, flags: s.flags, length: 7, base: 3 }, lookbehind: furthest }
+    b.table = sort_names(p, s.names)
+    b.places = Vec.filled(s.names.len(), 0)
+    for i in 0..b.table.len() { if i == 0 || b.table[i - 1].first != b.table[i].first { b.places[b.table[i].first] = i } }
+    for i in 0..s.names.len() { b.places[i] = b.places[s.names[i].first] }
+    b.code.push(Inst { op: .Bra })
+    // The whole pattern starts with the options in effect outside, not with those at the end.
+    loop {
+        let item = s.items[b.at]
+        b.check(item.tag is .Repeat)?
+        b.at += 1
+        if item.tag is .End {
+            b.end_group()
+            break
+        }
+        b.item(p, s, item)?
+    }
+    if b.here.length + b.lists > MAX_UNITS { fail Stop { code: 20, at: 0 } }
+    if b.later is .Some(e) { fail e }
+    b.code.push(Inst { op: .End })
+    b
+}
+
+/// What is due before each item.
+fn Builder.check(mut b: Builder, repeat: bool) fails { Stop } {
+    if b.here.base + b.here.written > MAX_BASE { fail Stop { code: 86, at: 0 } }
+    if !repeat {
+        if b.here.length > MAX_UNITS { fail Stop { code: 20, at: 0 } }
+        b.here.written = 0
+        b.here.previous = b.code.len()
+        if b.here.matched && !b.here.accepted { b.here.filled = true }
+    }
+    b.here.was_matched = b.here.matched
+    b.here.matched = false
+}
+
+fn Builder.count(mut b: Builder, units: u64) {
+    b.here.length += units
+    b.here.written += units
+}
+
+fn Builder.add(mut b: Builder, i: Inst, units: u64) {
+    b.code.push(i)
+    b.count(units)
+}
+
+/// The next item is no single byte that is known.
+fn Builder.unknown(mut b: Builder) { if b.here.own_first.flags == UNIT_UNSET { b.here.own_first.flags = UNIT_NONE } }
+
+fn Builder.remember(mut b: Builder) {
+    b.here.old_first = b.here.own_first
+    b.here.old_last = b.here.own_last
+}
+
+fn Builder.refer(mut b: Builder, group: u32) {
+    b.references |= if group < 32 { 1 << group } else { 1 }
+    b.top_reference = std.num.max(b.top_reference, group)
+}
+
+/// How many entries of the table have the name of the one at `place`.
+fn Builder.same_names(b: Builder, place: u64) -> u64 {
+    let n: u64 = 1
+    while place + n < b.table.len() && b.table[place + n].first == b.table[place].first { n += 1 }
+    n
+}
+
+/// All groups with the name of the one at `place` are referred to.
+fn Builder.refer_names(mut b: Builder, place: u64) -> u32 {
+    let n = b.same_names(place)
+    for i in place..place + n { b.refer(b.table[i].number) }
+    n.to_u32()
+}
+
+fn Builder.item(mut b: Builder, p: [u8], s: Scanner, item: Item) fails { Stop } {
+    let caseless = b.flags & CASELESS != 0
+    match item.tag {
+        .End => {}
+        .Alt => b.next_alternative(item.a),
+        .Close => b.end_group(),
+        .Char => b.char(item.a, caseless),
+        .Dot => {
+            b.here.matched = true
+            b.unknown()
+            b.remember()
+            b.add(Inst { op: if b.flags & DOTALL != 0 { .AllAny } else { .Any } }, 1)
+        }
+        .Caret => {
+            if b.flags & MULTILINE != 0 {
+                if b.here.own_first.flags == UNIT_UNSET {
+                    b.here.own_first.flags = UNIT_NONE
+                    b.here.old_first.flags = UNIT_NONE
+                }
+                b.add(Inst { op: .CaretLine }, 1)
+            } else { b.add(Inst { op: .Caret }, 1) }
+        }
+        .Dollar => b.add(Inst { op: if b.flags & MULTILINE != 0 { .DollarLine } else { .Dollar } }, 1),
+        .Escape => b.escape(item, p.len())?,
+        .Prop => b.property(item),
+        .Class => b.class(s.items, item),
+        .Backref => {
+            b.here.place = if item.a < 10 { s.first_reference[item.a.to_u64()] } else { item.at }.to_u64()
+            if item.a > s.groups { fail Stop { code: 15, at: b.here.place } }
+            b.reference(item.a)
+        }
+        .BackrefName => {
+            let i = b.find(p, s, item)?
+            let n = s.names[i]
+            b.refer(n.number)
+            if !n.twice { return b.reference(n.number) }
+            b.unknown()
+            let place = b.places[i]
+            let count = b.refer_names(place)
+            b.add(Inst { op: .RefName, flag: caseless, a: place.to_u32(), b: count | (b.flags & (RESTRICT | TURKISH)) << 16 }, if caseless { 6 } else { 5 })
+        }
+        .Recurse => {
+            b.here.place = item.at.to_u64()
+            if item.a > s.groups { fail Stop { code: 15, at: item.at.to_u64() } }
+            b.recurse(p, s, item.a)?
+        }
+        .RecurseName => {
+            let i = b.find(p, s, item)?
+            b.recurse(p, s, s.names[i].number)?
+        }
+        .ListNumber | .ListName => {
+            b.at -= 1
+            b.scan_list(p, s)?
+        }
+        .Callout => {
+            if item.at > 0 { b.here.place = item.at.to_u64() }
+            b.count(item.a.to_u64())
+        }
+        .NoCapture => b.open(.Bra, 0, true),
+        .Capture => b.open(.Capture, item.a, true),
+        .Atomic => b.open(.Once, 0, true),
+        .ScriptRun => b.open(.ScriptRun, 0, true),
+        .Scan => b.open(.Scan, 0, false),
+        .Ahead => b.open(.Ahead, 0, false),
+        .AheadLoose => b.open(.AheadLoose, 0, false),
+        .AheadNot => {
+            if s.items[b.at].tag is .Close && !(s.items[b.at + 1].tag is .Repeat) {
+                // Nothing always matches, so this always fails.
+                b.at += 1
+                return b.add(Inst { op: .Fail }, 1)
+            }
+            b.open(.AheadNot, 0, false)
+        }
+        .Behind | .BehindNot | .BehindLoose => {
+            b.open(if item.tag is .Behind { .Behind } else if item.tag is .BehindNot { .BehindNot } else { .BehindLoose }, 0, false)
+            b.here.least = item.b
+            b.go_back(item.a)
+        }
+        .CondAssert => b.open(.Cond, 0, true),
+        .CondDefine => {
+            b.here.place = item.at.to_u64()
+            // The minimum tells it from other conditions that are never true.
+            b.condition(Inst { op: .False, min: 0 }, 1)
+        }
+        .CondVersion => b.condition(Inst { op: if item.flag { .True } else { .False } }, 1),
+        .CondNumber => {
+            if item.a > s.groups { fail Stop { code: 15, at: item.at.to_u64() } }
+            b.top_reference = std.num.max(b.top_reference, item.a)
+            b.here.place = item.at.to_u64() - 2
+            b.condition(Inst { op: .IfGroup, a: item.a }, 3)
+        }
+        .CondName | .CondRecNumber | .CondRecName => b.named_condition(p, s, item)?,
+        .Options => { b.flags = item.a }
+        .Mark => b.verb(.Mark, item, p),
+        .Commit => b.verb(.Commit, item, p),
+        .Prune => {
+            b.prune = true
+            b.verb(.Prune, item, p)
+        }
+        .Skip => {
+            b.prune = true
+            b.verb(.Skip, item, p)
+        }
+        .Then => b.verb(.Then, item, p),
+        .Fail => b.add(Inst { op: .Fail }, 1),
+        .Accept => b.accept_here(),
+        .Repeat => b.repeat(item, p.len())?,
+        .ClassEnd | .ClassChar | .ClassRange | .ClassPosix | .ClassAnd | .ClassOr | .ClassSub | .ClassXor | .ClassNot => {}
+    }
+}
+
+/// The entry of a name in the pattern. It is an error if there is none.
+fn Builder.find(mut b: Builder, p: [u8], s: Scanner, item: Item) -> u64 fails { Stop } {
+    b.here.place = item.at.to_u64()
+    let .Some(i) = find_name(p, s.names, item.at, item.a) else { fail Stop { code: 15, at: item.at.to_u64() } }
+    i
+}
+
+fn Builder.verb(mut b: Builder, op: Op, item: Item, p: [u8]) {
+    if !(op is .Mark) { b.verbs = true }
+    if item.flag { b.add(Inst { op, flag: true, a: item.at, b: item.a }, 3 + item.a.to_u64()) } else { b.add(Inst { op }, 1) }
+}
+
+/// All groups that are open are closed where a match is accepted. An assertion ends there as well.
+fn Builder.accept_here(mut b: Builder) {
+    b.accept = true
+    b.verbs = true
+    b.here.accepted = true
+    let i = b.levels.len()
+    let level = b.here
+    loop {
+        if is_assertion(level.op) { break }
+        if level.op is .Capture { b.add(Inst { op: .Close, a: level.number }, 3) }
+        if i == 0 { break }
+        i -= 1
+        level = b.levels[i]
+    }
+    b.add(Inst { op: if b.assertions > 0 { .AcceptAssertion } else { .Accept } }, 1)
+    b.unknown()
+}
+
+priv fn is_assertion(op: Op) -> bool { op is .Ahead | .AheadNot | .Behind | .BehindNot | .AheadLoose | .BehindLoose | .Scan }
+priv fn is_group(op: Op) -> bool {
+    is_assertion(op) || op is .Bra | .BraPos | .Capture | .CapturePos | .Cond | .SBra | .SBraPos | .SCapture | .SCapturePos | .SCond | .Once
+        | .ScriptRun
+}
+
+fn Builder.char(mut b: Builder, c: u32, caseless: bool) {
+    b.here.matched = true
+    let set = if caseless && b.flags & (UTF | UCP) != 0 { caseless_set(c, b.flags) } else { 0 }
+    if set != 0 {
+        b.add(Inst { op: .Prop, a: ASK_SET.to_u32(), b: set.to_u32() }, 3)
+        if b.here.own_first.flags == UNIT_UNSET {
+            b.here.own_first.flags = UNIT_NONE
+            b.here.old_first.flags = UNIT_NONE
+        }
+        return
+    }
+    b.literal(c, caseless)
+}
+
+/// A character with no more than two cases.
+fn Builder.literal(mut b: Builder, c: u32, caseless: bool) {
+    let bytes = encode(c, b.flags & UTF != 0)
+    b.add(Inst { op: .Char, flag: caseless, a: c, b: if caseless { b.other(c) } else { c } }, 1 + bytes.len())
+    if bytes[0] == '\r' || bytes[0] == '\n' { b.newline = true }
+    let case = if caseless { UNIT_CASELESS } else { 0 }
+    let vary = if b.vary { UNIT_VARY } else { 0 }
+    let last = bytes[bytes.len() - 1].to_u32()
+    if b.here.own_first.flags == UNIT_UNSET {
+        b.here.old_first.flags = UNIT_NONE
+        b.here.old_last = b.here.own_last
+        if bytes.len() == 1 || !caseless {
+            b.here.own_first = Unit { c: bytes[0].to_u32(), flags: case }
+            if bytes.len() > 1 { b.here.own_last = Unit { c: last, flags: vary } }
+        } else {
+            b.here.own_first.flags = UNIT_NONE
+            b.here.own_last.flags = UNIT_NONE
+        }
+    } else {
+        b.remember()
+        if bytes.len() == 1 || !caseless { b.here.own_last = Unit { c: last, flags: case | vary } }
+    }
+}
+
+/// The other case of a character in this pattern, or the same.
+fn Builder.other(b: Builder, c: u32) -> u32 {
+    if c < 128 { flip(c) } else if b.flags & (UTF | UCP) != 0 { other_case(c) } else { c }
+}
+
+fn Builder.escape(mut b: Builder, item: Item, end: u64) fails { Stop } {
+    let c = item.a
+    let place = match c { 'A' | 'G' | 'K' | 'B' | 'b' | 'Z' | 'z' => true, _ => false }
+    if !place {
+        b.here.matched = true
+        b.unknown()
+    }
+    b.remember()
+    if c == 'K' && b.assertions > 0 { fail Stop { code: 99, at: end } }
+    if c == 'A' || c == 'B' || c == 'b' { b.lookbehind = std.num.max(b.lookbehind, 1) }
+    let op: Op = match c {
+        'A' => .Start,
+        'G' => .From,
+        'K' => .SetStart,
+        'B' => .NotBoundary,
+        'b' => .Boundary,
+        'Z' => .LineEnd,
+        'z' => .End_,
+        'C' => if b.flags & UTF != 0 { .AnyByte } else { .AllAny },
+        'N' => .Any,
+        'R' => .AnyNewline,
+        'X' => .Cluster,
+        'H' => .NotHspace,
+        'h' => .Hspace,
+        'V' => .NotVspace,
+        'v' => .Vspace,
+        'D' => .NotDigit,
+        'd' => .Digit,
+        'S' => .NotSpace,
+        's' => .Space,
+        'W' => .NotWord,
+        _ => .Word,
+    }
+    b.add(Inst { op, flag: (c == 'b' || c == 'B') && b.flags & (UCP | ASCII_W) == UCP }, 1)
+}
+
+fn Builder.property(mut b: Builder, item: Item) {
+    b.here.matched = true
+    b.unknown()
+    b.remember()
+    if item.a == ASK_ANY.to_u32() {
+        if !item.flag { return b.add(Inst { op: .AllAny }, 1) }
+        return b.add_class(Class { map: [0; 4], form: .Low }, 33)
+    }
+    let i = item
+    if b.flags & CASELESS != 0 && item.a == ASK_CATEGORY.to_u32() && is_cased(item.b) { i = Item { a: ASK_CASED.to_u32(), b: 0, ..item } }
+    b.add(Inst { op: if i.flag { .NotProp } else { .Prop }, a: i.a, b: i.b }, 3)
+}
+
+fn Builder.add_class(mut b: Builder, class: Class, units: u64) {
+    b.add(Inst { op: .Class, a: b.classes.len().to_u32() }, units)
+    b.classes.push(class)
+}
+
+fn Builder.class(mut b: Builder, items: Vec<Item>, first: Item) {
+    let caseless = b.flags & CASELESS != 0
+    let one = items[b.at]
+    if !first.flag && one.tag is .ClassChar {
+        let two = items[b.at + 1]
+        if two.tag is .ClassEnd {
+            // A class of one character is that character, or all others.
+            b.at += 2
+            if first.a == 0 { return b.char(one.a, caseless) }
+            b.here.matched = true
+            b.here.old_last = b.here.own_last
+            b.unknown()
+            b.here.old_first = b.here.own_first
+            let set = if caseless && b.flags & (UTF | UCP) != 0 { caseless_set(one.a, b.flags) } else { 0 }
+            if set != 0 { return b.add(Inst { op: .NotProp, a: ASK_SET.to_u32(), b: set.to_u32() }, 3) }
+            let other = if caseless { b.other(one.a) } else { one.a }
+            return b.add(Inst { op: .NotChar, flag: caseless, a: one.a, b: other }, 1 + if b.flags & UTF != 0 { width(one.a) } else { 1 })
+        }
+        if first.a == 0 && two.tag is .ClassChar && items[b.at + 2].tag is .ClassEnd && b.is_pair(one.a, two.a) {
+            // Both cases of a character are that character without case.
+            b.at += 3
+            b.here.matched = true
+            return b.literal(one.a, true)
+        }
+    }
+    let k = Classes { flags: b.flags, at: b.at - 1 }
+    let o = k.whole(items)
+    b.at = k.at
+    if k.newline { b.newline = true }
+    b.lists += k.lists
+    b.here.matched = true
+    b.unknown()
+    b.remember()
+    if o.kind is .All && o.map == ALL { return b.add(Inst { op: .AllAny }, k.length) }
+    let class = o.class
+    class.from = b.asks.len().to_u32()
+    b.asks.append_copy(o.asks)
+    b.add_class(class, k.length)
+}
+
+fn Builder.is_pair(b: Builder, c: u32, d: u32) -> bool {
+    if b.flags & (TURKISH | RESTRICT) == TURKISH && is_any_i(c) { return false }
+    if ROW_CASELESS[row(c)] != 0 && !(b.flags & RESTRICT != 0 && c < 128 && d < 128) { return false }
+    c != d && b.other(c) == d
+}
+
+/// A reference to one group.
+fn Builder.reference(mut b: Builder, group: u32) {
+    if b.here.own_first.flags == UNIT_UNSET {
+        b.here.own_first.flags = UNIT_NONE
+        b.here.old_first.flags = UNIT_NONE
+    }
+    let caseless = b.flags & CASELESS != 0
+    b.refer(group)
+    b.add(Inst { op: .Ref, flag: caseless, a: group, b: b.flags & (RESTRICT | TURKISH) }, if caseless { 4 } else { 3 })
+}
+
+/// The groups in the list at the current item, and goes behind it. For a call, each once and in order.
+fn Builder.recurse(mut b: Builder, p: [u8], s: Scanner, group: u32) fails { Stop } {
+    b.add(Inst { op: .Recurse, a: group }, 3)
+    let list: Vec<u32> = []
+    loop {
+        let item = s.items[b.at]
+        if item.tag is .ListNumber {
+            if item.a > s.groups { fail Stop { code: 15, at: item.at.to_u64() } }
+            b.top_reference = std.num.max(b.top_reference, item.a)
+            list.push(item.a)
+        } else if item.tag is .ListName {
+            let .Some(i) = find_name(p, s.names, item.at, item.a) else { fail Stop { code: 15, at: item.at.to_u64() } }
+            for n in s.names { if n.first == i { list.push(n.number) } }
+        } else { break }
+        b.at += 1
+    }
+    list.sort()
+    list.dedup()
+    for n in list { b.add(Inst { op: .IfGroup, a: n }, 3) }
+    b.here.inner = 3 + 3 * list.len()
+    b.here.set_first = false
+    b.recursion = true
+    b.unknown()
+    b.here.old_first = b.here.own_first
+}
+
+/// The groups that `(*scs:` may look into, in the order they are given. Those it has already do nothing.
+fn Builder.scan_list(mut b: Builder, p: [u8], s: Scanner) fails { Stop } {
+    let start = b.at
+    while s.items[b.at].tag is .ListNumber | .ListName {
+        let item = s.items[b.at]
+        if item.tag is .ListNumber && item.a > s.groups { fail Stop { code: 15, at: item.at.to_u64() } }
+        if item.tag is .ListName && find_name(p, s.names, item.at, item.a) is .None { fail Stop { code: 15, at: item.at.to_u64() } }
+        b.at += 1
+    }
+    let seen: Vec<bool> = Vec.filled(s.groups.to_u64() + 1, false)
+    for k in start..b.at {
+        let item = s.items[k]
+        let number = item.a
+        if item.tag is .ListName {
+            let i = find_name(p, s.names, item.at, item.a) ?? 0
+            number = s.names[i].number
+            if s.names[i].twice {
+                let new = false
+                for n in s.names {
+                    if n.first == i && !seen[n.number.to_u64()] {
+                        seen[n.number.to_u64()] = true
+                        new = true
+                    }
+                }
+                if new {
+                    let count = b.refer_names(b.places[i])
+                    b.add(Inst { op: .IfName, a: b.places[i].to_u32(), b: count }, 5)
+                }
+                continue
+            }
+        }
+        b.top_reference = std.num.max(b.top_reference, number)
+        if seen[number.to_u64()] { continue }
+        seen[number.to_u64()] = true
+        b.add(Inst { op: .IfGroup, a: number }, 3)
+    }
+}
+
+/// A condition that is not an assertion.
+fn Builder.condition(mut b: Builder, i: Inst, units: u64) {
+    let define = i.op is .False && i.min == 0
+    b.open(.Cond, 0, !define)
+    b.code.push(i)
+    b.here.length += units
+    b.here.base += units
+    b.here.skip = units
+}
+
+fn Builder.named_condition(mut b: Builder, p: [u8], s: Scanner, item: Item) fails { Stop } {
+    let at = item.at.to_u64()
+    let recursion = item.tag is .CondRecName
+    let found = find_name(p, s.names, item.at, item.a)
+    let .Some(i) = found else {
+        // `R` with digits is about a recursion only if there is no group of that name.
+        if !(item.tag is .CondRecNumber) { fail Stop { code: 15, at } }
+        let n: u32 = 0
+        for j in 1..item.a.to_u64() {
+            n = n * 10 + (p[at + j] - '0').to_u32()
+            if n > MAX_GROUP { fail Stop { code: 61, at: at + j } }
+        }
+        if n > s.groups { fail Stop { code: 15, at } }
+        // Without a number it is about any recursion.
+        return b.condition(Inst { op: .IfRecursion, a: if n == 0 { ANY_GROUP } else { n } }, 3)
+    }
+    let n = s.names[i]
+    if !n.twice {
+        b.top_reference = std.num.max(b.top_reference, n.number)
+        return b.condition(Inst { op: if recursion { .IfRecursion } else { .IfGroup }, a: n.number }, 3)
+    }
+    let count = b.refer_names(b.places[i])
+    b.condition(Inst { op: if recursion { .IfRecursionName } else { .IfName }, a: b.places[i].to_u32(), b: count }, 5)
+}
+
+/// Any recursion, as the number in `IfRecursion`.
+priv const ANY_GROUP: u32 = 0xffff
+
+fn Builder.open(mut b: Builder, op: Op, number: u32, counts: bool) {
+    if is_assertion(op) { b.assertions += 1 }
+    b.here.inner = 0
+    let start = b.code.len()
+    b.code.push(Inst { op, b: number })
+    let skip: u64 = if op is .Capture { 2 } else { 0 }
+    let new = Open { op, start, last: start, flags: b.flags, number, counts, vary: b.vary, length: 6 + skip, base: b.here.base + 3 + skip }
+    new.previous = start + 1
+    b.levels.push(b.here)
+    b.here = new
+}
+
+/// An alternative of a lookbehind starts with going back.
+fn Builder.go_back(mut b: Builder, length: u32) {
+    if length == 0 { return }
+    let least = b.here.least
+    let fixed = least == MAX_LOOKBEHIND || least == length
+    let units: u64 = if fixed { 3 } else { 5 }
+    b.code.push(if fixed { Inst { op: .Reverse, a: length } } else { Inst { op: .ReverseRange, a: least, b: length } })
+    b.here.length += units
+    b.here.written = units
+}
+
+/// Puts what is known about an alternative to what is known about its group.
+fn Builder.end_alternative(mut b: Builder) {
+    let h = b.here
+    if !h.filled { b.here.solid = false }
+    if h.alternatives == 1 {
+        b.here.first = h.own_first
+        b.here.last_unit = h.own_last
+        return
+    }
+    let first = h.first
+    let last = h.last_unit
+    let own_last = h.own_last
+    if first != h.own_first {
+        if first.known() && !last.known() { last = first }
+        first.flags = UNIT_NONE
+    }
+    if !first.known() && h.own_first.known() && !own_last.known() { own_last = h.own_first }
+    if last.flags & ~UNIT_VARY != own_last.flags & ~UNIT_VARY || last.c != own_last.c { last.flags = UNIT_NONE } else {
+        last.flags |= own_last.flags
+    }
+    b.here.first = first
+    b.here.last_unit = last
+}
+
+fn Builder.next_alternative(mut b: Builder, length: u32) {
+    b.end_alternative()
+    let h = b.here
+    let at = b.code.len()
+    b.code[h.last].a = (at - h.last).to_u32()
+    b.code.push(Inst { op: .Alt })
+    b.here = Open {
+        last: at, alternatives: h.alternatives + 1, own_first: Unit {}, own_last: Unit {}, old_first: Unit {}, old_last: Unit {}, set_first: false,
+        accepted: false, matched: false, was_matched: false, filled: false, previous: at + 1, length: h.length + 3, written: 0, inner: 0, place: 0,
+        inner_solid: true, ..b.here
+    }
+    if is_assertion(h.op) && (h.op is .Behind | .BehindNot | .BehindLoose) { b.go_back(length) }
+}
+
+fn Builder.end_group(mut b: Builder) {
+    b.end_alternative()
+    let h = b.here
+    let at = b.code.len()
+    b.code[h.last].a = (at - h.last).to_u32()
+    b.code.push(Inst { op: .Ket, a: (at - h.start).to_u32() })
+    if b.levels.len() == 0 { return }
+    b.flags = h.flags
+    b.here = b.levels[b.levels.len() - 1]
+    b.levels.truncate(b.levels.len() - 1)
+    b.here.length += h.length
+    b.here.written = 6
+    b.here.inner = h.length
+    b.here.inner_solid = h.solid
+    if is_assertion(h.op) { b.assertions -= 1 }
+    let first = h.first
+    let last = h.last_unit
+    if h.op is .Cond {
+        let condition = b.code[h.start + 1]
+        let define = condition.op is .False && condition.min == 0
+        if h.alternatives > if define { 1 } else { 2 } {
+            if b.later is .None { b.later = .Some(Stop { code: if define { 54 } else { 27 }, at: b.here.place }) }
+        }
+        if define { return }
+        if h.alternatives == 1 {
+            first.flags = UNIT_NONE
+            last.flags = UNIT_NONE
+        } else if h.solid { b.here.matched = true }
+    } else if h.counts && h.solid { b.here.matched = true }
+    b.remember()
+    b.here.set_first = false
+    if !is_assertion(h.op) {
+        if b.here.own_first.flags == UNIT_UNSET && first.flags != UNIT_UNSET {
+            if first.known() {
+                b.here.own_first = first
+                b.here.set_first = true
+            } else { b.here.own_first.flags = UNIT_NONE }
+            b.here.old_first.flags = UNIT_NONE
+        } else if first.known() && !last.known() { last = Unit { c: first.c, flags: first.flags | if h.vary { UNIT_VARY } else { 0 } } }
+        if last.known() { b.here.own_last = last }
+    } else if h.op is .Ahead | .AheadLoose && first.known() && last.known() { b.here.own_last = last }
+}
+
+fn Builder.insert(mut b: Builder, at: u64, i: Inst) {
+    let rest = b.code[at..].to_vec()
+    b.code.truncate(at)
+    b.code.push(i)
+    b.code.append_copy(rest)
+}
+
+fn Builder.again(mut b: Builder, from: u64, count: u64) { for i in from..from + count { b.code.push(b.code[i]) } }
+
+/// Puts a group of its own around all from `at` on.
+fn Builder.wrap(mut b: Builder, at: u64, op: Op, ket: Op) {
+    let size = (b.code.len() - at + 1).to_u32()
+    b.insert(at, Inst { op, a: size })
+    b.code.push(Inst { op: ket, a: size })
+    b.count(6)
+}
+
+/// Counts `times` copies of something. If that is too much for PCRE2 to add up, it stops there. If it is
+/// only more than a pattern can have, that is said at the next item, and nothing is to be copied.
+fn Builder.count_copies(mut b: Builder, times: u64, units: u64, end: u64) fails { Stop } {
+    let sum = times * units
+    if b.here.length + sum > MAX_SUM { fail Stop { code: 20, at: end } }
+    b.here.length += sum
+}
+
+fn Builder.repeat(mut b: Builder, item: Item, end: u64) fails { Stop } {
+    let min = item.a
+    let max = item.b
+    let how: How = match item.how {
+        .Possessive => .Possessive,
+        .Greedy => if b.flags & UNGREEDY != 0 { .Lazy } else { .Greedy },
+        .Lazy => if b.flags & UNGREEDY != 0 { .Greedy } else { .Lazy },
+    }
+    if b.here.was_matched && min > 0 { b.here.matched = true }
+    if min == 0 {
+        b.here.own_first = b.here.old_first
+        b.here.own_last = b.here.old_last
+    }
+    let at = b.here.previous
+    let op = b.code[at].op
+    if op is .Recurse || is_group(op) {
+        let start = at
+        let least = min
+        let most = max
+        if op is .Recurse && !(min == 1 && max == 1 && !(how is .Possessive)) {
+            if min > 0 && !(min == 1 && max == ENDLESS) {
+                let size = b.code.len() - at
+                let copies = if min == max { min - 1 } else { min }
+                b.count_copies(copies.to_u64(), b.here.inner, end)?
+                if b.here.length > MAX_UNITS { return }
+                for _ in 0..copies {
+                    start = b.code.len()
+                    b.again(at, size)
+                }
+                if max != ENDLESS { most = max - min }
+                least = 0
+            }
+            if min != max || min == 0 {
+                b.wrap(start, .Bra, .Ket)
+                b.here.inner += 6
+                b.here.inner_solid = false
+                b.repeat_group(at, start, least, most, how, end)?
+            } else if how is .Possessive { b.wrap(at, .Once, .Ket) }
+        } else if !(op is .Recurse) { b.repeat_group(at, at, min, max, how, end)? }
+    } else if !(min == 1 && max == 1) { b.repeat_single(at, min, max, how) }
+    if min != max { b.vary = true }
+}
+
+/// An item that is one instruction only gets the counts.
+fn Builder.repeat_single(mut b: Builder, at: u64, min: u32, max: u32, how: How) {
+    let i = b.code[at]
+    let is_char = i.op is .Char | .NotChar
+    let utf = b.flags & UTF != 0
+    // What a repeat of it has besides the item itself, in units.
+    let whole = b.here.written
+    let body = if is_char { whole - 1 } else { whole }
+    if i.op is .Char && min > 1 && (!utf || i.a < 128) {
+        b.here.own_last = Unit { c: i.a, flags: (if b.vary { UNIT_VARY } else { 0 }) | if i.flag { UNIT_CASELESS } else { 0 } }
+    }
+    b.here.length -= whole
+    b.here.written = 0
+    if max == 0 {
+        // It is taken out, but PCRE2 has counted it.
+        b.here.length += whole
+        return b.code.truncate(at)
+    }
+    let endless = max == ENDLESS
+    b.code[at].min = min.to_u16()
+    b.code[at].max = if endless { 0 } else { max.to_u16() }
+    b.code[at].how = how
+    if i.op is .Class | .Ref | .RefName {
+        b.count(whole + if max == 1 || min < 2 && endless { 1 } else { 5 })
+        // A reference cannot be possessive itself.
+        if how is .Possessive && !(i.op is .Class) {
+            b.code[at].how = .Greedy
+            b.wrap(at, .Once, .Ket)
+        }
+        return
+    }
+    // PCRE2 has an instruction for the first and one for the others here, and only a group can hold both.
+    if how is .Possessive && min == 1 && !endless && !is_char {
+        b.code[at].how = .Greedy
+        b.wrap(at, .Once, .Ket)
+        b.here.length -= 6
+        b.here.written = 0
+    }
+    let up_to = 3 + body
+    let units = if min == 0 {
+        if endless || max == 1 { 1 + body } else { up_to }
+    } else if min == 1 {
+        if endless { 1 + body } else { whole + up_to + if how is .Possessive && !is_char { 6 } else { 0 } }
+    } else { up_to + if min == max { 0 } else if endless || max == min + 1 { 1 + body } else { up_to } }
+    b.count(units)
+}
+
+/// A group is repeated by copying it, unless there is no limit. Then the last copy goes back to its own
+/// start. `from` is where the item starts, and `at` where the group does, which differs for calls.
+fn Builder.repeat_group(mut b: Builder, from: u64, at: u64, min: u32, max: u32, how: How, end: u64) fails { Stop } {
+    let op = b.code[at].op
+    let possessive = how is .Possessive
+    if min == 1 && max == 1 && !possessive { return }
+    // An assertion says the same each time.
+    let limit = if max == ENDLESS && is_assertion(op) { min + 1 } else { max }
+    let endless = limit == ENDLESS
+    let nested = min == 0 && !endless && limit > 1
+    let unit = b.here.inner
+    let rest: u32 = if endless { 0 } else if min == 0 { std.num.max(limit, 1) - 1 } else { limit - min }
+    if min == 0 { b.count(if nested { 7 } else { 1 }) }
+    if min > 1 { b.count_copies((min - 1).to_u64(), unit, end)? }
+    if rest > 0 {
+        b.count_copies(rest.to_u64(), unit + 7, end)?
+        b.here.length -= 6
+    }
+    if b.here.length > MAX_UNITS { return }
+    // What is never true and has no other alternative does nothing, however often. But PCRE2 does not know
+    // that yet when it counts, and has the groups that a possessive repeat needs around it.
+    if op is .Cond && b.code[at + 1].op is .False && !(b.code[at + b.code[at].a.to_u64()].op is .Alt) {
+        if possessive && max != 0 { b.count(if endless && min > 1 { 12 } else { 6 }) }
+        return
+    }
+    let size = b.code.len() - at
+    let start = at
+    let zero: Op = if how is .Lazy { .ZeroMin } else { .ZeroMax }
+    let opened: Vec<u64> = []
+    if min == 0 {
+        b.insert(at, Inst { op: if max == 0 { .ZeroSkip } else { zero } })
+        if max == 0 { return }
+        start += 1
+        if nested {
+            b.insert(start, Inst { op: .Bra })
+            opened.push(start)
+            start += 1
+        }
+    } else if min > 1 {
+        if b.here.set_first && !b.here.own_last.known() { b.here.own_last = b.here.own_first }
+        for _ in 1..min { b.again(start, size) }
+    }
+    let wrapped = possessive
+    if endless {
+        let ket = b.code.len() - 1
+        let bra = ket - b.code[ket].a.to_u64()
+        if b.code[bra].op is .Once && possessive { b.code[bra].op = .Bra }
+        let again: Op = if how is .Lazy { .KetMin } else { .KetMax }
+        if b.code[bra].op is .Once | .ScriptRun { b.code[ket].op = again } else {
+            let single = b.code[bra].op is .Cond && !(b.code[bra + b.code[bra].a.to_u64()].op is .Alt)
+            if !b.here.inner_solid || single { b.code[bra].op = may_be_empty(b.code[bra].op) }
+            if possessive {
+                if b.code[bra].op is .Cond | .SCond { b.wrap(bra, if b.code[bra].op is .Cond { .BraPos } else { .SBraPos }, .KetPos) } else {
+                    b.code[bra].op = gives_nothing(b.code[bra].op)
+                    b.code[ket].op = .KetPos
+                }
+                if min == 0 { b.code[at].op = .ZeroPos }
+                if min < 2 { wrapped = false }
+            } else { b.code[ket].op = again }
+        }
+    } else {
+        for i in 0..rest {
+            b.code.push(Inst { op: zero })
+            if i + 1 < rest {
+                opened.push(b.code.len())
+                b.code.push(Inst { op: .Bra })
+            }
+            b.again(start, size)
+        }
+        while opened.len() > 0 {
+            let bra = opened[opened.len() - 1]
+            opened.truncate(opened.len() - 1)
+            let distance = (b.code.len() - bra).to_u32()
+            b.code[bra].a = distance
+            b.code.push(Inst { op: .Ket, a: distance })
+        }
+    }
+    if wrapped { b.wrap(from, .Once, .Ket) }
+}
+
+priv fn may_be_empty(op: Op) -> Op {
+    match op { .Bra => .SBra, .BraPos => .SBraPos, .Capture => .SCapture, .CapturePos => .SCapturePos, .Cond => .SCond, _ => op }
+}
+priv fn gives_nothing(op: Op) -> Op {
+    match op { .Bra => .BraPos, .SBra => .SBraPos, .Capture => .CapturePos, .SCapture => .SCapturePos, _ => op }
+}

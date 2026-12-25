@@ -1,0 +1,171 @@
+/// A compiled pattern: a list of instructions.
+///
+/// It is laid out like the text. A group is an instruction that opens it, an `Alt` before each further
+/// alternative and a `Ket` at its end, and each of them says how far it is to the next. The distances are
+/// relative, so that a group can be repeated by copying it.
+namespace regex
+
+@derive(Copy, Eq)
+priv enum Op {
+    End,
+    // One character. `a` is it and `b` its other case, or the same again.
+    Char, NotChar,
+    /// The types of characters. Possessive matching has a table in this order.
+    NotDigit, Digit, NotSpace, Space, NotWord, Word, Any, AllAny, AnyByte,
+    /// `a` is what is asked for and `b` the value.
+    NotProp, Prop,
+    AnyNewline, NotHspace, Hspace, NotVspace, Vspace, Cluster,
+    // Places. A dollar comes in two kinds, the second for lines.
+    LineEnd, End_, Dollar, DollarLine,
+    /// `a` is a place in the classes.
+    Class,
+    /// `a` is the number of a group. For the second, the first of `b` places in the table of names. The options
+    /// that change what is the same without case are in `b` too, for the second above 16 bits.
+    Ref, RefName,
+    Start, From, SetStart, Boundary, NotBoundary, Caret, CaretLine,
+    // Groups. `a` is the distance to the next alternative or to the end, `b` the number of a capturing one.
+    // `S` is for one that may match nothing, and `Pos` for one that is repeated and gives nothing back.
+    Bra, BraPos, Capture, CapturePos, Cond, SBra, SBraPos, SCapture, SCapturePos, SCond,
+    Ahead, AheadNot, Behind, BehindNot, AheadLoose, BehindLoose, Scan, Once, ScriptRun,
+    /// `a` is the distance to the next.
+    Alt,
+    /// `a` is the distance back to the start of the group. The last three repeat it.
+    Ket, KetMax, KetMin, KetPos,
+    /// How many characters a lookbehind goes back: `a`, or from `a` to `b`.
+    Reverse, ReverseRange,
+    // Conditions, and lists of groups. They have the fields of `Ref` and `RefName`.
+    IfGroup, IfName, IfRecursion, IfRecursionName, False, True,
+    // Before a group that need not be there.
+    ZeroMax, ZeroMin, ZeroPos, ZeroSkip,
+    /// `a` is the number of a group first, and then where it starts.
+    Recurse,
+    /// With `flag`, the name is `b` bytes at `a` in the pattern.
+    Mark, Commit, Prune, Skip, Then,
+    Fail, Accept, AcceptAssertion,
+    /// `a` is the number of a group that is still open where a match is accepted.
+    Close,
+}
+
+/// How an instruction for one character or a reference is repeated. `Once` is not at all.
+@derive(Copy, Eq)
+priv enum How { Once, Greedy, Lazy, Possessive }
+
+@derive(Copy, Eq)
+priv struct Inst {
+    op: Op,
+    how: How = .Once,
+    /// For a reference, without case. For a boundary, with the words of Unicode.
+    flag: bool = false,
+    /// How often. As a maximum, 0 stands for no limit.
+    min: u16 = 1,
+    max: u16 = 1,
+    a: u32 = 0,
+    b: u32 = 0,
+}
+
+/// What characters are in a class. Those below 256 are always in the map.
+@derive(Copy, Eq)
+priv enum Form {
+    /// None of the others.
+    Low,
+    /// All of the others.
+    High,
+    /// Those that one of the entries has.
+    Wide,
+    /// As `Mixed` entries work out.
+    Mixed,
+}
+
+@derive(Copy, Eq)
+priv struct Class {
+    map: [u64; 4],
+    form: Form,
+    /// For `Wide`, those that no entry has.
+    negated: bool = false,
+    /// PCRE2 would keep the map, and there is an entry that asks for a property. This decides
+    /// what is known about the start of a match.
+    mapped: bool = true,
+    property: bool = false,
+    /// The entries. Of `Wide`, the first `ranges` are in order.
+    from: u32 = 0,
+    count: u32 = 0,
+    ranges: u32 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum AskOp {
+    /// From `a` to `b`.
+    Range,
+    Has, HasNot,
+    /// In a mixed class: the `a` entries that follow are one operand, negated if `b` is 1.
+    Operand,
+    // What is done with the last two operands, or with the last.
+    And, Or, Xor, Not,
+}
+@derive(Copy, Eq)
+priv struct Ask { op: AskOp, a: u32 = 0, b: u32 = 0 }
+
+@inline
+priv fn in_map(map: [u64; 4], c: u32) -> bool { map[(c >> 6 & 3).to_u64()] >> (c & 63) & 1 != 0 }
+
+priv fn put(mut map: [u64; 4], c: u32) { map[(c >> 6 & 3).to_u64()] |= 1 << (c & 63).to_u64() }
+
+/// True if a class has a character from 256 on.
+priv fn in_wide(c: u32, class: Class, asks: Vec<Ask>) -> bool {
+    match class.form {
+        .Low => false,
+        .High => true,
+        .Wide => any_of(c, asks, class.from.to_u64(), class.count.to_u64(), class.ranges.to_u64()) != class.negated,
+        .Mixed => {
+            // The answers so far, the last one lowest. No more than 64 can be waiting.
+            let answers: u64 = 0
+            let i = class.from.to_u64()
+            let end = i + class.count.to_u64()
+            while i < end {
+                let e = asks[i]
+                i += 1
+                match e.op {
+                    .Operand => {
+                        let found = any_of(c, asks, i, e.a.to_u64(), 0) != (e.b == 1)
+                        answers = answers << 1 | if found { 1 } else { 0 }
+                        i += e.a.to_u64()
+                    }
+                    .Not => { answers ^= 1 }
+                    .And => { answers = answers >> 1 & (answers | ~1) }
+                    .Or => { answers = answers >> 1 | answers & 1 }
+                    .Xor => { answers = answers >> 1 ^ answers & 1 }
+                    _ => {}
+                }
+            }
+            answers & 1 != 0
+        }
+    }
+}
+
+priv fn any_of(c: u32, asks: Vec<Ask>, from: u64, count: u64, ranges: u64) -> bool {
+    let i = from
+    if ranges > 8 {
+        let low = from
+        let high = from + ranges
+        while low < high {
+            let mid = (low + high) / 2
+            if asks[mid].b < c { low = mid + 1 } else { high = mid }
+        }
+        if low < from + ranges && asks[low].a <= c { return true }
+        i = from + ranges
+    }
+    while i < from + count {
+        let e = asks[i]
+        let found = match e.op {
+            .Range => c >= e.a && c <= e.b,
+            .Has => has(c, e.a.to_u8(), e.b.to_u8()),
+            _ => !has(c, e.a.to_u8(), e.b.to_u8()),
+        }
+        if found { return true }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn in_class(c: u32, class: Class, asks: Vec<Ask>) -> bool { if c < 256 { in_map(class.map, c) } else { in_wide(c, class, asks) } }

@@ -1,0 +1,310 @@
+/// How far back each alternative of a lookbehind has to go.
+///
+/// This walks groups within groups, and follows references to groups elsewhere, with a stack of its
+/// own, because the depth is up to the pattern.
+namespace regex
+
+/// The furthest that a lookbehind can go. As the least length it says that all alternatives are fixed.
+priv const MAX_LOOKBEHIND: u32 = 65535
+/// The most that an alternative of variable length may go back.
+priv const MAX_VARIABLE: i64 = 255
+priv const MAX_ALTERNATIVES: u32 = 2001
+
+@derive(Copy, Eq)
+priv enum Walk {
+    /// Looks for lookbehinds, and stops where the group ends that it is in.
+    Search,
+    /// The alternatives of a lookbehind, or of any other group.
+    Behind, Group,
+    /// The items of one alternative.
+    Items,
+}
+
+@derive(Copy)
+priv struct Level {
+    walk: Walk,
+    /// Where a message points to: the innermost lookbehind.
+    place: u64,
+    /// How many groups are open in a search. For a group, its number.
+    number: u32 = 0,
+    /// The item that starts the lookbehind, or the one that called the group.
+    first: u64 = 0,
+    /// The item that starts the current alternative of a lookbehind.
+    start: u64 = 0,
+    called: bool = false,
+    variable: bool = false,
+    /// The lengths so far, and those of the last item, which a repeat needs.
+    max: i64 = 0,
+    min: i64 = 0,
+    last_max: i64 = 0,
+    last_min: i64 = 0,
+}
+
+@derive(Copy)
+priv struct Lengths { max: i64, min: i64 }
+
+pub struct Measure {
+    /// For each item that opens a group, the one that closes it.
+    priv closes: Vec<u64>,
+    /// For each group, the item that opens it first, and its lengths once they are known.
+    priv opens: Vec<u64>,
+    priv known: Vec<Option<Lengths>>,
+    priv levels: Vec<Level>,
+    priv at: u64,
+    priv alternatives: u32,
+    priv furthest: u32,
+}
+
+priv fn opens_group(t: Tag) -> bool {
+    match t {
+        .Capture | .NoCapture | .Atomic | .ScriptRun | .Scan | .Ahead | .AheadNot | .Behind | .BehindNot | .AheadLoose | .BehindLoose
+            | .CondAssert | .CondDefine | .CondNumber | .CondName | .CondRecNumber | .CondRecName | .CondVersion => true,
+        _ => false,
+    }
+}
+priv fn is_behind(t: Tag) -> bool { t is .Behind | .BehindNot | .BehindLoose }
+
+/// The entry of a name that starts at `at` in the pattern. If several groups have it, the first.
+priv fn find_name(p: [u8], names: Vec<Named>, at: u32, len: u32) -> Option<u64> {
+    let start = at.to_u64()
+    let name = p[start..start + len.to_u64()]
+    for i in 0..names.len() {
+        let n = names[i]
+        if n.first == i && n.len == name.len() && p[n.start..n.start + n.len] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// When PCRE2 looks for a group, it goes over all words of what it has read, and among them are the options
+/// that a setting like `(?i)` leads to. With `anchored`, that word can be the same as the one for the end
+/// of the pattern, which is 0 here, or as the start of a group, which is its number. It goes on from there.
+///
+/// `word` has the options that only `(*NO_AUTO_POSSESS)` and its like can set.
+priv fn mistaken(o: Options, flags: u32, move word: u32) -> Option<u32> {
+    if !o.anchored || word > 0xffff || flags & (UNGREEDY | UCP | EXTENDED_MORE) != 0 { return .None }
+    let bits: [(bool, u32); 9] = [
+        (flags & CASELESS != 0, 8), (o.dollar_endonly, 16), (flags & DOTALL != 0, 32), (flags & DUPNAMES != 0, 64), (flags & EXTENDED != 0, 128),
+        (o.firstline, 256), (flags & MULTILINE != 0, 1024), (o.never_utf, 4096), (flags & NO_CAPTURE != 0, 8192),
+    ]
+    for (set, bit) in bits { if set { word |= bit } }
+    if (word == 0) != (flags & UTF == 0) { return .None }
+    .Some(word)
+}
+
+/// Finds the lengths, and puts them into the items: `a` of a lookbehind and of each `Alt` in it is what
+/// the alternative behind it goes back, and `b` of the lookbehind is the least if they vary. The answer
+/// is the furthest.
+fn Scanner.measure(mut s: Scanner, p: [u8], options: Options, word: u32) -> u32 fails { Stop } {
+    let m = Measure { closes: [], opens: [], known: [], levels: [Level { walk: .Search, place: 0 }], at: 0, alternatives: 0, furthest: 0 }
+    for _ in 0..=s.groups {
+        m.opens.push(0)
+        m.known.push(.None)
+    }
+    let open: Vec<u64> = []
+    // Settings that are taken for a group or for the end, each with the group around it.
+    let ends: Option<u64> = .None
+    let wrong: Vec<(u64, u64)> = []
+    for i in 0..s.items.len() {
+        m.closes.push(0)
+        let item = s.items[i]
+        if item.tag is .Options && mistaken(options, item.a, word) is .Some(group) {
+            if open.len() > 0 { wrong.push((i, open[open.len() - 1])) }
+            if group == 0 { if ends is .None { ends = .Some(i) } } else if group <= s.groups && m.known[group.to_u64()] is .None {
+                m.opens[group.to_u64()] = ends ?? i
+                m.known[group.to_u64()] = .Some(Lengths { max: 0, min: 0 })
+            }
+        }
+        if opens_group(item.tag) {
+            open.push(i)
+            if item.tag is .Capture && m.known[item.a.to_u64()] is .None {
+                m.opens[item.a.to_u64()] = ends ?? i
+                m.known[item.a.to_u64()] = .Some(Lengths { max: 0, min: 0 })
+            }
+        } else if item.tag is .Close {
+            m.closes[open[open.len() - 1]] = i
+            open.truncate(open.len() - 1)
+        }
+    }
+    for k in mut m.known { k = .None }
+    for (i, around) in wrong { m.closes[i] = m.closes[around] }
+    loop {
+        let top = m.levels.len() - 1
+        let item = s.items[m.at]
+        if m.levels[top].walk is .Items {
+            m.item(p, mut s, item)?
+            // An alternative that is complete goes to what it is one of.
+            while m.levels[m.levels.len() - 1].walk is .Behind | .Group { m.finish(mut s.items, s.shared)? }
+            continue
+        }
+        if item.tag is .End { return m.furthest }
+        if is_behind(item.tag) {
+            m.behind(item)?
+            continue
+        }
+        if item.tag is .Close {
+            if m.levels[top].number == 0 {
+                // The end of an assertion ahead within a lookbehind. If it is repeated, that changes nothing.
+                m.levels.truncate(top)
+                if s.items[m.at + 1].tag is .Repeat { m.at += 1 }
+                m.add(0, 0)?
+                continue
+            }
+            m.levels[top].number -= 1
+        } else if opens_group(item.tag) { m.levels[top].number += 1 }
+        m.at += 1
+    }
+}
+
+fn Measure.place(m: Measure) -> u64 { m.levels[m.levels.len() - 1].place }
+fn Measure.stop(m: Measure, code: u32) -> Stop { Stop { code, at: m.place() } }
+
+fn Measure.behind(mut m: Measure, item: Item) fails { Stop } {
+    m.levels.push(Level { walk: .Behind, place: item.at.to_u64(), first: m.at, start: m.at, min: std.i64.MAX })
+    m.alternative()?
+}
+
+/// Starts with the items of an alternative, behind the item that is the current one.
+fn Measure.alternative(mut m: Measure) fails { Stop } {
+    if m.alternatives >= MAX_ALTERNATIVES { fail m.stop(35) }
+    m.alternatives += 1
+    m.levels.push(Level { walk: .Items, place: m.place() })
+    m.at += 1
+}
+
+/// Counts the current item and goes on behind it.
+fn Measure.add(mut m: Measure, max: i64, min: i64) fails { Stop } {
+    let top = m.levels.len() - 1
+    let level = m.levels[top]
+    if level.max + max > MAX_LOOKBEHIND.to_i64() { fail m.stop(87) }
+    m.levels[top] = Level { max: level.max + max, min: level.min + min, last_max: max, last_min: min, ..level }
+    m.at += 1
+}
+
+/// An alternative has ended at the current item.
+fn Measure.finish(mut m: Measure, mut items: Vec<Item>, shared: bool) fails { Stop } {
+    let top = m.levels.len() - 1
+    let level = m.levels[top]
+    let more = items[m.at].tag is .Alt
+    if level.walk is .Behind && more { m.levels[top].start = m.at }
+    if more { return m.alternative()? }
+    m.levels.truncate(top)
+    if level.walk is .Behind {
+        if level.variable && level.max > MAX_VARIABLE { fail Stop { code: 100, at: level.place } }
+        items[level.first].b = if level.variable { level.min.to_u32() } else { MAX_LOOKBEHIND }
+        // In a search it is one more item. Within another lookbehind it has no length.
+        if m.levels[top - 1].walk is .Search { m.at += 1 } else { m.add(0, 0)? }
+        return
+    }
+    if level.number > 0 && !shared { m.known[level.number.to_u64()] = .Some(Lengths { max: level.max, min: level.min }) }
+    if level.called { m.at = level.first }
+    m.add(level.max, level.min)?
+}
+
+/// Goes into the group whose items start behind `first`.
+fn Measure.group(mut m: Measure, items: Vec<Item>, number: u32, called: bool) fails { Stop } {
+    let from = m.at
+    if called { m.at = m.opens[number.to_u64()] }
+    m.levels.push(Level { walk: .Group, place: m.place(), number, first: from, called, max: -1, min: std.i64.MAX })
+    m.alternative()?
+    if called && items[m.opens[number.to_u64()]].tag is .Options {
+        // The second word of the setting counts as a character.
+        let top = m.levels.len() - 1
+        m.levels[top] = Level { max: 1, min: 1, last_max: 1, last_min: 1, ..m.levels[top] }
+    }
+}
+
+/// One item of an alternative.
+fn Measure.item(mut m: Measure, p: [u8], mut s: Scanner, item: Item) fails { Stop } {
+    match item.tag {
+        .Close | .Alt => m.end_items(mut s.items),
+        .Accept | .Fail => {
+            // Nothing behind these counts.
+            while !(s.items[m.at].tag is .Alt | .Close) { m.at = if opens_group(s.items[m.at].tag) { m.closes[m.at] + 1 } else { m.at + 1 } }
+            m.end_items(mut s.items)
+        }
+        .Char | .Dot | .Prop => m.add(1, 1)?,
+        .Class => {
+            let depth: u64 = 1
+            while depth > 0 {
+                m.at += 1
+                if s.items[m.at].tag is .Class { depth += 1 } else if s.items[m.at].tag is .ClassEnd { depth -= 1 }
+            }
+            m.add(1, 1)?
+        }
+        .Escape => match item.a {
+            'X' => { fail m.stop(25) }
+            'R' => m.add(2, 1)?,
+            'C' => if s.utf() { fail m.stop(36) } else { m.add(1, 1)? },
+            'A' | 'G' | 'K' | 'B' | 'b' | 'Z' | 'z' => m.add(0, 0)?,
+            _ => m.add(1, 1)?,
+        },
+        .Mark | .Commit | .Prune | .Skip | .Then | .Caret | .Dollar | .Options | .Callout => m.add(0, 0)?,
+        .Ahead | .AheadNot | .AheadLoose | .Scan => {
+            m.levels.push(Level { walk: .Search, place: m.place() })
+            m.at += 1
+        }
+        .Behind | .BehindNot | .BehindLoose => m.behind(item)?,
+        .Backref | .Recurse | .BackrefName | .RecurseName => m.call(p, s, item)?,
+        .CondDefine => {
+            m.at = m.closes[m.at]
+            m.add(0, 0)?
+        }
+        .Capture => {
+            if m.known[item.a.to_u64()] is .Some(l) {
+                m.at = m.closes[m.at]
+                return m.add(l.max, l.min)?
+            }
+            m.group(s.items, item.a, false)?
+        }
+        .NoCapture | .Atomic | .ScriptRun | .CondAssert | .CondNumber | .CondName | .CondRecNumber | .CondRecName | .CondVersion => m.group(s.items, 0, false)?,
+        .Repeat => {
+            if item.b == ENDLESS { fail m.stop(25) }
+            let top = m.levels.len() - 1
+            let level = m.levels[top]
+            let max = item.b.to_i64()
+            let min = item.a.to_i64()
+            // The item is in the sum once already.
+            if level.last_max != 0 && max != 0 && (0x7fff_ffff - level.max) / level.last_max < max - 1 { fail m.stop(87) }
+            if min == 0 { m.levels[top].min -= level.last_min }
+            if max == 0 { m.levels[top].max -= level.last_max }
+            m.add(if max == 0 { 0 } else { (max - 1) * level.last_max }, if min == 0 { 0 } else { (min - 1) * level.last_min })?
+        }
+        _ => { fail m.stop(25) }
+    }
+}
+
+/// Hands the lengths of an alternative to its group.
+fn Measure.end_items(mut m: Measure, mut items: Vec<Item>) {
+    let top = m.levels.len() - 1
+    let own = m.levels[top]
+    m.levels.truncate(top)
+    let of = m.levels[top - 1]
+    m.levels[top - 1] = Level {
+        max: std.num.max(of.max, own.max), min: std.num.min(of.min, own.min), variable: of.variable || own.max != own.min, ..of
+    }
+    if of.walk is .Behind {
+        items[of.start].a = own.max.to_u32()
+        m.furthest = std.num.max(m.furthest, own.max.to_u32())
+    }
+}
+
+/// A reference to a group is as long as the group.
+fn Measure.call(mut m: Measure, p: [u8], s: Scanner, item: Item) fails { Stop } {
+    let group = item.a
+    let at = item.at.to_u64()
+    let back = item.tag is .Backref | .BackrefName
+    if item.tag is .BackrefName | .RecurseName {
+        let .Some(i) = find_name(p, s.names, item.at, item.a) else { fail Stop { code: 15, at } }
+        group = s.names[i].number
+        if back && s.names[i].twice { fail m.stop(25) }
+    }
+    if back && s.shared { fail m.stop(25) }
+    if group > s.groups { fail Stop { code: 15, at: if back && group < 10 { s.first_reference[group.to_u64()].to_u64() } else { at } } }
+    if group == 0 { fail m.stop(25) }
+    let open = m.opens[group.to_u64()]
+    if m.closes[open] == 0 { fail m.stop(90) }
+    if m.at > open && m.at < m.closes[open] { fail m.stop(25) }
+    for l in m.levels { if l.called && m.opens[l.number.to_u64()] == open { fail m.stop(25) } }
+    if m.known[group.to_u64()] is .Some(l) { return m.add(l.max, l.min)? }
+    m.group(s.items, group, true)?
+}

@@ -1,0 +1,884 @@
+/// The loop that carries out the instructions.
+namespace regex
+
+/// The fewest characters that a repeat goes over before it pauses.
+priv const LEAST_CHUNK: u64 = 64
+
+/// Goes on until there is a result or no steps are left. Returns one of the codes in `machine.blood`.
+fn Run.go(mut r: Run, p: Pattern, d: [u8]) -> u8 {
+    let at = r.at
+    let pc = r.pc
+    let depth = r.depth
+    let code = r.code
+    let out = PAUSED
+    loop {
+        if r.left <= 0 { break }
+        r.left -= 1
+        if code != GOES {
+            // Back to the last choice.
+            if at > r.used { r.used = at }
+            let .Some(popped) = r.stack.try_pop() else {
+                r.undo(0)
+                out = code
+                break
+            }
+            let e = popped
+            r.undo(e.trail.to_u64())
+            r.open = e.open
+            r.opens.truncate(e.opens.to_u64())
+            at = e.at
+            depth = e.depth
+            if code != NO {
+                code = r.catch(p, mut e, code)
+                if code != NO { continue }
+            }
+            pc = e.pc.to_u64()
+            code = GOES
+            match e.kind {
+                .Less => {
+                    // The item that follows says where it is of use to go on.
+                    let next = p.code[pc + 1]
+                    if next.op is .Char && next.min > 0 && (next.a < 128 || !p.utf) && !p.recursion && depth.to_u64() + 1 < r.depth_limit {
+                        while at > e.rest && r.calls < r.match_limit && (at >= r.end || d[at].to_u32() != next.a && d[at].to_u32() != next.b) {
+                            at = p.less(d, pc, e.rest, at)
+                            r.calls += 1
+                            r.left -= 1
+                            if r.left <= 0 {
+                                r.choose(.Less, pc, at, e.rest, depth)
+                                code = NO
+                                break
+                            }
+                        }
+                        if code != GOES { continue }
+                    }
+                    if at > e.rest {
+                        r.choose(.Less, pc, p.less(d, pc, e.rest, at), e.rest, depth)
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                    } else if r.calls > r.match_limit {
+                        out = TOO_MANY
+                        break
+                    }
+                    pc += 1
+                }
+                .LessClass => {
+                    let next = p.code[pc + 1]
+                    if next.op is .Char && next.min > 0 && (next.a < 128 || !p.utf) && !p.recursion && depth.to_u64() + 1 < r.depth_limit {
+                        while at > e.rest && r.calls < r.match_limit && (at >= r.end || d[at].to_u32() != next.a && d[at].to_u32() != next.b) {
+                            at = back_as(d, 0, at, p.utf)
+                            r.calls += 1
+                            r.left -= 1
+                            if r.left <= 0 {
+                                r.choose(.LessClass, pc, at, e.rest, depth)
+                                code = NO
+                                break
+                            }
+                        }
+                        if code != GOES { continue }
+                    }
+                    // A class is given up behind its last try and not in it, which only the counts can tell.
+                    if at > e.rest { r.choose(.LessClass, pc, back_as(d, 0, at, p.utf), e.rest, depth) }
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 1
+                }
+                .More => {
+                    let i = p.code[pc]
+                    let next = p.code[pc + 1]
+                    let literal = next.op is .Char && next.min > 0 && (next.a < 128 || !p.utf) && !p.recursion && depth.to_u64() + 1 < r.depth_limit
+                    let rest = e.rest
+                    loop {
+                        if rest == 0 {
+                            code = NO
+                            break
+                        }
+                        // Unlike all others, a lazy `\C` takes whole characters in UTF-8.
+                        let to = if i.op is .AnyByte && at < r.end { at + decode(d, at).len } else { p.one(d, i, at, r.end) }
+                        if to == NOWHERE {
+                            if p.recursion { r.used = std.num.max(r.used, p.reach(d, i, at, r.end, .More)) }
+                            code = NO
+                            break
+                        }
+                        at = to
+                        rest -= 1
+                        if !literal || r.calls >= r.match_limit || at < r.end && (d[at].to_u32() == next.a || d[at].to_u32() == next.b) { break }
+                        r.calls += 1
+                        r.left -= 1
+                        if r.left <= 0 {
+                            r.choose(.More, pc, at, rest, depth)
+                            code = NO
+                            break
+                        }
+                    }
+                    if code != GOES { continue }
+                    if rest > 0 { r.choose(.More, pc, at, rest, depth) }
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 1
+                }
+                .MoreRef => {
+                    let i = p.code[pc]
+                    let to = if e.rest == 0 { NOWHERE } else { r.refer(p, d, i, r.group_of(p, i), at) }
+                    if to == NOWHERE {
+                        code = NO
+                        continue
+                    }
+                    at = to
+                    r.choose(.MoreRef, pc, at, e.rest - 1, depth)
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 1
+                }
+                .Same => {
+                    let group = r.group_of(p, p.code[pc])
+                    let from = r.captures[group * 2]
+                    let to = r.captures[group * 2 + 1]
+                    if to < from {
+                        // PCRE2 goes on forward from here, out of the subject and up to the limit.
+                        at += from - to
+                        if at > r.end {
+                            out = TOO_MANY
+                            break
+                        }
+                    } else if at < e.rest + (to - from) {
+                        code = NO
+                        continue
+                    } else { at -= to - from }
+                    r.choose(.Same, pc, at, e.rest, depth)
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 1
+                }
+                .Vary => {
+                    if at == e.rest {
+                        code = NO
+                        continue
+                    }
+                    // The lengths differ, so this looks again where the one before ended.
+                    let i = p.code[pc]
+                    let group = r.group_of(p, i)
+                    let place = e.rest
+                    loop {
+                        let to = r.refer(p, d, i, group, place)
+                        if to >= at { break }
+                        place = to
+                        r.left -= 1
+                    }
+                    at = place
+                    r.choose(.Vary, pc, at, e.rest, depth)
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 1
+                }
+                .Again => { pc += 1 }
+                .Behind => { pc -= p.code[pc].a.to_u64() }
+                .Around => { pc = group_end(p.code, pc + 1) + 1 }
+                .Into => { pc += 1 }
+                .Branch => {
+                    pc += p.code[pc].a.to_u64()
+                    if p.code[pc + p.code[pc].a.to_u64()].op is .Alt {
+                        r.choose(.Branch, pc, at, 0, depth)
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                    }
+                    pc += 1
+                }
+                .Group | .Assert | .Refuse | .Look => {
+                    let next = pc + p.code[pc].a.to_u64()
+                    if p.code[next].op is .Alt {
+                        let group = p.code[e.rest]
+                        if e.kind is .Look {
+                            pc = next
+                            r.look(p, e.rest, next, mut at, depth)
+                        } else { r.alternative(p.code, e.kind, e.rest, next, what_of(group), at, depth) }
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        pc = next + 1
+                    } else if e.kind is .Refuse { pc = next + 1 } else { code = NO }
+                }
+                .Condition => {
+                    let next = pc + p.code[pc].a.to_u64()
+                    if p.code[next].op is .Alt {
+                        r.alternative(p.code, .Condition, e.rest, next, DECIDES, at, depth)
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        pc = next + 1
+                    } else {
+                        pc = decide(p.code, e.rest, next + 1, !is_positive(p.code[e.rest + 1].op))
+                        if p.code[e.rest].op is .SCond && r.scope(at, mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                    }
+                }
+                .Possess => {
+                    let next = pc + p.code[pc].a.to_u64()
+                    if p.code[next].op is .Alt {
+                        let group = e.rest / 2
+                        r.choose(.Possess, next, at, e.rest, depth)
+                        r.record(Record {
+                            at, used: 0, around: r.open, height: r.stack.len().to_u32() - 1, depth, what: possess_what(p.code[group]), trail: 0, pc: 0,
+                        })
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        pc = next + 1
+                    } else if e.rest & 1 != 0 { pc = next + 1 } else { code = NO }
+                }
+                .Call => {
+                    let next = e.rest + p.code[e.rest].a.to_u64()
+                    if p.code[next].op is .Alt {
+                        r.call(p, pc, next, at, depth, r.note(e.trail))
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        pc = next + 1
+                    } else { code = NO }
+                }
+                .Nearer => {
+                    if e.rest == 0 {
+                        code = NO
+                        continue
+                    }
+                    at = if p.utf { after(d, at, r.end) } else { at + 1 }
+                    r.choose(.Nearer, pc, at, e.rest - 1, depth)
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 1
+                }
+                .Mark => { code = NO }
+                .Commit => { code = r.verb(COMMITS) }
+                .Prune => { code = r.verb(PRUNES) }
+                .Skip => {
+                    r.skip_to = at
+                    code = r.verb(SKIPS)
+                }
+                .SkipTo => {
+                    r.skip_to = pc
+                    code = r.verb(SKIPS_TO)
+                }
+                .Then => {
+                    r.then_at = pc
+                    code = r.verb(THENS)
+                }
+            }
+            continue
+        }
+
+        let i = p.code[pc]
+        match i.op {
+            .Char | .NotChar | .NotDigit | .Digit | .NotSpace | .Space | .NotWord | .Word | .Any | .AllAny | .AnyByte | .NotProp | .Prop
+                | .AnyNewline | .NotHspace | .Hspace | .NotVspace | .Vspace | .Cluster | .Class => {
+                if i.min == 1 && i.max == 1 {
+                    let to = p.one(d, i, at, r.end)
+                    if to == NOWHERE {
+                        if p.recursion { at = p.reach(d, i, at, r.end, .Single) }
+                        code = NO
+                        continue
+                    }
+                    at = to
+                    pc += 1
+                    continue
+                }
+                let low = r.low
+                let room = r.room
+                if !r.partial {
+                    // Those that have to be there go up to the next first byte of a character for these two.
+                    let across = p.utf && i.op is .NotSpace | .NotWord && (i.min > 1 || i.max == 0)
+                    // The first of up to some is a single one.
+                    let first = if p.utf && i.flag && i.min == 1 && i.max > 1 { Inst { max: 1, ..i } } else { i }
+                    let n: u16 = 0
+                    let from = at
+                    while n < i.min {
+                        let to = p.one(d, first, at, r.end)
+                        if to == NOWHERE {
+                            if p.recursion {
+                                // Those that match everything are not tried if there is not enough left.
+                                at = if i.op is .AnyByte || i.op is .AllAny && !p.utf { from } else {
+                                    p.reach(d, i, at, r.end, if i.min == 1 && i.max > 1 { .Single } else { .Least })
+                                }
+                            }
+                            code = NO
+                            break
+                        }
+                        at = if across { after(d, at, r.end) } else { to }
+                        n += 1
+                    }
+                    if code != GOES { continue }
+                    if i.min == i.max && i.max != 0 {
+                        pc += 1
+                        continue
+                    }
+                    low = at
+                    room = if i.max == 0 { NOWHERE } else { (i.max - i.min).to_u64() }
+                    if i.how is .Lazy {
+                        r.choose(.More, pc, at, room, depth)
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        pc += 1
+                        continue
+                    }
+                }
+                let chunk = std.num.min(room, std.num.max(r.left.to_u64() * 8, LEAST_CHUNK))
+                let most = chunk
+                at = p.many(d, i, at, r.end, i.max == 0, mut most)
+                r.left -= ((chunk - most) / 8).to_i64()
+                r.partial = false
+                if most == 0 && chunk < room {
+                    r.partial = true
+                    r.low = low
+                    r.room = if i.max == 0 { NOWHERE } else { room - chunk }
+                    continue
+                }
+                if i.how is .Possessive {
+                    pc += 1
+                    continue
+                }
+                if i.op is .Class || at > low {
+                    r.choose(if i.op is .Class { .LessClass } else { .Less }, pc, at, low, depth)
+                    // The choice is taken back at once. Nothing has failed at `at`, so that does not count for `used`.
+                    at = 0
+                    code = NO
+                } else { pc += 1 }
+            }
+            .Ref | .RefName => {
+                let group = r.group_of(p, i)
+                let low = r.low
+                let room = r.room
+                if !r.partial {
+                    if i.min == 1 && i.max == 1 {
+                        let to = r.refer(p, d, i, group, at)
+                        if to == NOWHERE { code = NO } else {
+                            at = to
+                            pc += 1
+                        }
+                        continue
+                    }
+                    let from = r.captures[group * 2]
+                    if has_captured(from) && from == r.captures[group * 2 + 1] || !has_captured(from) && i.min == 0 {
+                        pc += 1
+                        continue
+                    }
+                    let n: u16 = 0
+                    while n < i.min {
+                        let to = r.refer(p, d, i, group, at)
+                        if to == NOWHERE {
+                            code = NO
+                            break
+                        }
+                        at = to
+                        n += 1
+                    }
+                    if code != GOES { continue }
+                    if i.min == i.max && i.max != 0 {
+                        pc += 1
+                        continue
+                    }
+                    low = at
+                    room = if i.max == 0 { NOWHERE } else { (i.max - i.min).to_u64() }
+                    if i.how is .Lazy {
+                        r.choose(.MoreRef, pc, at, room, depth)
+                        if r.enter(mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        pc += 1
+                        continue
+                    }
+                    r.same = true
+                }
+                r.partial = false
+                // `\C` can split a character and what goes back over it does not stop there, so a group can
+                // end before its start.
+                let from = r.captures[group * 2]
+                let len = if r.captures[group * 2 + 1] < from { NOWHERE } else { r.captures[group * 2 + 1] - from }
+                while room > 0 {
+                    let to = r.refer(p, d, i, group, at)
+                    if to == NOWHERE { break }
+                    if to - at != len { r.same = false }
+                    if to == at { break }
+                    at = to
+                    room -= 1
+                    r.left -= 1
+                    if r.left <= 0 {
+                        r.partial = true
+                        break
+                    }
+                }
+                if r.partial {
+                    r.low = low
+                    r.room = room
+                    continue
+                }
+                r.choose(if r.same { .Same } else { .Vary }, pc, at, low, depth)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .Bra => {
+                // Only what is around the whole pattern has a frame for its last alternative, and with
+                // `(*THEN)` all have.
+                let next = p.code[pc + i.a.to_u64()].op is .Alt
+                if p.then || depth == 0 { r.alternative(p.code, .Group, pc, pc, 0, at, depth) } else if next {
+                    r.choose(.Branch, pc, at, 0, depth)
+                } else {
+                    pc += 1
+                    continue
+                }
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .Capture | .SCapture | .SBra | .Once | .ScriptRun => {
+                r.alternative(p.code, .Group, pc, pc, what_of(i), at, depth)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .BraPos | .SBraPos | .CapturePos | .SCapturePos | .ZeroPos => {
+                let zero: u64 = if i.op is .ZeroPos { 1 } else { 0 }
+                pc += zero
+                r.possess(p.code[pc], pc, at, depth, zero)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .Ahead | .Behind | .AheadLoose | .BehindLoose | .AheadNot | .BehindNot => {
+                let kind: Kind = if i.op is .AheadNot | .BehindNot { .Refuse } else { .Assert }
+                r.alternative(p.code, kind, pc, pc, PLAIN, at, depth)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .Scan => {
+                let next = pc + 1
+                while p.code[next].op is .IfGroup | .IfName { next += 1 }
+                if !r.look(p, pc, pc, mut at, depth) {
+                    code = NO
+                    continue
+                }
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc = next
+            }
+            .Cond | .SCond => {
+                let c = p.code[pc + 1]
+                if c.op is .Ahead | .Behind | .AheadNot | .BehindNot {
+                    r.alternative(p.code, .Condition, pc, pc + 1, DECIDES, at, depth)
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc += 2
+                    continue
+                }
+                pc = decide(p.code, pc, pc + 2, r.holds(p, c))
+                if i.op is .SCond && r.scope(at, mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+            }
+            .Alt => {
+                r.ended = pc
+                pc += i.a.to_u64()
+                while p.code[pc].op is .Alt { pc += p.code[pc].a.to_u64() }
+            }
+            .Ket | .KetMax | .KetMin | .KetPos => {
+                let from = pc - i.a.to_u64()
+                let ended = if r.ended == 0 { pc } else { r.ended }
+                r.ended = 0
+                let g = p.code[from]
+                let started = NOWHERE
+                if g.op is .Bra {
+                    if r.called == 0 && p.code[pc + 1].op is .End {
+                        let n = r.close()
+                        pc = r.come_back(p, n)
+                        continue
+                    }
+                } else if !(g.op is .Cond) {
+                    let index = r.open.to_u64()
+                    let n = r.close()
+                    started = n.at
+                    if g.op is .Behind | .BehindNot | .BehindLoose && at != n.at && is_range(p.code, from, ended) {
+                        code = NO
+                        continue
+                    }
+                    if n.what == DECIDES {
+                        // The condition is decided, and nothing in it is tried again.
+                        let e = r.stack[n.height.to_u64()]
+                        if at > r.used { r.used = at }
+                        r.set_start(r.value_at(SLOT_START, e.trail.to_u64(), r.start))
+                        r.stack.truncate(n.height.to_u64())
+                        r.opens.truncate(index)
+                        at = n.at
+                        depth = n.depth
+                        pc = decide(p.code, e.rest, pc + 1, is_positive(g.op))
+                        if p.code[e.rest].op is .SCond && r.scope(at, mut depth) {
+                            out = r.why(depth)
+                            break
+                        }
+                        continue
+                    }
+                    match g.op {
+                        .Capture | .SCapture | .CapturePos | .SCapturePos => {
+                            if r.called == g.b {
+                                pc = r.come_back(p, n)
+                                continue
+                            }
+                            r.capture(g.b, n.at, at)
+                        }
+                        .Once => {
+                            r.cut(p.code, n.height.to_u64())
+                            r.opens.truncate(index)
+                        }
+                        .Ahead | .Behind => {
+                            if at > r.used { r.used = at }
+                            at = n.at
+                            r.cut(p.code, n.height.to_u64())
+                            r.opens.truncate(index)
+                        }
+                        .AheadLoose | .BehindLoose => {
+                            if at > r.used { r.used = at }
+                            at = n.at
+                        }
+                        .AheadNot | .BehindNot => {
+                            // It matched, so this fails, and what was before it is tried next.
+                            if at > r.used { r.used = at }
+                            r.undo(r.stack[n.height.to_u64()].trail.to_u64())
+                            r.stack.truncate(n.height.to_u64())
+                            at = n.at
+                            code = NO
+                            continue
+                        }
+                        .Scan => {
+                            r.set_view(n.used, r.noteol)
+                            at = n.at
+                            if r.enter(mut depth) {
+                                out = r.why(depth)
+                                break
+                            }
+                        }
+                        .ScriptRun => {
+                            if !is_script_run(d, n.at, at, p.utf) {
+                                code = NO
+                                continue
+                            }
+                        }
+                        _ => {}
+                    }
+                    // The record is not needed any more if no choice can come back to it.
+                    if index + 1 == r.opens.len() && (r.stack.len() == 0 || r.stack[r.stack.len() - 1].opens.to_u64() <= index) {
+                        r.opens.truncate(index)
+                    }
+                    if i.op is .KetPos {
+                        if at > r.used { r.used = at }
+                        depth = n.depth
+                        r.stack.truncate(n.height.to_u64())
+                        r.opens.truncate(index)
+                        if at == n.at { pc += 1 } else {
+                            r.possess(g, from, at, depth, 1)
+                            if r.enter(mut depth) {
+                                out = r.why(depth)
+                                break
+                            }
+                            pc = from + 1
+                        }
+                        continue
+                    }
+                }
+                if !(i.op is .Ket) && at != started {
+                    let lazy = i.op is .KetMin
+                    r.choose(if lazy { .Behind } else { .Again }, pc, at, 0, depth)
+                    if r.enter(mut depth) {
+                        out = r.why(depth)
+                        break
+                    }
+                    pc = if lazy { pc + 1 } else { from }
+                } else { pc += 1 }
+            }
+            .ZeroMax => {
+                r.choose(.Around, pc, at, 0, depth)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .ZeroMin => {
+                r.choose(.Into, pc, at, 0, depth)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc = group_end(p.code, pc + 1) + 1
+            }
+            .ZeroSkip => { pc = group_end(p.code, pc + 1) + 1 }
+            .Recurse => {
+                let group = i.a.to_u64()
+                if r.is_loop(if group == 0 { 0 } else { p.code[group].b }, at) {
+                    out = LOOPS
+                    break
+                }
+                r.call(p, pc, group, at, depth, r.used)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc = group + 1
+            }
+            .Reverse => {
+                if p.utf {
+                    for _ in 0..i.a {
+                        if at <= r.checked {
+                            code = NO
+                            break
+                        }
+                        at = back(d, 0, at)
+                    }
+                } else if i.a.to_u64() > at { code = NO } else { at -= i.a.to_u64() }
+                pc += 1
+            }
+            .ReverseRange => {
+                let far: u32 = 0
+                let place = at
+                while far < i.b && place > 0 {
+                    place = back_as(d, 0, place, p.utf)
+                    far += 1
+                }
+                if far < i.a {
+                    if p.utf { at = place }
+                    code = NO
+                    continue
+                }
+                at = place
+                r.choose(.Nearer, pc, at, (far - i.a).to_u64(), depth)
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .Start => { if at == 0 { pc += 1 } else { code = NO } }
+            .Caret => { if at == 0 && !r.options.notbol { pc += 1 } else { code = NO } }
+            .CaretLine => {
+                let holds = if at == 0 { !r.options.notbol } else { at != r.end && newline_before(d, at, 0, p.newline, p.utf) != 0 }
+                if holds { pc += 1 } else { code = NO }
+            }
+            .Dollar | .LineEnd | .End_ => {
+                let holds = at >= r.end
+                if !holds && !(i.op is .End_) && !(i.op is .Dollar && p.options.dollar_endonly) {
+                    let len = newline_at(d, at, r.end, p.newline, p.utf)
+                    holds = len != 0 && at + len == r.end
+                }
+                if holds && !(i.op is .Dollar && r.noteol) { pc += 1 } else { code = NO }
+            }
+            .DollarLine => {
+                let holds = if at < r.end { newline_at(d, at, r.end, p.newline, p.utf) != 0 } else { !r.noteol }
+                if holds { pc += 1 } else { code = NO }
+            }
+            .From => { if at == r.offset { pc += 1 } else { code = NO } }
+            .SetStart => {
+                r.set_start(at)
+                pc += 1
+            }
+            .Boundary | .NotBoundary => {
+                let before = at != r.checked && at > 0 && is_word_in(decode_as(d, back_as(d, 0, at, p.utf), p.utf).c, i.flag)
+                let behind = false
+                if at < r.end {
+                    let x = decode_as(d, at, p.utf)
+                    behind = is_word_in(x.c, i.flag)
+                    let next = std.num.min(if p.utf { after(d, at, r.end) } else { at + 1 }, r.end)
+                    if next > r.used { r.used = next }
+                }
+                if (before != behind) == (i.op is .Boundary) { pc += 1 } else { code = NO }
+            }
+            .Mark | .Commit | .Prune | .Skip | .Then => {
+                if i.op is .Skip && i.flag {
+                    r.skips += 1
+                    if r.skips <= r.ignored {
+                        pc += 1
+                        continue
+                    }
+                }
+                if r.verbs {
+                    let kind: Kind = match i.op {
+                        .Mark => .Mark,
+                        .Commit => .Commit,
+                        .Prune => .Prune,
+                        .Then => .Then,
+                        _ => if i.flag { .SkipTo } else { .Skip },
+                    }
+                    r.choose(kind, pc, at, 0, depth)
+                }
+                if r.enter(mut depth) {
+                    out = r.why(depth)
+                    break
+                }
+                pc += 1
+            }
+            .Fail => { code = NO }
+            .Close => {
+                if r.called == NOT_CALLED {
+                    let k = r.open
+                    while k != NOT_OPEN && r.opens[k.to_u64()].what != CAPTURES | i.a { k = r.opens[k.to_u64()].around }
+                    if k == NOT_OPEN {
+                        out = BROKEN
+                        break
+                    }
+                    r.capture(i.a, r.opens[k.to_u64()].at, at)
+                }
+                pc += 1
+            }
+            .AcceptAssertion => {
+                if at > r.used { r.used = at }
+                code = r.accept(p, mut at, mut depth, mut pc)
+                if code >= FOUND {
+                    out = code
+                    break
+                }
+            }
+            .Accept | .End => {
+                if i.op is .Accept && r.called != NOT_CALLED {
+                    let k = r.open.to_u64()
+                    while r.opens[k].what & CALLS == 0 { k = r.opens[k].around.to_u64() }
+                    let n = r.opens[k]
+                    let next = r.come_back(p, n)
+                    if next != n.pc.to_u64() + 1 {
+                        out = BROKEN
+                        break
+                    }
+                    r.stack.truncate(n.height.to_u64())
+                    r.open = n.around
+                    r.opens.truncate(k)
+                    depth = n.depth
+                    pc = next
+                    continue
+                }
+                if at == r.start && (r.notempty || r.notempty_atstart && r.start == r.offset) {
+                    code = NO
+                    continue
+                }
+                out = if r.start < r.offset || r.start > at { BROKEN } else { FOUND }
+                break
+            }
+            .IfGroup | .IfName | .IfRecursion | .IfRecursionName | .False | .True => {
+                // Only reached where PCRE2 would find an instruction that it does not know.
+                out = BROKEN
+                break
+            }
+        }
+    }
+    r.at = at
+    r.pc = pc
+    r.depth = depth
+    r.code = code
+    out
+}
+
+/// Leaves the innermost group.
+@inline
+fn Run.close(mut r: Run) -> Record {
+    let n = r.opens[r.open.to_u64()]
+    r.open = n.around
+    n
+}
+
+@inline
+fn Run.verb(mut r: Run, code: u8) -> u8 {
+    r.verb_called = r.called
+    code
+}
+
+/// One item less of a repeat that goes back. It is not always one character.
+@inline
+fn Pattern.less(p: Pattern, d: [u8], pc: u64, low: u64, at: u64) -> u64 {
+    let op = p.code[pc].op
+    if op is .Cluster { return cluster_back(d, low, at, p.utf) }
+    let to = back_as(d, 0, at, p.utf)
+    if op is .AnyNewline && to > low && d[to] == '\n' && d[to - 1] == '\r' { to - 1 } else { to }
+}
+
+/// The group that a reference is to.
+@inline
+fn Run.group_of(r: Run, p: Pattern, i: Inst) -> u64 { if i.op is .Ref { i.a.to_u64() } else { r.named(p, i) } }
+
+/// What the last call noted about how far the subject was looked at, see [[Run.call]].
+fn Run.note(r: Run, trail: u32) -> u64 { r.trail[trail.to_u64() - 1].a }
+
+/// A group with a condition that may be empty gets a record, but nothing to try.
+fn Run.scope(mut r: Run, at: u64, mut depth: u32) -> bool {
+    r.record(Record { at, used: 0, around: r.open, height: r.stack.len().to_u32(), depth, what: PLAIN, trail: 0, pc: 0 })
+    r.enter(mut depth)
+}
+
+/// Starts a group that gives nothing back from its first alternative. Its choice says if it matched before.
+fn Run.possess(mut r: Run, g: Inst, group: u64, at: u64, depth: u32, matched: u64) {
+    let height = r.stack.len().to_u32()
+    r.choose(.Possess, group, at, group * 2 + matched, depth)
+    r.record(Record { at, used: 0, around: r.open, height, depth, what: possess_what(g), trail: 0, pc: 0 })
+}
+priv fn possess_what(g: Inst) -> u32 { if g.op is .CapturePos | .SCapturePos { CAPTURES | g.b } else { PLAIN } }
+
+/// Starts an alternative that looks into a group that is set already. False if none is.
+fn Run.look(mut r: Run, p: Pattern, scan: u64, alt: u64, mut at: u64, depth: u32) -> bool {
+    let k = scan + 1
+    let group: u64 = 0
+    loop {
+        let i = p.code[k]
+        if i.op is .IfGroup { group = i.a.to_u64() } else if i.op is .IfName { group = r.named(p, i) } else { return false }
+        if has_captured(r.captures[group * 2]) { break }
+        k += 1
+    }
+    let height = r.stack.len()
+    if r.verbs || p.code[alt + p.code[alt].a.to_u64()].op is .Alt { r.choose(.Look, alt, at, scan, depth) }
+    r.record(Record { at, used: r.end, around: r.open, height: height.to_u32(), depth, what: PLAIN, trail: 0, pc: 0 })
+    at = r.captures[group * 2]
+    r.set_view(r.captures[group * 2 + 1], false)
+    true
+}
+
+/// True if the alternative of the group at `from` that ends at `ended` starts with going back a variable
+/// number of characters.
+priv fn is_range(code: Vec<Inst>, from: u64, ended: u64) -> bool {
+    let at = from
+    while at + code[at].a.to_u64() < ended { at += code[at].a.to_u64() }
+    code[at + 1].op is .ReverseRange
+}
+
+priv fn is_word_in(c: u32, wide: bool) -> bool { if wide { has(c, ASK_WORD, 0) } else { c < 128 && is_word(c) } }

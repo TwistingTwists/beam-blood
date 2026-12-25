@@ -1,0 +1,312 @@
+/// Finds repeats that never have to give anything back.
+///
+/// In `\d+x` no digit is an `x`, so it is no use to try fewer digits. PCRE2 makes such repeats
+/// possessive, and mostly that only saves time. But it is wrong about some pairs, `\R+\s` and `\w+\p{Mn}`
+/// among them, and then it changes what matches. So this has to come to the same answers, right or wrong.
+namespace regex
+
+/// What the item of an instruction takes.
+priv struct Taken {
+    op: Op,
+    /// The characters, for `Char` and `NotChar`.
+    chars: Vec<u32> = [],
+    a: u32 = 0,
+    b: u32 = 0,
+    /// It can be left out. For the repeat that is looked at, it is greedy.
+    loose: bool = false,
+}
+
+/// A place from which the rest of the pattern is looked at.
+@derive(Copy)
+priv struct Path {
+    at: u64,
+    /// It is inside of a group that was entered on the way.
+    entered: bool = false,
+    /// Another start, which is counted.
+    new: bool = false,
+}
+
+priv const MAX_PATHS: i64 = 1000
+
+/// For the types from `NotDigit` to `Cluster`, the types from `NotDigit` to `DollarLine` that nothing they
+/// take can start with, as bits.
+priv const APART: [u32; 17] = [
+    0x040002, 0x1ea819, 0x1ea808, 0x040026, 0x040022, 0x1ea818, 0x040800, 0x040000, 0x040000, 0, 0, 0x04206a, 0x042000, 0x049826,
+    0x048800, 0x046026, 0x040000,
+]
+
+/// The place in that table.
+priv fn type_number(op: Op) -> Option<u32> {
+    match op {
+        .NotDigit => .Some(0),
+        .Digit => .Some(1),
+        .NotSpace => .Some(2),
+        .Space => .Some(3),
+        .NotWord => .Some(4),
+        .Word => .Some(5),
+        .Any => .Some(6),
+        .AllAny => .Some(7),
+        // 8 is `\C`, which is never looked at.
+        .NotProp => .Some(9),
+        .Prop => .Some(10),
+        .AnyNewline => .Some(11),
+        .NotHspace => .Some(12),
+        .Hspace => .Some(13),
+        .NotVspace => .Some(14),
+        .Vspace => .Some(15),
+        .Cluster => .Some(16),
+        .LineEnd => .Some(17),
+        .End_ => .Some(18),
+        .Dollar => .Some(19),
+        .DollarLine => .Some(20),
+        _ => .None,
+    }
+}
+
+/// How two properties are compared, from `ASK_CASED` to `ASK_UCNC`.
+@derive(Copy, Eq)
+priv enum Rule {
+    No,
+    /// Apart if neither is negated.
+    Both,
+    /// Two values of the same kind.
+    Values,
+    /// Apart if just one of them is negated.
+    One,
+    /// A group and a category, or the other way around.
+    Outer, Inner,
+    /// One of the kinds with groups of their own, and a group or a category.
+    LeftGroup, LeftCategory, RightGroup, RightCategory,
+}
+priv const RULES: [[Rule; 9]; 9] = [
+    [.One, .No, .No, .No, .No, .One, .Both, .No, .No],
+    [.No, .Values, .Outer, .No, .No, .RightGroup, .RightGroup, .RightGroup, .No],
+    [.No, .Inner, .Values, .No, .No, .RightCategory, .RightCategory, .RightCategory, .No],
+    [.No, .No, .No, .Values, .Values, .No, .No, .No, .No],
+    [.No, .No, .No, .Values, .Values, .No, .No, .No, .No],
+    [.One, .LeftGroup, .LeftCategory, .No, .No, .One, .Both, .No, .No],
+    [.Both, .LeftGroup, .LeftCategory, .No, .No, .Both, .One, .Both, .No],
+    [.No, .LeftGroup, .LeftCategory, .No, .No, .No, .Both, .One, .No],
+    [.No, .No, .No, .No, .No, .No, .No, .No, .One],
+]
+
+/// The groups that `ASK_ALNUM`, `ASK_SPACE` and `ASK_WORD` consist of as far as PCRE2 looks here, and a
+/// category that is in question.
+priv fn parts_of(kind: u32) -> (u8, u8, u8, u8) {
+    if kind == ASK_ALNUM.to_u32() { (GROUP_L, GROUP_N, GROUP_N, NL) } else if kind == ASK_SPACE.to_u32() { (GROUP_Z, GROUP_Z, GROUP_C, CC) } else {
+        (GROUP_L, GROUP_N, GROUP_P, PO)
+    }
+}
+
+/// `kind` has groups of its own, and `value` is a group or a category.
+priv fn parts_apart(kind: u32, positive: bool, value: u8, value_positive: bool, is_group: bool) -> bool {
+    let (x, y, z, c) = parts_of(kind)
+    let outside = if is_group { value != x && value != y && (value != z || !positive) } else {
+        let group = GROUP_OF[value.to_u64()]
+        group != x && group != y && (value != c || !positive)
+    }
+    value_positive && positive == outside
+}
+
+priv fn props_apart(l: Taken, r: Taken) -> bool {
+    let left = l.op is .Prop
+    let right = r.op is .Prop
+    let same = left == right
+    if l.a == 0 || l.a > 9 || r.a == 0 || r.a > 9 { return false }
+    let x = l.b.to_u8()
+    let y = r.b.to_u8()
+    match RULES[(l.a - 1).to_u64()][(r.a - 1).to_u64()] {
+        .No => false,
+        .Both => left && right,
+        .Values => (x == y) != same,
+        .One => !same,
+        .Outer => right && (GROUP_OF[y.to_u64()] != x) == same,
+        .Inner => left && (GROUP_OF[x.to_u64()] != y) == same,
+        .LeftGroup => parts_apart(l.a, left, y, right, true),
+        .LeftCategory => parts_apart(l.a, left, y, right, false),
+        .RightGroup => parts_apart(r.a, right, x, left, true),
+        .RightCategory => parts_apart(r.a, right, x, left, false),
+    }
+}
+
+/// True if a character does not have a property. A word is only letters, digits and `_` here.
+priv fn lacks(c: u32, t: Taken) -> bool {
+    let kind = t.a.to_u8()
+    let negated = t.op is .NotProp
+    if kind == ASK_BIDI || kind == ASK_FLAG || kind == ASK_UCNC || kind > ASK_FLAG { return false }
+    let found = if kind == ASK_WORD { has(c, ASK_ALNUM, 0) || c == '_' } else { has(c, kind, t.b.to_u8()) }
+    found == negated
+}
+
+/// What an instruction takes, or nothing if it is of another kind.
+priv fn taken(i: Inst) -> Option<Taken> {
+    let t = Taken { op: i.op, a: i.a, b: i.b, loose: !(i.how is .Once) && i.min == 0 }
+    match i.op {
+        .Char | .NotChar => {
+            t.chars.push(i.a)
+            if i.b != i.a { t.chars.push(i.b) }
+        }
+        .Prop | .NotProp => {
+            if i.a == ASK_SET.to_u32() {
+                t.op = if i.op is .Prop { .Char } else { .NotChar }
+                let at = i.b.to_u64()
+                while CASE_SETS[at] <= TOP {
+                    t.chars.push(CASE_SETS[at])
+                    at += 1
+                }
+            }
+        }
+        .Class => {}
+        // PCRE2 forgot this one.
+        .AnyByte => { return .None }
+        _ => if type_number(i.op) is .None { return .None },
+    }
+    .Some(t)
+}
+
+/// True if `t` does not take `c`.
+fn Builder.refuses(b: Builder, t: Taken, c: u32) -> bool {
+    match t.op {
+        .Char => !t.chars.contains(c),
+        .NotChar => t.chars.contains(c),
+        .Digit => !is_digit(c),
+        .NotDigit => is_digit(c),
+        .Space => !is_space(c),
+        .NotSpace => is_space(c),
+        .Word => !is_word(c),
+        .NotWord => is_word(c),
+        .Hspace => !is_hspace(c),
+        .NotHspace => is_hspace(c),
+        .Vspace | .AnyNewline | .Dollar | .LineEnd => !is_vspace(c),
+        .NotVspace => is_vspace(c),
+        .End_ => true,
+        .Prop | .NotProp => lacks(c, t),
+        .Class => !in_class(c, b.classes[t.a.to_u64()], b.asks),
+        _ => false,
+    }
+}
+
+/// True if `t` is a class that only its map says all about.
+fn Builder.is_small(b: Builder, t: Taken) -> bool {
+    t.op is .Class && match b.classes[t.a.to_u64()].form { .Low => true, .High => b.flags & UTF == 0, _ => false }
+}
+
+/// True if nothing that `x` takes is what `y` takes.
+fn Builder.apart(b: Builder, x: Taken, y: Taken) -> bool {
+    if x.op is .Char {
+        for c in x.chars { if !b.refuses(y, c) { return false } }
+        return true
+    }
+    if y.op is .Char {
+        for c in y.chars { if !b.refuses(x, c) { return false } }
+        return true
+    }
+    let first = b.is_small(x)
+    if first || b.is_small(y) {
+        let map = b.classes[if first { x.a } else { y.a }.to_u64()].map
+        let other = if first { y.op } else { x.op }
+        if other is .Class {
+            let class = b.classes[if first { y.a } else { x.a }.to_u64()]
+            if class.form is .Mixed || class.form is .Wide && class.property { return false }
+            if class.form is .Wide && !class.mapped { return !class.negated }
+            for i in 0..4 { if map[i] & class.map[i] != 0 { return false } }
+            return true
+        }
+        if !(other is .Digit | .NotDigit | .Space | .NotSpace | .Word | .NotWord) { return false }
+        for c in 0..=LAST_BYTE { if in_map(map, c) && !b.refuses(Taken { op: other }, c) { return false } }
+        return true
+    }
+    if x.op is .Prop | .NotProp && y.op is .Prop | .NotProp { return props_apart(x, y) }
+    if x.op is .Prop | .NotProp { return y.op is .End_ }
+    let .Some(row) = type_number(x.op) else { return false }
+    let .Some(column) = type_number(y.op) else { return false }
+    row.to_u64() < APART.len() && APART[row.to_u64()] >> column & 1 != 0
+}
+
+/// Looks at all that can follow at `from`. `left` is how many more places may be looked at in this pattern.
+fn Builder.nothing_back(b: Builder, base: Taken, from: u64, mut left: i64) -> bool {
+    let todo: Vec<Path> = [Path { at: from, new: true }]
+    while todo.try_pop() is .Some(path) {
+        if path.new {
+            left -= 1
+            if left <= 0 { return false }
+        }
+        let at = path.at
+        let entered = path.entered
+        loop {
+            while b.code[at].op is .Alt { at += b.code[at].a.to_u64() }
+            let i = b.code[at]
+            match i.op {
+                .End => {
+                    if !base.loose { return false }
+                    break
+                }
+                .Ket | .KetPos => {
+                    if !base.loose { return false }
+                    let bra = at - i.a.to_u64()
+                    match b.code[bra].op {
+                        .Capture | .SCapture | .CapturePos | .SCapturePos => if b.recursion { return false },
+                        .ScriptRun => if !(base.op is .Char) { return false },
+                        .Ahead | .AheadNot | .Once => {
+                            if entered { return false }
+                            break
+                        }
+                        .Behind | .BehindNot => {
+                            while !(b.code[bra].op is .Ket) {
+                                if b.code[bra + 1].op is .ReverseRange { return false }
+                                bra += b.code[bra].a.to_u64()
+                            }
+                            if entered { return false }
+                            break
+                        }
+                        .AheadLoose | .BehindLoose => { return false }
+                        _ => {}
+                    }
+                    at += 1
+                }
+                .Once | .Bra | .Capture => {
+                    let next = at + i.a.to_u64()
+                    if b.code[next].op is .Alt {
+                        // The last one goes on from here, after all others.
+                        let starts: Vec<u64> = [at + 1]
+                        while b.code[next].op is .Alt {
+                            starts.push(next + 1)
+                            next += b.code[next].a.to_u64()
+                        }
+                        todo.push(Path { at: starts.pop() ?? at, entered: true })
+                        while starts.try_pop() is .Some(start) { todo.push(Path { at: start, new: true }) }
+                        break
+                    }
+                    entered = true
+                    at += 1
+                }
+                .ZeroMax | .ZeroMin => {
+                    let next = at + 1
+                    if !(b.code[next].op is .Bra | .Capture | .Once) { return false }
+                    while !(b.code[next].op is .Ket | .KetMax | .KetMin | .KetPos) { next += b.code[next].a.to_u64() }
+                    todo.push(Path { at: at + 1, entered })
+                    todo.push(Path { at: next + 1, new: true })
+                    break
+                }
+                _ => {
+                    let .Some(t) = taken(i) else { return false }
+                    if !b.apart(base, t) { return false }
+                    if !t.loose { break }
+                    at += 1
+                }
+            }
+        }
+    }
+    true
+}
+
+fn Builder.make_possessive(mut b: Builder) {
+    let left = MAX_PATHS
+    for at in 0..b.code.len() {
+        let i = b.code[at]
+        if !(i.how is .Greedy | .Lazy) || i.min == i.max && i.max != 0 && !(i.op is .Class) { continue }
+        let .Some(base) = taken(i) else { continue }
+        base.loose = i.how is .Greedy
+        if b.nothing_back(base, at + 1, mut left) { b.code[at].how = .Possessive }
+    }
+}

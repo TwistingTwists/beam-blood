@@ -1,0 +1,136 @@
+/// What a character is, from the tables in `unicode_tables.blood`.
+namespace regex
+
+/// What a name in `\p{..}` asks for, the values of `PROPERTY_KINDS`.
+priv const ASK_ANY: u8 = 0
+/// Upper, lower or title case, `L&`.
+priv const ASK_CASED: u8 = 1
+priv const ASK_GROUP: u8 = 2
+priv const ASK_CATEGORY: u8 = 3
+priv const ASK_SCRIPT: u8 = 4
+priv const ASK_EXTENSIONS: u8 = 5
+priv const ASK_ALNUM: u8 = 6
+priv const ASK_SPACE: u8 = 7
+priv const ASK_WORD: u8 = 8
+priv const ASK_UCNC: u8 = 9
+priv const ASK_BIDI: u8 = 10
+priv const ASK_FLAG: u8 = 11
+/// Those that follow have no name. They come from POSIX classes and from characters with more than one
+/// other case.
+priv const ASK_GRAPH: u8 = 12
+priv const ASK_PRINT: u8 = 13
+priv const ASK_PUNCT: u8 = 14
+priv const ASK_XDIGIT: u8 = 15
+/// One of the sets in `CASE_SETS`, by its place there.
+priv const ASK_SET: u8 = 16
+
+priv const CC: u8 = 0
+priv const CF: u8 = 1
+priv const LL: u8 = 5
+priv const LT: u8 = 8
+priv const LU: u8 = 9
+priv const MN: u8 = 12
+priv const ND: u8 = 13
+priv const NL: u8 = 14
+priv const PC: u8 = 16
+priv const PO: u8 = 21
+priv const ZL: u8 = 27
+priv const ZP: u8 = 28
+
+/// The groups of categories, C, L, M, N, P, S and Z, for each category.
+priv const GROUP_OF: [u8; 30] = [
+    0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6,
+]
+priv const GROUP_C: u8 = 0
+priv const GROUP_L: u8 = 1
+priv const GROUP_N: u8 = 3
+priv const GROUP_P: u8 = 4
+priv const GROUP_S: u8 = 5
+priv const GROUP_Z: u8 = 6
+
+/// The row of a character in the tables that start with `ROW_`.
+@inline
+priv fn row(c: u32) -> u64 {
+    if c > TOP { return row(0xfffe) }
+    ROW_OF[BLOCK_OF[(c >> 7).to_u64()].to_u64() * 128 + (c & 127).to_u64()].to_u64()
+}
+
+@inline
+priv fn category(c: u32) -> u8 { ROW_CATEGORY[row(c)] }
+
+/// The one other case, or the character itself. Those with more are in a set as well.
+@inline
+priv fn other_case(c: u32) -> u32 { (c.to_i64() + ROW_OTHER[row(c)].to_i64()).to_u32() }
+
+/// The place in `CASE_SETS` of the characters that are the same as this one without case, or 0. Under
+/// `RESTRICT` a set with an ASCII character in it does not count, and under `TURKISH` the letters i do.
+priv fn caseless_set(c: u32, flags: u32) -> u64 {
+    if flags & (TURKISH | RESTRICT) == TURKISH && is_any_i(c) { return if c == 0x69 || c == 0x130 { CASE_SETS_TURKISH } else { CASE_SETS_TURKISH + 3 } }
+    let at = ROW_CASELESS[row(c)].to_u64()
+    if at != 0 && flags & RESTRICT != 0 && CASE_SETS[at] < 128 { 0 } else { at }
+}
+
+@inline
+priv fn is_any_i(c: u32) -> bool { c == 0x49 || c == 0x69 || c == 0x130 || c == 0x131 }
+
+/// True if `c` is in the set that starts at `at`. The value behind the last is above all characters.
+@inline
+priv fn in_set(c: u32, at: u64) -> bool {
+    let i = at
+    while CASE_SETS[i] < c { i += 1 }
+    CASE_SETS[i] == c
+}
+
+priv fn in_script(r: u64, script: u8) -> bool {
+    if ROW_SCRIPT[r] == script { return true }
+    if script >= 128 { return false }
+    EXTENSIONS[ROW_EXTENSIONS[r].to_u64() * 2 + (script >> 6).to_u64()] >> (script & 63) & 1 != 0
+}
+
+/// True if `c` has a property.
+priv fn has(c: u32, kind: u8, value: u8) -> bool {
+    match kind {
+        ASK_ANY => true,
+        ASK_SET => in_set(c, value.to_u64()),
+        ASK_UCNC => c == '$' || c == '@' || c == '`' || c >= 0xa0 && c <= 0xd7ff || c >= 0xe000,
+        ASK_XDIGIT => c < 128 && hex(c.to_u8()) < 16 || c >= 0xff10 && c <= 0xff19 || c >= 0xff21 && c <= 0xff26 || c >= 0xff41 && c <= 0xff46,
+        _ => has_row(c, row(c), kind, value),
+    }
+}
+
+priv fn has_row(c: u32, r: u64, kind: u8, value: u8) -> bool {
+    let which = ROW_CATEGORY[r]
+    let group = GROUP_OF[which.to_u64()]
+    match kind {
+        ASK_CASED => which == LU || which == LL || which == LT,
+        ASK_GROUP => group == value,
+        ASK_CATEGORY => which == value,
+        ASK_SCRIPT => ROW_SCRIPT[r] == value,
+        ASK_EXTENSIONS => in_script(r, value),
+        ASK_ALNUM => group == GROUP_L || group == GROUP_N,
+        ASK_SPACE => group == GROUP_Z || is_hspace(c) || is_vspace(c),
+        ASK_WORD => group == GROUP_L || group == GROUP_N || which == MN || which == PC,
+        ASK_BIDI => ROW_BIDI[r] == value,
+        ASK_FLAG => FLAGS[ROW_FLAGS[r].to_u64()] >> (value & 63) & 1 != 0,
+        // Some that only change the direction of text are not seen, and still are not graphic.
+        ASK_GRAPH => group != GROUP_Z && (group != GROUP_C || which == CF && c != 0x61c && c != 0x180e && !(c >= 0x2066 && c <= 0x2069)),
+        ASK_PRINT => which != ZL && which != ZP && (group != GROUP_C || which == CF && c != 0x61c && !(c >= 0x2066 && c <= 0x2069)),
+        ASK_PUNCT => group == GROUP_P || c < 128 && group == GROUP_S,
+        _ => false,
+    }
+}
+
+/// What a name between braces stands for. It is folded already.
+priv fn find_property(name: [u8]) -> Option<(u8, u8)> {
+    let low: u64 = 0
+    let high = PROPERTY_NAMES.len()
+    while low < high {
+        let mid = (low + high) / 2
+        match std.bytes.cmp(name, PROPERTY_NAMES[mid]) {
+            .Equal => { return .Some((PROPERTY_KINDS[mid], PROPERTY_VALUES[mid])) }
+            .Less => { high = mid }
+            .Greater => { low = mid + 1 }
+        }
+    }
+    .None
+}

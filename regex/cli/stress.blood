@@ -1,0 +1,77 @@
+/// Patterns that make no sense, and the measurement.
+namespace regex.cli
+
+/// Bytes that mean something in a pattern are more likely than others.
+const PIECES: [str; 96] = [
+    "(", ")", "[", "]", "{", "}", "*", "+", "?", "|", "^", "$", ".", "\\", "-", ",", ":", "=", "!", "<", ">", "'", "#", "&", "a", "b", "A", "x",
+    "0", "1", "2", "9", "(?", "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?>", "(?|", "(?<n>", "(?P<n>", "(?P=n)", "(?P>n)", "(?&n)", "\\k<n>", "(?R)", "(?1)",
+    "(?-1)", "(?(1)", "(?(<n>)", "(?(R)", "(?(DEFINE)", "(?(VERSION>=10)", "(?i)", "(?^", "(?xx)", "(?J)", "(?#", "(*", "(*ACCEPT)", "(*COMMIT)",
+    "(*SKIP)", "(*THEN)", "(*PRUNE:m)", "(*MARK:m)", "(*SKIP:m)", "(*pla:", "(*sr:", "(*scs:(1)", "(*UTF)", "(*UCP)", "(*CRLF)", "(*LIMIT_MATCH=", "\\Q", "\\E",
+    "\\p{L}", "\\P{Lu}", "\\p{", "\\X", "\\R", "\\K", "\\G", "\\b", "\\x{", "\\o{", "\\g{", "\\N{U+", "[:alpha:]", "[^", "[[:<:]]", "{2,3}", "{1,}", "{,2}", "\\d", "\\C",
+]
+
+/// Compiles and runs `count` patterns. Nothing is checked but that all of them come to an end.
+fn stress(seed: u64, count: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(seed)
+    let good: u64 = 0
+    let matched: u64 = 0
+    let pattern: Vec<u8> = []
+    let subject: Vec<u8> = []
+    for n in 0..count {
+        pattern.clear()
+        subject.clear()
+        for _ in 0..rng.below(if n % 32 == 0 { 200 } else { 16 }) {
+            // Every second pattern has nothing but bytes.
+            if n % 2 == 0 && rng.below(8) > 0 {
+                let piece: [u8] = PIECES[rng.below(PIECES.len())]
+                for b in piece { pattern.push(b) }
+            } else { pattern.push(rng.below(256).to_u8()) }
+        }
+        for _ in 0..rng.below(12) { subject.push(if rng.below(8) == 0 { rng.below(256).to_u8() } else { 'a' + rng.below(3).to_u8() }) }
+        let options = options_of(rng.below(1 << 19).to_u32())
+        if rng.below(2) == 0 { options.never_utf = false }
+        let compiled = try regex.compile(pattern, options)
+        if compiled is .Ok(p) {
+            good += 1
+            // One in four says that the subject was checked, and it was not.
+            let run = run_options_of(rng.below(256).to_u32() & 0x9f | 96, 2000, 500)
+            let r = regex.Run.new(p, rng.below(subject.len() + 1), run)
+            let status = r.step(p, subject, 50)
+            while status is .More { status = r.step(p, subject, 50) }
+            if status is .Match {
+                matched += 1
+                let _ = r.pick_names(p)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$count patterns, $good compile, $matched match\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Finds all matches in `data`, `times` times.
+fn time(flags: u32, pattern: str, data: [u8], times: u64) needs { std.sys.Stdio } fails { std.sys.IoError, regex.Problem } {
+    let source: [u8] = pattern
+    let p = regex.compile(source, options_of(flags))?
+    let best = std.u64.MAX
+    let found: u64 = 0
+    for _ in 0..times {
+        let start = std.perf.now_ns()
+        found = 0
+        let at: u64 = 0
+        loop {
+            let r = regex.Run.new(p, at, regex.RunOptions { no_utf_check: at > 0 })
+            let status = r.step(p, data, 4000)
+            while status is .More { status = r.step(p, data, 4000) }
+            if !(status is .Match) { break }
+            found += 1
+            let (from, to) = r.group(0)
+            at = (if to > from { to } else { to + 1 }).to_u64()
+            if at > data.len() { break }
+        }
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$found $best\n")
+    std.sys.Stdio.write_out(out)?
+}

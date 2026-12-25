@@ -1,0 +1,51 @@
+/// Where lines end.
+namespace regex
+
+/// The length of the newline at `at`, or 0 if there is none. Nothing from `end` on is looked at.
+@inline
+priv fn newline_at(d: [u8], at: u64, end: u64, kind: Newline, utf: bool) -> u64 {
+    if at >= end { return 0 }
+    let c = d[at]
+    match kind {
+        .Default | .Lf => if c == '\n' { 1 } else { 0 },
+        .Cr => if c == '\r' { 1 } else { 0 },
+        .Nul => if c == 0 { 1 } else { 0 },
+        .Crlf => if c == '\r' && at + 1 < end && d[at + 1] == '\n' { 2 } else { 0 },
+        .Anycrlf => if c == '\n' { 1 } else if c == '\r' { carriage(d, at, end) } else { 0 },
+        .Any => {
+            if c == '\r' { return carriage(d, at, end) }
+            if c >= 10 && c <= 12 { return 1 }
+            if c < 0x80 { return 0 }
+            let x = decode_as(d, at, utf)
+            if x.c == 0x85 || x.c == 0x2028 || x.c == 0x2029 { x.len } else { 0 }
+        }
+    }
+}
+
+priv fn carriage(d: [u8], at: u64, end: u64) -> u64 { if at + 1 < end && d[at + 1] == '\n' { 2 } else { 1 } }
+
+/// The length of the newline that ends at `at`, or 0. Nothing before `start` is looked at.
+@inline
+priv fn newline_before(d: [u8], at: u64, start: u64, kind: Newline, utf: bool) -> u64 {
+    if at <= start { return 0 }
+    let c = d[at - 1]
+    match kind {
+        .Default | .Lf => if c == '\n' { 1 } else { 0 },
+        .Cr => if c == '\r' { 1 } else { 0 },
+        .Nul => if c == 0 { 1 } else { 0 },
+        .Crlf => if c == '\n' && at >= start + 2 && d[at - 2] == '\r' { 2 } else { 0 },
+        .Anycrlf | .Any => {
+            if c == '\n' { return if at >= start + 2 && d[at - 2] == '\r' { 2 } else { 1 } }
+            if c == '\r' { return 1 }
+            if kind is .Anycrlf { return 0 }
+            if c == 11 || c == 12 { return 1 }
+            if c < 0x80 { return 0 }
+            let i = back_as(d, start, at, utf)
+            let x = decode_as(d, i, utf)
+            if x.c == 0x85 || x.c == 0x2028 || x.c == 0x2029 { at - i } else { 0 }
+        }
+    }
+}
+
+/// True if a newline can have two bytes, or be one of several.
+priv fn is_wide(kind: Newline) -> bool { kind is .Crlf | .Anycrlf | .Any }

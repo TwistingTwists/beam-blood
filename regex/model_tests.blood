@@ -1,0 +1,172 @@
+/// The matcher against a small one that is written to be plainly right: it lists every place where a
+/// piece of a pattern can end, the one that is tried first in front.
+namespace regex
+
+/// A pattern as a tree.
+enum Tree {
+    Byte { c: u8 },
+    Any,
+    /// The characters from one to another, or all but those.
+    Between { low: u8, high: u8, negated: bool },
+    Row { items: Vec<Tree> },
+    Either { items: Vec<Tree> },
+    /// Without a group around it if it is `bare`, which takes another way through the matcher.
+    Many { item: Vec<Tree>, min: u64, max: u64, how: How, bare: bool },
+    Atomic { item: Vec<Tree> },
+    Ahead { item: Vec<Tree>, negated: bool },
+    WordEdge,
+}
+
+fn grow(mut t: std.Tape, depth: u64) -> Tree {
+    match t.pick(if depth == 0 { 4 } else { 11 }) {
+        0 | 1 => .Byte('a' + t.pick(3).to_u8()),
+        2 => .Any,
+        3 => {
+            let low = 'a' + t.pick(3).to_u8()
+            .Between { low, high: low + t.pick(3).to_u8(), negated: t.pick(3) == 0 }
+        }
+        4 | 5 | 6 => {
+            let items: Vec<Tree> = []
+            for _ in 0..t.pick(4) { items.push(grow(mut t, depth - 1)) }
+            if t.pick(2) == 0 { .Row(items) } else {
+                items.push(grow(mut t, depth - 1))
+                .Either(items)
+            }
+        }
+        7 | 8 => {
+            let min = t.pick(3)
+            let bare = t.pick(2) == 0
+            let hows: [How; 5] = [.Greedy, .Greedy, .Lazy, .Lazy, .Possessive]
+            .Many {
+                item: [grow(mut t, if bare { 0 } else { depth - 1 })], min, max: if t.pick(2) == 0 { 99 } else { min + t.pick(3) }, how: hows[t.pick(5)], bare,
+            }
+        }
+        9 => if t.pick(2) == 0 { .Atomic([grow(mut t, depth - 1)]) } else { .Ahead { item: [grow(mut t, depth - 1)], negated: t.pick(2) == 0 } },
+        _ => .WordEdge,
+    }
+}
+
+fn write(n: Tree, mut out: Vec<u8>) {
+    match n {
+        .Byte(c) => out.push(c),
+        .Any => out.push('.'),
+        .Between { low, high, negated } => {
+            out.push('[')
+            if negated { out.push('^') }
+            out.push(low)
+            out.push('-')
+            out.push(high)
+            out.push(']')
+        }
+        .Row(items) => {
+            put_text(mut out, "(?:")
+            for i in items { write(i, mut out) }
+            out.push(')')
+        }
+        .Either(items) => {
+            put_text(mut out, "(?:")
+            for i in 0..items.len() {
+                if i > 0 { out.push('|') }
+                write(items[i], mut out)
+            }
+            out.push(')')
+        }
+        .Many { item, min, max, how, bare } => {
+            if !bare { put_text(mut out, "(?:") }
+            write(item[0], mut out)
+            if !bare { out.push(')') }
+            put_text(mut out, if max == 99 { "{$min,}" } else { "{$min,$max}" })
+            put_text(mut out, match how { .Lazy => "?", .Possessive => "+", _ => "" })
+        }
+        .Atomic(item) => {
+            put_text(mut out, "(?>")
+            write(item[0], mut out)
+            out.push(')')
+        }
+        .Ahead { item, negated } => {
+            put_text(mut out, if negated { "(?!" } else { "(?=" })
+            write(item[0], mut out)
+            out.push(')')
+        }
+        .WordEdge => put_text(mut out, "\\b"),
+    }
+}
+fn put_text(mut out: Vec<u8>, text: str) { for b in std.bytes.of_str(text) { out.push(b) } }
+
+/// What comes after the same place is the same, so only the first counts.
+fn add(mut ends: Vec<u64>, at: u64) { if !ends.contains(at) { ends.push(at) } }
+
+fn ends_of(n: Tree, s: Vec<u8>, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match n {
+        .Byte(c) => if at < s.len() && s[at] == c { out.push(at + 1) },
+        .Any => if at < s.len() && s[at] != '\n' { out.push(at + 1) },
+        .Between { low, high, negated } => if at < s.len() && (s[at] >= low && s[at] <= high) != negated { out.push(at + 1) },
+        .Row(items) => {
+            out.push(at)
+            for i in items {
+                let next: Vec<u64> = []
+                for from in out { for e in ends_of(i, s, from) { add(mut next, e) } }
+                out = next
+            }
+        }
+        .Either(items) => for i in items { for e in ends_of(i, s, at) { add(mut out, e) } },
+        .Many { item, min, max, how, .. } => {
+            let all = repeated(item[0], min, max, how is .Lazy, s, at)
+            if !(how is .Possessive) { return all }
+            if all.len() > 0 { out.push(all[0]) }
+        }
+        .Atomic(item) => {
+            let all = ends_of(item[0], s, at)
+            if all.len() > 0 { out.push(all[0]) }
+        }
+        .Ahead { item, negated } => if (ends_of(item[0], s, at).len() > 0) != negated { out.push(at) },
+        .WordEdge => {
+            let before = at > 0 && is_word(s[at - 1].to_u32())
+            if before != (at < s.len() && is_word(s[at].to_u32())) { out.push(at) }
+        }
+    }
+    out
+}
+
+fn repeated(item: Tree, min: u64, max: u64, lazy: bool, s: Vec<u8>, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if max == 0 { return [at] }
+    if min == 0 && lazy { out.push(at) }
+    for e in ends_of(item, s, at) {
+        // Once it is long enough, an empty round is the last one.
+        if min == 0 && e == at { add(mut out, at) } else {
+            for x in repeated(item, if min > 0 { min - 1 } else { 0 }, max - 1, lazy, s, e) { add(mut out, x) }
+        }
+    }
+    if min == 0 && !lazy { add(mut out, at) }
+    out
+}
+
+fn first_match(n: Tree, s: Vec<u8>) -> (i64, i64) {
+    for from in 0..=s.len() {
+        let ends = ends_of(n, s, from)
+        if ends.len() > 0 { return (from.to_i64(), ends[0].to_i64()) }
+    }
+    (-1, -1)
+}
+
+test "a match is the first one of a plain matcher" {
+    verify.property(seed: 71, trials: 6000) { mut t =>
+        let tree = grow(mut t, 3)
+        let source: Vec<u8> = []
+        write(tree, mut source)
+        let subject: Vec<u8> = []
+        for _ in 0..t.pick(7) { subject.push(if t.pick(9) == 0 { '\n' } else { 'a' + t.pick(4).to_u8() }) }
+        let options = Options { no_start_optimize: t.pick(2) == 0, utf: t.pick(2) == 0 }
+        let steps = 1 + t.pick(40)
+        match try compile(source, options) {
+            .Err(_) => false,
+            .Ok(p) => {
+                let r = Run.new(p, 0, RunOptions {})
+                while r.step(p, subject, steps) is .More {}
+                r.group(0) == first_match(tree, subject)
+            }
+        }
+    }
+}

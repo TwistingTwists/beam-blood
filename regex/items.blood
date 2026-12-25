@@ -1,0 +1,77 @@
+/// A pattern as a flat list of items, which is what [[Scanner]] makes of its bytes.
+///
+/// The list still has the shape of the text: a group is all that is between its first item and its
+/// `Close`. References are not resolved, because a group may be named or counted further on.
+namespace regex
+
+@derive(Copy, Eq)
+priv enum Tag {
+    End, Alt, Close,
+    /// `a` is the character.
+    Char, Dot, Caret, Dollar,
+    /// `a` is the letter.
+    Escape,
+    /// `a` is what is asked for and `b` the value. With `flag`, all that do not have it.
+    Prop,
+    /// `a` is the number.
+    Backref, Recurse,
+    /// `a` is the length of a name that starts at `at`.
+    BackrefName, RecurseName,
+    /// One group in the list behind a recursion or a scan of groups.
+    ListNumber, ListName,
+    /// `a` is the length it takes in PCRE2, which counts for the limit.
+    Callout,
+    // What opens a group. `a` is the number of a capturing one.
+    Capture, NoCapture, Atomic, ScriptRun, Scan,
+    Ahead, AheadNot, Behind, BehindNot, AheadLoose, BehindLoose,
+    CondAssert, CondDefine, CondNumber, CondName, CondRecNumber, CondRecName,
+    /// `flag` is what the comparison of versions came to.
+    CondVersion,
+    /// `a` are the options from here on.
+    Options,
+    /// With `flag`, one that has other classes or operators in it. `a` is 1 for a negated one.
+    Class, ClassEnd,
+    ClassChar, ClassRange,
+    /// `a` is a place in `POSIX_NAMES`, `flag` negates.
+    ClassPosix,
+    ClassAnd, ClassOr, ClassSub, ClassXor, ClassNot,
+    /// With `flag`, a name of length `a` starts at `at`.
+    Mark, Accept, Fail, Commit, Prune, Skip, Then,
+    /// `a` and `b` are the limits.
+    Repeat,
+}
+
+@derive(Copy)
+priv struct Item { tag: Tag, flag: bool = false, how: Greed = .Greedy, a: u32 = 0, b: u32 = 0, at: u32 = 0 }
+
+@derive(Copy, Eq)
+priv enum Greed { Greedy, Lazy, Possessive }
+
+/// The upper limit of a repeat that has none.
+priv const ENDLESS: u32 = 65536
+priv const MAX_GROUP: u32 = 65535
+priv const MAX_REPEAT: u32 = 65535
+priv const MAX_NAME: u64 = 128
+priv const MAX_NAMES: u64 = 10000
+priv const MAX_MARK: u64 = 255
+/// How deep groups may be nested, and classes within each other.
+priv const MAX_DEPTH: u32 = 10000
+priv const MAX_CLASS_DEPTH: u64 = 15
+/// How many groups with their own options may be open. It is the room that PCRE2 has for them.
+priv const MAX_NESTS: u64 = 375
+
+priv const POSIX_NAMES: [str; 14] = [
+    "alpha", "lower", "upper", "alnum", "ascii", "blank", "cntrl", "digit", "graph", "print", "punct", "space", "word", "xdigit",
+]
+
+/// A name of a group. The name itself is in the pattern.
+@derive(Copy)
+priv struct Named {
+    start: u64,
+    len: u64,
+    number: u32,
+    /// The first with this name, which may be itself.
+    first: u64,
+    /// True if another group has the same name.
+    twice: bool,
+}

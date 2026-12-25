@@ -1,0 +1,120 @@
+/// What a pattern is compiled with, and what a match is run with.
+namespace regex
+
+/// What ends a line.
+@derive(Copy, Eq)
+pub enum Newline {
+    /// A line feed, which is what OTP builds in.
+    Default,
+    Cr,
+    Lf,
+    Crlf,
+    /// Carriage return, line feed, or both in this order.
+    Anycrlf,
+    /// All that Unicode calls a line ending.
+    Any,
+    Nul,
+}
+
+/// The options of `re:compile/2`, under their names there. `utf` is Erlang's `unicode`.
+@derive(Copy, Eq)
+pub struct Options {
+    anchored: bool = false,
+    caseless: bool = false,
+    dollar_endonly: bool = false,
+    dotall: bool = false,
+    extended: bool = false,
+    firstline: bool = false,
+    multiline: bool = false,
+    no_auto_capture: bool = false,
+    dupnames: bool = false,
+    ungreedy: bool = false,
+    utf: bool = false,
+    ucp: bool = false,
+    never_utf: bool = false,
+    no_start_optimize: bool = false,
+    bsr_anycrlf: bool = false,
+    bsr_unicode: bool = false,
+    newline: Newline = .Default,
+}
+
+/// Why a pattern does not compile, and where, as `re:compile/2` reports it.
+pub struct Problem { text: str, at: u64 }
+
+/// The options of `re:run/3` that a match depends on.
+@derive(Copy, Eq)
+pub struct RunOptions {
+    anchored: bool = false,
+    notbol: bool = false,
+    noteol: bool = false,
+    notempty: bool = false,
+    notempty_atstart: bool = false,
+    /// The caller knows that the subject is valid UTF-8 and that the start is at a character, as
+    /// `re:internal_run/4` can say. A subject that is not gives a wrong answer, but never a trap.
+    no_utf_check: bool = false,
+    match_limit: u64 = MATCH_LIMIT,
+    match_limit_recursion: u64 = MATCH_LIMIT,
+}
+
+/// The limit for both, if nobody sets one.
+pub const MATCH_LIMIT: u64 = 10_000_000
+priv const HEAP_LIMIT: u64 = 20_000_000
+
+/// Where a match stands.
+@derive(Copy, Eq)
+pub enum Status {
+    /// The steps are used up. Call [[Run.step]] again.
+    More,
+    Match,
+    NoMatch,
+    MatchLimit,
+    DepthLimit,
+    /// A subject that is not UTF-8, and the first byte that is wrong. `re:run/3` answers `badarg`.
+    BadUtf { at: u64 },
+    /// The start is behind the end, or not at a character. `re:run/3` answers `badarg`.
+    BadOffset,
+    /// `(*LIMIT_HEAP=..)` was reached. `re:run/3` answers `nomatch`.
+    HeapLimit,
+    /// A recursion came back to the same place without moving. `re:run/3` answers `nomatch`.
+    RecursionLoop,
+    /// `re:run/3` ends the process with `internal_error`, and no `catch` stops it: for `\K` that ends a match before its start,
+    /// and for `(*ACCEPT)` where there is nothing to accept.
+    Internal,
+}
+
+/// Options that a pattern can change on its way, as bits because they are saved and restored together.
+priv const CASELESS: u32 = 1
+priv const MULTILINE: u32 = 2
+priv const DOTALL: u32 = 4
+priv const DUPNAMES: u32 = 8
+priv const EXTENDED: u32 = 16
+priv const EXTENDED_MORE: u32 = 32
+priv const NO_CAPTURE: u32 = 64
+priv const UNGREEDY: u32 = 128
+/// No ASCII character is the other case of one that is not.
+priv const RESTRICT: u32 = 256
+/// Only ASCII for `\d`, `\s`, `\w`, for digits among the POSIX classes, and for all of those.
+priv const ASCII_D: u32 = 512
+priv const ASCII_S: u32 = 1024
+priv const ASCII_W: u32 = 2048
+priv const ASCII_DIGIT: u32 = 4096
+priv const ASCII_POSIX: u32 = 8192
+/// Those above end with the group they are set in. Those below hold for a whole pattern.
+priv const TURKISH: u32 = 16384
+priv const UTF: u32 = 32768
+priv const UCP: u32 = 65536
+
+/// Of what is given from outside, the part that a pattern can change.
+priv fn flags_of(o: Options) -> u32 {
+    let f: u32 = 0
+    if o.caseless { f |= CASELESS }
+    if o.multiline { f |= MULTILINE }
+    if o.dotall { f |= DOTALL }
+    if o.dupnames { f |= DUPNAMES }
+    if o.extended { f |= EXTENDED }
+    if o.no_auto_capture { f |= NO_CAPTURE }
+    if o.ungreedy { f |= UNGREEDY }
+    if o.utf { f |= UTF }
+    if o.ucp { f |= UCP }
+    f
+}

@@ -1,0 +1,43 @@
+/// Runs patterns from a file, for the comparison in `compat/otp/regex.py`.
+///
+///     regex.cli run FILE
+///     regex.cli stress SEED COUNT
+///     regex.cli time FLAGS PATTERN FILE TIMES
+///
+/// The first form reads cases as `cases.blood` describes them and prints a line for each. The second
+/// compiles and runs that many patterns of random bytes, and is there to show that none of them ends the
+/// program. The third finds all matches in a file and prints how many there are and the nanoseconds that
+/// it took, the best of so many times.
+namespace regex.cli
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    try {
+        if args.len() == 2 && args[0] == "run" {
+            let data = std.sys.Fs.read(args[1])?
+            run_cases(data)?
+        } else if args.len() == 3 && args[0] == "stress" {
+            stress(std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?)?
+        } else if args.len() == 5 && args[0] == "time" {
+            let data = std.sys.Fs.read(args[3])?
+            time(std.num.parse_u64(args[1])?.to_u32(), args[2], data, std.num.parse_u64(args[4])?)?
+        } else { fail Usage {} }
+        0
+    } catch {
+        Usage {} | std.Malformed { .. } | std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("usage: regex.cli run FILE | stress SEED COUNT | time FLAGS PATTERN FILE TIMES")
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("regex.cli: $path: $kind")
+            2
+        }
+        regex.Problem { text, at } => {
+            std.sys.Stdio.eprintln("regex.cli: $text at $at")
+            1
+        }
+    }
+}
+
+@derive(Copy)
+struct Usage {}

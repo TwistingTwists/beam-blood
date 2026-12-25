@@ -1,0 +1,370 @@
+/// A search for a match, which can stop at any time and go on later.
+namespace regex
+
+/// What a search is doing.
+@derive(Copy, Eq)
+priv enum Stage { Begin, Check, Seek, Match, Done }
+
+/// The state of a search. All that a match has to remember is in here, and nothing is on the native stack.
+pub struct Run {
+    priv options: RunOptions,
+    priv stage: Stage = .Begin,
+    priv status: Status = .More,
+    /// How many steps may still be done.
+    priv left: i64 = 0,
+    /// Where the search starts, and where the current match does.
+    priv offset: u64,
+    priv from: u64,
+    /// UTF-8 is valid from here on. Nothing before it is looked at.
+    priv checked: u64 = 0,
+    priv checking: u64 = 0,
+    priv anchored: bool = false,
+    priv firstline: bool = false,
+    /// The end of the line that `from` was in when `line_from` was the start.
+    priv line: u64 = 0,
+    priv has_line: bool = false,
+    /// The byte that has to come later was last found just before this.
+    priv last_from: u64 = 0,
+    /// For `(*SKIP:name)`: how many were met, and how many not to look at.
+    priv skips: u64 = 0,
+    priv ignored: u64 = 0,
+    priv notempty: bool = false,
+    priv notempty_atstart: bool = false,
+    priv match_limit: u64 = 0,
+    priv depth_limit: u64 = 0,
+    /// The depth for which PCRE2 has no memory left.
+    priv heap_limit: u64 = 0,
+    // What the machine works with. `start` is where the match is said to start, which `\K` changes.
+    priv verbs: bool = false,
+    priv at: u64 = 0,
+    priv pc: u64 = 0,
+    priv depth: u32 = 0,
+    priv code: u8 = GOES,
+    priv start: u64 = 0,
+    priv end: u64 = 0,
+    priv noteol: bool = false,
+    priv called: u32 = NOT_CALLED,
+    priv captures: Vec<u64> = [],
+    /// The highest group that was set.
+    priv top: u32 = 0,
+    priv calls: u64 = 0,
+    /// How far the subject was looked at.
+    priv used: u64 = 0,
+    priv open: u32 = NOT_OPEN,
+    priv ended: u64 = 0,
+    priv stack: Vec<Choice> = [],
+    priv opens: Vec<Record> = [],
+    priv trail: Vec<Old> = [],
+    // A repeat of a single item that is not finished.
+    priv partial: bool = false,
+    priv low: u64 = 0,
+    priv room: u64 = 0,
+    priv same: bool = false,
+    // What a verb leaves for those that see it.
+    priv skip_to: u64 = 0,
+    priv then_at: u64 = 0,
+    priv verb_called: u32 = 0,
+}
+
+/// Prepares a search in a subject from `offset` on.
+pub fn Run.new(p: Pattern, offset: u64, options: RunOptions) -> Run {
+    let heap = deepest(p.groups.to_u64(), p.heap_limit)
+    Run {
+        options, offset, from: offset, captures: Vec.filled(p.groups.to_u64() * 2 + 2, NOWHERE), last_from: offset,
+        notempty: options.notempty || p.notempty, notempty_atstart: options.notempty_atstart || p.notempty_atstart,
+        match_limit: std.num.min(options.match_limit, p.match_limit), depth_limit: std.num.min(std.num.min(options.match_limit_recursion, p.depth_limit), heap), heap_limit: heap,
+        anchored: options.anchored || p.start.anchored, firstline: p.options.firstline && !options.anchored && !p.start.anchored, verbs: p.verbs,
+    }
+}
+
+/// PCRE2 keeps its frames in one block that it doubles as needed, up to a limit in units of 1024 bytes.
+/// This is the depth of the first frame that does not fit. The sizes are those of a computer with 64 bits.
+priv fn deepest(groups: u64, limit: u64) -> u64 {
+    let frame = 144 + groups * 16
+    let size = std.num.max(frame * 10, 20480)
+    if size / 1024 > limit {
+        size = limit * 1024
+        if size < frame { return 0 }
+    }
+    let depth: u64 = 0
+    loop {
+        // There always has to be room for one more than are used.
+        depth = std.num.max(depth + 1, (size + frame - 1) / frame - 1)
+        if size * 2 / 1024 >= limit {
+            let units = size / 1024
+            if units >= limit { return depth }
+            let over = size % 1024
+            size = limit * 1024 + over
+            if over > 0 { size -= 1024 - over }
+        } else { size *= 2 }
+        if size < (depth + 1) * frame { return depth }
+    }
+}
+
+/// Goes on for about `steps` steps, each an instruction or a few bytes. Has to be called with the same
+/// pattern and subject until the answer is not `More`.
+pub fn Run.step(mut r: Run, p: Pattern, subject: [u8], steps: u64) -> Status {
+    r.left = std.num.clamp(steps, 1, 1 << 40).to_i64()
+    loop {
+        match r.stage {
+            .Begin => r.begin(p, subject),
+            .Check => r.check(subject),
+            .Seek => r.seek(p, subject),
+            .Match => {
+                let out = r.go(p, subject)
+                if out == PAUSED { return .More }
+                r.finish(p, subject, out)
+            }
+            .Done => { return r.status }
+        }
+        if r.left <= 0 && r.stage != .Done { return .More }
+    }
+}
+
+/// How many groups there are to report, the whole match included. It is one more than the highest that
+/// was set, so some below it can be unset.
+pub fn Run.count(r: Run) -> u64 { if r.status is .Match { r.top.to_u64() + 1 } else { 0 } }
+
+/// Where a group starts and ends. Both are -1 if it is not set. The group 0 is the whole match.
+pub fn Run.group(r: Run, i: u64) -> (i64, i64) {
+    if !(r.status is .Match) || i * 2 + 1 >= r.captures.len() { return (-1, -1) }
+    if i == 0 { return (r.start.to_i64(), r.at.to_i64()) }
+    if !has_captured(r.captures[i * 2]) { return (-1, -1) }
+    (r.captures[i * 2].to_i64(), r.captures[i * 2 + 1].to_i64())
+}
+
+fn Run.done(mut r: Run, status: Status) {
+    r.status = status
+    r.stage = .Done
+}
+
+fn Run.begin(mut r: Run, p: Pattern, d: [u8]) {
+    if r.offset > d.len() { return r.done(.BadOffset) }
+    r.end = d.len()
+    r.noteol = r.options.noteol
+    r.stage = .Seek
+    if !p.utf || r.options.no_utf_check { return }
+    if r.offset < d.len() && d[r.offset] & 0xc0 == 0x80 { return r.done(.BadOffset) }
+    // What a lookbehind can see has to be valid as well.
+    r.checked = r.offset
+    let i: u32 = 0
+    while i < p.lookbehind && r.checked > 0 {
+        r.checked = back(d, 0, r.checked)
+        i += 1
+    }
+    r.checking = r.checked
+    r.stage = .Check
+}
+
+fn Run.check(mut r: Run, d: [u8]) {
+    let at = r.checking
+    while at < d.len() && r.left > 0 {
+        r.left -= 1
+        if d[at] < 128 {
+            // A run of ASCII costs next to nothing.
+            let stop = std.num.min(at + 64, d.len())
+            while at < stop && d[at] < 128 { at += 1 }
+            continue
+        }
+        match judge(d, at) {
+            .Good(len) => { at += len }
+            .Bad(_) => { return r.done(.BadUtf(at)) }
+        }
+    }
+    r.checking = at
+    if at >= d.len() { r.stage = .Seek }
+}
+
+/// Looks for the next place where a match can start. This is only about speed for most patterns, but verbs
+/// can tell which places were tried, so it skips exactly those that PCRE2 skips.
+fn Run.seek(mut r: Run, p: Pattern, d: [u8]) {
+    let s = p.start
+    let len = d.len()
+    let line = len
+    if r.firstline && p.optimized {
+        if !r.has_line || r.from > r.line {
+            let i = r.from
+            while i < len && newline_at(d, i, len, p.newline, p.utf) == 0 { i = if p.utf { after(d, i, len) } else { i + 1 } }
+            r.line = i
+            r.has_line = true
+        }
+        line = r.line
+    }
+    if r.anchored {
+        if s.lead is .Byte | .Map {
+            let ok = r.from < line && if s.lead is .Byte { d[r.from] == s.first || d[r.from] == s.first_other } else { in_map(s.map, d[r.from].to_u32()) }
+            if !ok { return r.done(.NoMatch) }
+        }
+    } else {
+        match s.lead {
+            .Unknown => {}
+            .Byte => {
+                let stop = r.stop(line)
+                r.from = if s.first == s.first_other { std.bytes.find_byte(d, r.from, stop, s.first) } else {
+                    find_either(d, r.from, stop, s.first, s.first_other)
+                }
+                if r.from == stop && stop < line { return }
+                if r.from >= len { return r.done(.NoMatch) }
+            }
+            .Line => {
+                if r.from > r.offset {
+                    let stop = r.stop(line)
+                    while r.from < stop && newline_before(d, r.from, 0, p.newline, p.utf) == 0 {
+                        r.from = if p.utf { after(d, r.from, line) } else { r.from + 1 }
+                    }
+                    if r.from >= stop && stop < line { return }
+                    if d[r.from - 1] == '\r' && p.newline is .Any | .Anycrlf && r.from < line && d[r.from] == '\n' { r.from += 1 }
+                }
+            }
+            .Map => {
+                let stop = r.stop(line)
+                let i = r.from
+                while i < stop && !in_map(s.map, d[i].to_u32()) { i += 1 }
+                r.from = i
+                if i == stop && stop < line { return }
+                if r.from >= len { return r.done(.NoMatch) }
+            }
+        }
+    }
+    if len - r.from < s.least { return r.done(.NoMatch) }
+    if s.needs_last {
+        let i = r.from + if s.lead is .Byte { 1 } else { 0 }
+        let rest = len - r.from
+        if i >= r.last_from && (rest < 5000 || !r.anchored && rest < 5_000_000) {
+            let found = std.bytes.find_byte(d, i, len, s.last)
+            if found == len && s.last != s.last_other { found = std.bytes.find_byte(d, i, len, s.last_other) }
+            r.left -= ((found - i) / 64).to_i64()
+            if found == len { return r.done(.NoMatch) }
+            r.last_from = found + 1
+        }
+    }
+    r.at = r.from
+    r.pc = 0
+    r.depth = 0
+    r.code = GOES
+    r.start = r.from
+    r.used = r.from
+    r.open = NOT_OPEN
+    r.opens.clear()
+    // The whole pattern is a frame as well.
+    r.calls = 1
+    r.skips = 0
+    if r.heap_limit == 0 { return r.done(.HeapLimit) }
+    if r.match_limit == 0 { return r.done(.MatchLimit) }
+    if r.depth_limit == 0 { return r.done(.DepthLimit) }
+    r.stage = .Match
+}
+
+/// How far to look for a start now. The steps for it are taken.
+fn Run.stop(mut r: Run, line: u64) -> u64 {
+    let most = std.num.max(r.left, 1).to_u64() * 16
+    let stop = if line - r.from > most { r.from + most } else { line }
+    r.left -= ((stop - r.from) / 16).to_i64()
+    stop
+}
+
+priv fn find_either(d: [u8], from: u64, to: u64, a: u8, b: u8) -> u64 {
+    match std.bytes.find_any2(d[from..to], a, b) { .Some(i) => from + i, .None => to }
+}
+
+/// What the end of one try means for the search.
+fn Run.finish(mut r: Run, p: Pattern, d: [u8], out: u8) {
+    let next = r.from + 1
+    match out {
+        FOUND => { return r.done(.Match) }
+        TOO_MANY => { return r.done(.MatchLimit) }
+        TOO_DEEP => { return r.done(.DepthLimit) }
+        TOO_BIG => { return r.done(.HeapLimit) }
+        LOOPS => { return r.done(.RecursionLoop) }
+        COMMITS => { return r.done(.NoMatch) }
+        SKIPS_TO => {
+            // There is no mark with this name. The same place is tried again without the verb.
+            next = r.from
+            r.ignored = r.skips
+        }
+        NO | PRUNES | THENS | SKIPS => {
+            if out == SKIPS && r.skip_to > r.from { next = r.skip_to } else {
+                r.ignored = 0
+                if p.utf { next = after(d, r.from, d.len()) }
+            }
+        }
+        _ => { return r.done(.Internal) }
+    }
+    let len = d.len()
+    if r.firstline && newline_at(d, r.from, len, p.newline, p.utf) != 0 { return r.done(.NoMatch) }
+    r.from = next
+    if r.anchored || next > len { return r.done(.NoMatch) }
+    // A start between the two bytes of a newline is of no use, unless the pattern asks for one of them.
+    if next > r.offset && d[next - 1] == '\r' && next < len && d[next] == '\n' && !p.has_newline && is_wide(p.newline) { r.from += 1 }
+    r.stage = .Seek
+}
+
+/// What `{capture, List}` of `re:run/3` can ask for.
+pub enum Pick { Number { group: i64 }, Name { name: Vec<u8> } }
+
+/// The groups that a list asks for, as [[Run.group]] gives them, (-1, 0) for those that are not set.
+///
+/// A name that several groups have is the first of them that is set. But if only the pattern allows such
+/// names, with `(?J)`, and not the option, OTP does not find one of them. It takes the first group of
+/// those that the rest of the list asks for instead, and drops what it went over. Where the rest asks for
+/// a group that there is not, or for another such name, OTP reads memory outside its table, and what it
+/// finds there ends this as a rule. Here it always does, and there is no group then.
+pub fn Run.pick(r: Run, p: Pattern, list: Vec<Pick>) -> Vec<(i64, i64)> {
+    // Numbers, and before those of one name how many they are, less than -1.
+    let all: Vec<i64> = []
+    for x in list {
+        match x {
+            .Number(group) => { all.push(group) }
+            .Name(name) => {
+                let found: Vec<i64> = []
+                for i in 0..p.names.len() { if p.name(i) == name { found.push(p.names[i].number.to_i64()) } }
+                if found.len() == 1 { all.push(found[0]) } else if found.len() == 0 { all.push(-1) } else if p.options.dupnames {
+                    all.push(0 - found.len().to_i64())
+                    all.append_copy(found)
+                } else { all.push(AMBIGUOUS) }
+            }
+        }
+    }
+    r.pick_from(p, all)
+}
+
+/// What PCRE2 answers for a name that is not unique.
+priv const AMBIGUOUS: i64 = -50
+
+fn Run.pick_from(r: Run, p: Pattern, all: Vec<i64>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let x = all[i]
+        i += 1
+        if x < -1 {
+            let stop = std.num.min(i + (0 - x).to_u64(), all.len())
+            while i < stop {
+                if all[i] < 0 || all[i] > p.groups.to_i64() { break }
+                if r.group(all[i].to_u64()).0 >= 0 {
+                    x = all[i]
+                    break
+                }
+                i += 1
+            }
+            i = stop
+        }
+        let found: (i64, i64) = if x >= 0 { r.group(x.to_u64()) } else { (-1, -1) }
+        out.push(if found.0 < 0 { (-1, 0) } else { (found.0, found.1 - found.0) })
+    }
+    out
+}
+
+/// The groups that `{capture, all_names}` gives.
+pub fn Run.pick_names(r: Run, p: Pattern) -> Vec<(i64, i64)> {
+    let all: Vec<i64> = []
+    let i: u64 = 0
+    while i < p.names.len() {
+        let n: u64 = 1
+        if p.options.dupnames { while i + n < p.names.len() && p.name(i + n) == p.name(i) { n += 1 } }
+        if n > 1 { all.push(0 - n.to_i64()) }
+        for k in i..i + n { all.push(p.names[k].number.to_i64()) }
+        i += n
+    }
+    r.pick_from(p, all)
+}

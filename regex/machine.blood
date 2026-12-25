@@ -1,0 +1,458 @@
+/// The matcher itself: it runs a program from one place in the subject.
+///
+/// PCRE2 saves its whole state, a "frame", at each place where something else could be tried, and works on
+/// a copy. What a verb like `(*THEN)` does, what a limit counts and when a recursion is given up depends on
+/// these frames, so they are the model here too. But a frame here is only a few numbers in [[Choice]].
+/// Captures and other things that seldom change are kept once, and old values go to a trail. To go back to
+/// a choice is to put the old values back, down to where the trail was then.
+///
+/// A choice that has nothing else to try is not kept, unless the pattern has a verb that could be seen by it.
+namespace regex
+
+// How a piece of the program ended. The first is "go on", and the others up to `ACCEPTS` go back through the
+// choices until one of them deals with it.
+priv const GOES: u8 = 0
+priv const NO: u8 = 1
+priv const COMMITS: u8 = 2
+priv const PRUNES: u8 = 3
+priv const SKIPS: u8 = 4
+/// To a mark with a name.
+priv const SKIPS_TO: u8 = 5
+priv const THENS: u8 = 6
+priv const ACCEPTS: u8 = 7
+// Why the machine stops.
+priv const FOUND: u8 = 10
+priv const PAUSED: u8 = 11
+priv const TOO_MANY: u8 = 12
+priv const TOO_DEEP: u8 = 13
+priv const LOOPS: u8 = 14
+priv const BROKEN: u8 = 15
+priv const TOO_BIG: u8 = 16
+
+/// What a choice does next.
+@derive(Copy, Eq)
+priv enum Kind {
+    /// The next alternative, for groups without and with a record.
+    Branch, Group,
+    /// The next alternative of an assertion that has to match, that must not, and that is a condition.
+    Assert, Refuse, Condition,
+    /// The next alternative of a group that is called, that looks into another one, and that gives nothing back.
+    Call, Look, Possess,
+    /// To go around a group, or into it.
+    Around, Into,
+    /// To repeat a group, or to go on behind it.
+    Again, Behind,
+    /// One less or one more of a single item. `Same` and `Vary` are for references.
+    Less, LessClass, More, MoreRef, Same, Vary,
+    /// One character less for a lookbehind.
+    Nearer,
+    Mark, Commit, Prune, Skip, SkipTo, Then,
+}
+
+/// A place to go back to.
+@derive(Copy)
+priv struct Choice {
+    at: u64,
+    /// What is left to try, or where the group starts.
+    rest: u64,
+    pc: u32,
+    open: u32,
+    opens: u32,
+    trail: u32,
+    depth: u32,
+    kind: Kind,
+}
+
+/// A group that is open.
+@derive(Copy)
+priv struct Record {
+    /// Where it started.
+    at: u64,
+    /// For a call, how far the subject was looked at. For `Look`, the end of the subject outside.
+    used: u64,
+    /// The record of the group around it.
+    around: u32,
+    /// How many choices there were before the group.
+    height: u32,
+    depth: u32,
+    what: u32,
+    /// For a call, where its captures are in the trail, and the instruction.
+    trail: u32,
+    pc: u32,
+}
+priv const NOT_OPEN: u32 = 0xffff_ffff
+// What a record is for. The first and the last come with the number of a group.
+priv const CAPTURES: u32 = 0x1_0000
+priv const PLAIN: u32 = 0x2_0000
+priv const DECIDES: u32 = 0x3_0000
+priv const CALLS: u32 = 0x4_0000
+
+/// An old value. The slot is the number of a group, or one of those that follow.
+@derive(Copy)
+priv struct Old { slot: u32, top: u32, a: u64, b: u64 }
+priv const SLOT_CALLED: u32 = 0x1_0000
+priv const SLOT_START: u32 = 0x1_0001
+priv const SLOT_VIEW: u32 = 0x1_0002
+/// Nothing is put back.
+priv const SLOT_NOTE: u32 = 0x1_0003
+
+/// No group is called. The whole pattern has the number 0.
+priv const NOT_CALLED: u32 = 0xffff_ffff
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+@inline
+priv fn has_captured(at: u64) -> bool { at != NOWHERE }
+
+fn Run.undo(mut r: Run, to: u64) {
+    while r.trail.len() > to {
+        let .Some(o) = r.trail.try_pop() else { return }
+        r.top = o.top
+        if o.slot < SLOT_CALLED {
+            let i = o.slot.to_u64() * 2
+            r.captures[i] = o.a
+            r.captures[i + 1] = o.b
+        } else {
+            match o.slot {
+                SLOT_CALLED => { r.called = o.a.to_u32() }
+                SLOT_START => { r.start = o.a }
+                SLOT_VIEW => {
+                    r.end = o.a
+                    r.noteol = o.b != 0
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+@inline
+fn Run.log(mut r: Run, slot: u32, a: u64, b: u64) { r.trail.push(Old { slot, top: r.top, a, b }) }
+
+@inline
+fn Run.capture(mut r: Run, group: u32, from: u64, to: u64) {
+    let i = group.to_u64() * 2
+    r.log(group, r.captures[i], r.captures[i + 1])
+    r.captures[i] = from
+    r.captures[i + 1] = to
+    if group > r.top { r.top = group }
+}
+
+fn Run.set_start(mut r: Run, at: u64) {
+    if r.start == at { return }
+    r.log(SLOT_START, r.start, 0)
+    r.start = at
+}
+fn Run.set_called(mut r: Run, group: u32) {
+    r.log(SLOT_CALLED, r.called.to_u64(), 0)
+    r.called = group
+}
+fn Run.set_view(mut r: Run, end: u64, noteol: bool) {
+    r.log(SLOT_VIEW, r.end, if r.noteol { 1 } else { 0 })
+    r.end = end
+    r.noteol = noteol
+}
+
+/// The value that a slot had when the trail had the length `from`.
+fn Run.value_at(r: Run, slot: u32, from: u64, now: u64) -> u64 {
+    for i in from..r.trail.len() { if r.trail[i].slot == slot { return r.trail[i].a } }
+    now
+}
+
+@inline
+fn Run.choose(mut r: Run, kind: Kind, pc: u64, at: u64, rest: u64, depth: u32) {
+    r.stack.push(Choice {
+        at, rest, pc: pc.to_u32(), open: r.open, opens: r.opens.len().to_u32(), trail: r.trail.len().to_u32(), depth, kind,
+    })
+}
+
+/// Counts a frame, as PCRE2 does where it saves one. True if that is one too many.
+@inline(always)
+fn Run.enter(mut r: Run, mut depth: u32) -> bool {
+    r.calls += 1
+    depth += 1
+    r.calls > r.match_limit || depth.to_u64() >= r.depth_limit
+}
+fn Run.why(r: Run, depth: u32) -> u8 { if depth.to_u64() >= r.heap_limit { TOO_BIG } else if r.calls > r.match_limit { TOO_MANY } else { TOO_DEEP } }
+
+/// Starts an alternative of a group.
+fn Run.alternative(mut r: Run, code: Vec<Inst>, kind: Kind, group: u64, alt: u64, what: u32, at: u64, depth: u32) {
+    let height = r.stack.len()
+    if r.verbs || kind is .Refuse | .Condition || code[alt + code[alt].a.to_u64()].op is .Alt { r.choose(kind, alt, at, group, depth) }
+    if what != 0 { r.record(Record { at, used: 0, around: r.open, height: height.to_u32(), depth, what, trail: 0, pc: 0 }) }
+}
+
+@inline
+fn Run.record(mut r: Run, n: Record) {
+    r.open = r.opens.len().to_u32()
+    r.opens.push(n)
+}
+
+/// The record that an alternative of a group gets.
+@inline
+priv fn what_of(i: Inst) -> u32 {
+    match i.op { .Bra => 0, .Capture | .SCapture | .CapturePos | .SCapturePos => CAPTURES | i.b, _ => PLAIN }
+}
+
+/// Forgets the choices since a group started, so that it matches as it did or not at all.
+fn Run.cut(mut r: Run, code: Vec<Inst>, height: u64) {
+    if !r.verbs { return r.stack.truncate(height) }
+    // The one of the group itself stays, for verbs, but has nothing left to try.
+    r.stack.truncate(height + 1)
+    r.stack[height].pc = last_alternative(code, r.stack[height].pc.to_u64()).to_u32()
+}
+
+priv fn last_alternative(code: Vec<Inst>, from: u64) -> u64 {
+    let at = from
+    loop {
+        let next = at + code[at].a.to_u64()
+        if !(code[next].op is .Alt) { return at }
+        at = next
+    }
+}
+
+/// Starts an alternative of a group that is called. The captures of now go to the trail as they are.
+fn Run.call(mut r: Run, p: Pattern, pc: u64, alt: u64, at: u64, depth: u32, used: u64) {
+    let code = p.code[pc].a.to_u64()
+    let number = if code == 0 { 0 } else { p.code[code].b }
+    r.log(SLOT_NOTE, used, 0)
+    let height = r.stack.len()
+    if r.verbs || p.code[alt + p.code[alt].a.to_u64()].op is .Alt { r.choose(.Call, pc, at, alt, depth) }
+    r.record(Record {
+        at, used, around: r.open, height: height.to_u32(), depth, what: CALLS | number, trail: r.trail.len().to_u32(), pc: pc.to_u32(),
+    })
+    r.set_called(number)
+    for n in 1..=r.top { r.log(n, r.captures[n.to_u64() * 2], r.captures[n.to_u64() * 2 + 1]) }
+}
+
+/// Comes back from a call. All groups are again as they were, but not those that the call lists. Returns
+/// where the program goes on.
+fn Run.come_back(mut r: Run, p: Pattern, n: Record) -> u64 {
+    let base = n.trail.to_u64()
+    let old = r.trail[base]
+    let next = n.pc.to_u64() + 1
+    let last: u32 = 0
+    let now = r.top
+    r.set_called(old.a.to_u32())
+    for g in 1..=now {
+        if p.code[next].op is .IfGroup && p.code[next].a == g {
+            last = g
+            next += 1
+            continue
+        }
+        let i = g.to_u64()
+        let was = if g <= old.top { r.trail[base + i] } else { Old { slot: g, top: 0, a: NOWHERE, b: NOWHERE } }
+        if r.captures[i * 2] != was.a || r.captures[i * 2 + 1] != was.b {
+            r.log(g, r.captures[i * 2], r.captures[i * 2 + 1])
+            r.captures[i * 2] = was.a
+            r.captures[i * 2 + 1] = was.b
+        }
+    }
+    while p.code[next].op is .IfGroup { next += 1 }
+    r.top = std.num.max(old.top, last)
+    next
+}
+
+/// True if a group is called again at the same place without having seen more of the subject.
+fn Run.is_loop(r: Run, number: u32, at: u64) -> bool {
+    if r.called == NOT_CALLED { return false }
+    let i = r.open
+    while i != NOT_OPEN {
+        let n = r.opens[i.to_u64()]
+        if n.what == CALLS | number { return n.at == at && n.used == r.used }
+        i = n.around
+    }
+    false
+}
+
+/// How a match goes back: the choices are popped until one of them has something else to try.
+///
+/// `NO` in `code` is a plain failure. What else there is comes from verbs.
+fn Run.catch(mut r: Run, p: Pattern, mut e: Choice, code: u8) -> u8 {
+    let alt = e.pc.to_u64()
+    match e.kind {
+        .Group | .Possess => {
+            if code == THENS && r.is_then_in(p.code, alt) { return NO }
+        }
+        .Assert | .Look => { if code == THENS { return NO } }
+        .Refuse | .Condition => {
+            if code == THENS { return NO }
+            if code != SKIPS_TO {
+                // These say that nothing else is to be tried, so the assertion does not match.
+                e.pc = last_alternative(p.code, alt).to_u32()
+                return NO
+            }
+        }
+        .Call => {
+            let group = p.code[alt].a.to_u64()
+            if r.verb_called == (if group == 0 { 0 } else { p.code[group].b }) {
+                if !(code == THENS && r.is_then_in(p.code, e.rest)) { e.rest = last_alternative(p.code, e.rest) }
+                return NO
+            }
+        }
+        .Mark => {
+            if code == SKIPS_TO {
+                let mark = p.code[alt]
+                let skip = p.code[r.skip_to]
+                if p.source[mark.a.to_u64()..(mark.a + mark.b).to_u64()] == p.source[skip.a.to_u64()..(skip.a + skip.b).to_u64()] {
+                    r.skip_to = e.at
+                    return SKIPS
+                }
+            }
+        }
+        _ => {}
+    }
+    code
+}
+
+/// True if the `(*THEN)` that was backed into belongs to a group with more than one alternative that is at `alt`.
+fn Run.is_then_in(r: Run, code: Vec<Inst>, alt: u64) -> bool {
+    let next = alt + code[alt].a.to_u64()
+    r.then_at < next && (code[alt].op is .Alt || code[next].op is .Alt)
+}
+
+/// `(*ACCEPT)` in an assertion ends the innermost one that there still is a choice for.
+fn Run.accept(mut r: Run, p: Pattern, mut at: u64, mut depth: u32, mut pc: u64) -> u8 {
+    while r.stack.try_pop() is .Some(e) {
+        if !(e.kind is .Assert | .Refuse | .Condition | .Look) { continue }
+        let trail = e.trail.to_u64()
+        let positive = !(e.kind is .Refuse)
+        if !positive { r.undo(trail) } else {
+            r.set_start(r.value_at(SLOT_START, trail, r.start))
+            let called = r.value_at(SLOT_CALLED, trail, r.called.to_u64()).to_u32()
+            if called != r.called { r.set_called(called) }
+            if e.kind is .Look { r.restore_view(trail) }
+        }
+        r.open = e.open
+        r.opens.truncate(e.opens.to_u64())
+        at = e.at
+        depth = e.depth
+        if !positive { return NO }
+        let end = last_alternative(p.code, e.pc.to_u64())
+        end += p.code[end].a.to_u64()
+        pc = end + 1
+        if e.kind is .Condition {
+            pc = decide(p.code, e.rest, pc, is_positive(p.code[e.rest + 1].op))
+            if p.code[e.rest].op is .SCond && r.scope(at, mut depth) { return r.why(depth) }
+        }
+        return GOES
+    }
+    ACCEPTS
+}
+
+fn Run.restore_view(mut r: Run, trail: u64) {
+    for i in trail..r.trail.len() {
+        let o = r.trail[i]
+        if o.slot == SLOT_VIEW { return r.set_view(o.a, o.b != 0) }
+    }
+}
+
+priv fn is_positive(op: Op) -> bool { op is .Ahead | .Behind }
+
+/// Where a conditional group at `cond` goes on. `after` is where the condition ends.
+@inline
+priv fn decide(code: Vec<Inst>, cond: u64, after: u64, holds: bool) -> u64 {
+    if holds { return after }
+    let next = cond + code[cond].a.to_u64()
+    if code[next].op is .Alt { next + 1 } else { next }
+}
+
+/// A condition that is not an assertion.
+fn Run.holds(r: Run, p: Pattern, i: Inst) -> bool {
+    match i.op {
+        .IfGroup => has_captured(r.captures[i.a.to_u64() * 2]),
+        .IfName => has_captured(r.captures[r.named(p, i) * 2]),
+        .IfRecursion => r.called != NOT_CALLED && (i.a == ANY_GROUP || i.a == r.called),
+        .IfRecursionName => {
+            for k in i.a.to_u64()..(i.a + i.b).to_u64() { if p.names[k].number == r.called { return true } }
+            false
+        }
+        .True => true,
+        _ => false,
+    }
+}
+
+/// The first group with a name that is set, or the last one with it.
+fn Run.named(r: Run, p: Pattern, i: Inst) -> u64 {
+    let group: u64 = 0
+    for k in i.a.to_u64()..(i.a + (i.b & 0xffff)).to_u64() {
+        group = p.names[k].number.to_u64()
+        if has_captured(r.captures[group * 2]) { break }
+    }
+    group
+}
+
+/// Where the text ends that is the same as that of a group, or `NOWHERE`.
+fn Run.refer(r: Run, p: Pattern, d: [u8], i: Inst, group: u64, at: u64) -> u64 {
+    let from = r.captures[group * 2]
+    if !has_captured(from) { return NOWHERE }
+    let to = r.captures[group * 2 + 1]
+    // Such a group is endless for a comparison, but not for the one that goes by characters.
+    if to < from { return if i.flag && (p.utf || p.ucp) { at } else { NOWHERE } }
+    let len = to - from
+    if !i.flag {
+        if r.end < at || r.end - at < len { return NOWHERE }
+        return if d[from..from + len] == d[at..at + len] { at + len } else { NOWHERE }
+    }
+    let to_here = at
+    let k = from
+    let end = from + len
+    let wide = p.utf || p.ucp
+    let options = if i.op is .RefName { i.b >> 16 } else { i.b }
+    while k < end {
+        if to_here >= r.end { return NOWHERE }
+        let c = decode_as(d, to_here, p.utf)
+        let x = decode_as(d, k, p.utf)
+        to_here += c.len
+        k += x.len
+        if c.c == x.c { continue }
+        if !wide {
+            if flip(c.c) != x.c { return NOWHERE }
+        } else if options & (TURKISH | RESTRICT) == TURKISH && is_any_i(x.c) {
+            if fold_i(c.c) != fold_i(x.c) { return NOWHERE }
+        } else if c.c != other_case(x.c) {
+            let set = ROW_CASELESS[row(x.c)].to_u64()
+            if set == 0 || options & RESTRICT != 0 && CASE_SETS[set] < 128 || !in_set(c.c, set) { return NOWHERE }
+        }
+    }
+    to_here
+}
+
+priv fn fold_i(c: u32) -> u32 { if c == 0x130 { 0x69 } else if c == 0x49 { 0x131 } else { c } }
+
+/// How far PCRE2 has read when an instruction does not match, if that is further than `at`. This only
+/// matters for patterns that call groups, see [[Run.is_loop]]. For some repeats it looks at a character
+/// first and then goes on, for others it is the other way round.
+@cold
+fn Pattern.reach(p: Pattern, d: [u8], i: Inst, at: u64, end: u64, part: Part) -> u64 {
+    if at >= end { return at }
+    let single = part is .Single
+    let next = std.num.min(at + decode_as(d, at, p.utf).len, end)
+    match i.op {
+        .Any => at,
+        .Digit | .Space | .Word | .NotSpace | .NotWord => if part is .Least { at } else { next },
+        .NotDigit => if part is .Least && !p.utf { at } else { next },
+        .NotChar => if i.flag && !single && !p.utf { at } else { next },
+        .Char => {
+            if i.flag { return if single && p.utf && i.a > 127 { next } else { at } }
+            if !p.utf { return at + 1 }
+            if i.a > 127 && !single { return at }
+            let bytes = encode(i.a, true)
+            if bytes.len() > end - at { return at }
+            let k: u64 = 0
+            while k < bytes.len() && d[at + k] == bytes[k] { k += 1 }
+            std.num.min(at + k + 1, end)
+        }
+        _ => next,
+    }
+}
+
+/// What an instruction was at when it did not match.
+@derive(Copy, Eq)
+priv enum Part {
+    /// It has no repeat, or it is the first of one or up to some.
+    Single,
+    /// One of those that have to be there.
+    Least,
+    /// One more of a lazy repeat.
+    More,
+}

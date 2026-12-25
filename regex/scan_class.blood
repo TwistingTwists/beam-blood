@@ -1,0 +1,261 @@
+/// Reads classes, both `[a-z]` and `(?[ [a-z] - [aeiou] ])`.
+namespace regex
+
+/// What a hyphen would mean at this place.
+@derive(Copy, Eq)
+priv enum Range {
+    /// Itself.
+    No,
+    /// The end of a range is missing.
+    Started,
+    /// Itself, but nothing may follow it, because what is before it is no single character.
+    After, Forbidden,
+    /// A range, from the character before it.
+    Ready,
+}
+@derive(Copy, Eq)
+priv enum Operands { Empty, Operand, Operator }
+/// `Perl` is between the operators of `(?[ .. ])`, and `Leaf` in one of the classes there.
+@derive(Copy, Eq)
+priv enum Mode { Normal, Perl, Leaf }
+
+/// Where a POSIX name like `:alpha:` ends, which starts at `at`: at the second of the characters around it.
+priv fn posix_end(p: [u8], at: u64) -> Option<u64> {
+    let around = p[at]
+    let i = at + 1
+    while i + 2 <= p.len() {
+        let c = p[i]
+        if c == '\\' && (p[i + 1] == ']' || p[i + 1] == '\\') { i += 1 } else if c == '[' && p[i + 1] == around || c == ']' {
+            return .None
+        } else if c == around && p[i + 1] == ']' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_posix_mark(c: u8) -> bool { c == ':' || c == '.' || c == '=' }
+
+/// From behind an opening bracket outside of a class.
+fn Scanner.bracket(mut s: Scanner, p: [u8]) fails { Stop } {
+    let start = starts(p, s.at, b"[:<:]]")
+    if start || starts(p, s.at, b"[:>:]]") {
+        // Old names for the start and the end of a word.
+        s.items.push(Item { tag: .Escape, a: 'b' })
+        if start { s.push(.Ahead) } else {
+            s.push(.Behind)
+            s.behind = true
+        }
+        s.items.push(if s.flags & UCP == 0 { Item { tag: .Escape, a: 'w' } } else { Item { tag: .Prop, a: ASK_WORD.to_u32() } })
+        s.push(.Close)
+        s.at += 6
+        s.repeatable = true
+        return
+    }
+    if s.at < p.len() && is_posix_mark(p[s.at]) {
+        if posix_end(p, s.at) is .Some(end) {
+            let code: u32 = if p[s.at] == ':' { 12 } else { 13 }
+            s.at = end + 2
+            fail s.stop(code)
+        }
+    }
+    s.class(p, .Normal)?
+}
+
+/// From behind the opening bracket.
+fn Scanner.class(mut s: Scanner, p: [u8], first: Mode) fails { Stop } {
+    let utf = s.utf()
+    let c: u32 = '['
+    let mode = first
+    let depth: u64 = 0
+    let range: Range = .No
+    let operands: Operands = .Empty
+    // The innermost class, as long as it holds nothing but characters.
+    let inner: Option<u64> = .None
+    // Behind a hyphen that must not start a range.
+    let hyphen: u64 = 0
+    s.repeatable = true
+    loop {
+        let literal = false
+        if s.quoted {
+            if c == '\\' && s.peek(p) == 'E' {
+                s.quoted = false
+                s.at += 1
+            } else {
+                if mode is .Perl { fail s.stop(116) }
+                literal = true
+            }
+        } else if (c == ' ' || c == '\t') && (s.flags & EXTENDED_MORE != 0 || !(mode is .Normal)) {
+            // Not a part of it.
+        } else if depth > 0 && c == '[' && p.len() - s.at >= 3 && is_posix_mark(p[s.at]) && posix_end(p, s.at) is .Some(_) {
+            let end = posix_end(p, s.at) ?? s.at
+            let behind = Stop { code: 50, at: end + 2 }
+            if range is .Started { fail behind }
+            if range is .Forbidden { fail Stop { code: 50, at: hyphen } }
+            if operands is .Operand && mode is .Perl { fail Stop { code: 113, ..behind } }
+            if p[s.at] != ':' { fail Stop { code: 13, ..behind } }
+            let name = s.at + 1
+            s.at = end + 2
+            s.posix(p, name, end)?
+            range = .After
+            operands = .Operand
+        } else if c == '[' && (depth == 0 || mode is .Perl) || c == '(' && mode is .Perl {
+            let round = c == '('
+            let next: Mode = if !round && mode is .Perl && depth > 0 { .Leaf } else { mode }
+            if operands is .Operand && mode is .Perl { fail s.stop(113) }
+            if depth >= MAX_CLASS_DEPTH {
+                s.at -= 1
+                fail s.stop(107)
+            }
+            let negated = false
+            loop {
+                if s.at >= p.len() { fail s.stop(if round { 14 } else { 6 }) }
+                let d = decode_as(p, s.at, utf)
+                c = d.c
+                s.at += d.len
+                if next is .Perl { break }
+                if c == '\\' {
+                    if s.peek(p) == 'E' { s.at += 1 } else if starts(p, s.at, b"Q\\E") { s.at += 3 } else { break }
+                } else if (c == ' ' || c == '\t') && (s.flags & EXTENDED_MORE != 0 || !(next is .Normal)) {
+                    continue
+                } else if !negated && c == '^' { negated = true } else { break }
+            }
+            if inner is .Some(i) { s.items[i].flag = true }
+            inner = .Some(s.items.len())
+            s.items.push(Item { tag: .Class, a: if negated { 1 } else { 0 } })
+            range = .No
+            operands = .Empty
+            mode = next
+            depth += 1
+            // A bracket right at the start is an ordinary character. Anything else is looked at again.
+            if !(c == ']' && !(next is .Perl)) { continue }
+            s.items.push(Item { tag: .ClassChar, a: c })
+            range = .Ready
+            operands = .Operand
+        } else if c == ']' || c == ')' && mode is .Perl {
+            if mode is .Perl {
+                if c == ']' && depth != 1 {
+                    s.at -= 1
+                    fail s.stop(14)
+                }
+                if c == ')' && depth < 2 { fail s.stop(22) }
+                if operands is .Operator { fail s.stop(110) }
+                if operands is .Empty { fail s.stop(114) }
+            }
+            if range is .Started { s.items.push(Item { tag: .ClassChar, a: '-' }) }
+            s.push(.ClassEnd)
+            depth -= 1
+            if depth == 0 {
+                if mode is .Perl {
+                    if s.peek(p) != ')' { fail s.stop(115) }
+                    s.at += 1
+                }
+                return
+            }
+            range = .No
+            operands = .Operand
+            mode = .Perl
+            inner = .None
+        } else if mode is .Perl && (c == '+' || c == '|' || c == '-' || c == '&' || c == '^' || c == '!') {
+            let not = c == '!'
+            if !not && !(operands is .Operand) { fail s.stop(109) }
+            if not && operands is .Operand { fail s.stop(113) }
+            if inner is .Some(i) { s.items[i].flag = true }
+            inner = .None
+            s.push(if not { .ClassNot } else if c == '-' { .ClassSub } else if c == '&' { .ClassAnd } else if c == '^' { .ClassXor } else { .ClassOr })
+            range = .No
+            operands = .Operator
+        } else if c == '\\' {
+            let e = s.escape(p, true)?
+            let item: Option<Item> = .None
+            match e.letter {
+                0 => {
+                    c = e.c
+                    literal = true
+                }
+                'b' => {
+                    c = 8
+                    literal = true
+                }
+                'k' => {
+                    c = 'k'
+                    literal = true
+                }
+                'Q' => { s.quoted = true }
+                'E' => {}
+                'N' => { fail s.stop(71) }
+                'H' | 'h' | 'V' | 'v' => { item = .Some(Item { tag: .Escape, a: e.c }) }
+                'd' | 'D' | 's' | 'S' | 'w' | 'W' => { item = .Some(s.kind_of(e.letter)) }
+                'p' | 'P' => { item = .Some(s.uncased(s.property(p, e.letter == 'P')?)) }
+                _ => { fail s.stop(7) }
+            }
+            if item is .Some(i) {
+                if range is .Started { fail s.stop(50) }
+                if range is .Forbidden { fail Stop { code: 50, at: hyphen } }
+                if operands is .Operand && mode is .Perl { fail s.stop(113) }
+                s.items.push(i)
+                range = .After
+                operands = .Operand
+            }
+        } else if mode is .Perl { fail s.stop(116) } else if c == '-' && range is .Ready { range = .Started } else if c == '-' && range is .After {
+            s.items.push(Item { tag: .ClassChar, a: c })
+            range = .Forbidden
+            hyphen = s.at
+        } else { literal = true }
+        if literal {
+            if operands is .Operand && mode is .Perl { fail s.stop(113) }
+            match range {
+                .Forbidden => { fail Stop { code: 50, at: hyphen } }
+                .Started => {
+                    let last = s.items.len() - 1
+                    let low = s.items[last].a
+                    if low > c { fail s.stop(8) }
+                    if low < c { s.items[last] = Item { tag: .ClassRange, a: low, b: c } }
+                    range = .No
+                }
+                _ => {
+                    s.items.push(Item { tag: .ClassChar, a: c })
+                    range = .Ready
+                }
+            }
+            operands = .Operand
+        }
+        if s.at >= p.len() { fail s.stop(6) }
+        let d = decode_as(p, s.at, utf)
+        c = d.c
+        s.at += d.len
+    }
+}
+
+/// Without case, upper, lower and title case are one category.
+fn Scanner.uncased(s: Scanner, i: Item) -> Item {
+    if s.flags & CASELESS == 0 || i.a != ASK_CATEGORY.to_u32() || !is_cased(i.b) { return i }
+    Item { a: ASK_CASED.to_u32(), b: 0, ..i }
+}
+
+priv fn is_cased(category: u32) -> bool { category == LU.to_u32() || category == LL.to_u32() || category == LT.to_u32() }
+
+/// What a POSIX class is in Unicode, in the order of `POSIX_NAMES`. `ascii` and `blank` are no property.
+priv const POSIX_ASKS: [(u8, u8); 14] = [
+    (ASK_GROUP, GROUP_L), (ASK_CATEGORY, LL), (ASK_CATEGORY, LU), (ASK_ALNUM, 0), (ASK_ANY, 0), (ASK_ANY, 0), (ASK_CATEGORY, CC),
+    (ASK_CATEGORY, ND), (ASK_GRAPH, 0), (ASK_PRINT, 0), (ASK_PUNCT, 0), (ASK_SPACE, 0), (ASK_WORD, 0), (ASK_XDIGIT, 0),
+]
+priv const POSIX_ASCII: u64 = 4
+priv const POSIX_BLANK: u64 = 5
+priv const POSIX_DIGIT: u64 = 7
+priv const POSIX_XDIGIT: u64 = 13
+
+fn Scanner.posix(mut s: Scanner, p: [u8], from: u64, end: u64) fails { Stop } {
+    let start = from
+    let negated = start < end && p[start] == '^'
+    if negated { start += 1 }
+    let which = POSIX_NAMES.len()
+    for i in 0..POSIX_NAMES.len() { if std.bytes.cmp(p[start..end], POSIX_NAMES[i]) is .Equal { which = i } }
+    if which == POSIX_NAMES.len() { fail s.stop(30) }
+    let digit = which == POSIX_DIGIT || which == POSIX_XDIGIT
+    if s.flags & UCP != 0 && s.flags & ASCII_POSIX == 0 && !(s.flags & ASCII_DIGIT != 0 && digit) && which != POSIX_ASCII {
+        if which == POSIX_BLANK { return s.items.push(Item { tag: .Escape, a: if negated { 'H' } else { 'h' } }) }
+        let (kind, value) = POSIX_ASKS[which]
+        return s.items.push(Item { tag: .Prop, flag: negated, a: kind.to_u32(), b: value.to_u32() })
+    }
+    s.items.push(Item { tag: .ClassPosix, flag: negated, a: which.to_u32() })
+}

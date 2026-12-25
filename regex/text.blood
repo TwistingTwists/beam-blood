@@ -1,0 +1,134 @@
+/// Characters in bytes.
+///
+/// Everything here takes any bytes at all. What is no UTF-8 gives some character and some length that
+/// stays inside of the bytes, because a caller may say that they were checked when they were not.
+namespace regex
+
+@derive(Copy)
+priv struct Decoded { c: u32, len: u64 }
+
+/// The character that starts at `at`, which has to be before the end.
+@inline
+priv fn decode(d: [u8], at: u64) -> Decoded {
+    let a = d[at].to_u32()
+    if a < 0xc0 { return Decoded { c: a, len: 1 } }
+    decode_long(d, at, a)
+}
+
+priv fn decode_long(d: [u8], at: u64, a: u32) -> Decoded {
+    let left = d.len() - at
+    if a < 0xe0 && left >= 2 { return Decoded { c: (a & 0x1f) << 6 | d[at + 1].to_u32() & 0x3f, len: 2 } }
+    if a < 0xe0 { return Decoded { c: a, len: 1 } }
+    if a < 0xf0 && left >= 3 {
+        return Decoded { c: (a & 15) << 12 | (d[at + 1].to_u32() & 0x3f) << 6 | d[at + 2].to_u32() & 0x3f, len: 3 }
+    }
+    if a >= 0xf0 && left >= 4 {
+        let c = (a & 7) << 18 | (d[at + 1].to_u32() & 0x3f) << 12 | (d[at + 2].to_u32() & 0x3f) << 6 | d[at + 3].to_u32() & 0x3f
+        return Decoded { c: if c > TOP { 0xfffd } else { c }, len: 4 }
+    }
+    Decoded { c: a, len: 1 }
+}
+
+/// The last character there is.
+priv const TOP: u32 = 0x10ffff
+
+/// The character at `at` in bytes that may or may not be UTF-8.
+@inline
+priv fn decode_as(d: [u8], at: u64, utf: bool) -> Decoded { if utf { decode(d, at) } else { Decoded { c: d[at].to_u32(), len: 1 } } }
+
+/// Where the character that ends at `at` starts. `at` has to be behind `low`.
+@inline
+priv fn back(d: [u8], low: u64, at: u64) -> u64 {
+    let i = at - 1
+    while i > low && d[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}
+@inline
+priv fn back_as(d: [u8], low: u64, at: u64, utf: bool) -> u64 { if utf { back(d, low, at) } else { at - 1 } }
+
+priv fn width(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { return out.push(c.to_u8()) }
+    if c < 0x800 { out.push((0xc0 | c >> 6).to_u8()) } else {
+        if c < 0x1_0000 { out.push((0xe0 | c >> 12).to_u8()) } else {
+            out.push((0xf0 | c >> 18).to_u8())
+            out.push((0x80 | c >> 12 & 0x3f).to_u8())
+        }
+        out.push((0x80 | c >> 6 & 0x3f).to_u8())
+    }
+    out.push((0x80 | c & 0x3f).to_u8())
+}
+
+/// Bytes of a character in the encoding of the pattern.
+priv fn encode(c: u32, utf: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if utf { push_char(mut out, c) } else { out.push(c.to_u8()) }
+    out
+}
+
+/// What is wrong with the character at `at`, as a number of [[message]], or how long it is.
+priv enum Verdict { Good { len: u64 }, Bad { code: u32 } }
+
+priv fn judge(d: [u8], at: u64) -> Verdict {
+    let a = d[at]
+    if a < 0x80 { return .Good(1) }
+    if a < 0xc0 { return .Bad(BAD_UTF + 22) }
+    if a >= 0xfe { return .Bad(BAD_UTF + 23) }
+    // How many bytes should follow. Those with four or five are refused, but only after the bytes.
+    let more: u64 = if a < 0xe0 { 1 } else if a < 0xf0 { 2 } else if a < 0xf8 { 3 } else if a < 0xfc { 4 } else { 5 }
+    let left = d.len() - at - 1
+    if left < more { return .Bad(BAD_UTF + 2 + (more - left).to_u32()) }
+    for i in 1..=more { if d[at + i] & 0xc0 != 0x80 { return .Bad(BAD_UTF + 7 + i.to_u32()) } }
+    let b = d[at + 1]
+    if more == 1 && a & 0x3e == 0 { return .Bad(BAD_UTF + 17) }
+    if a == 0xe0 && b < 0xa0 { return .Bad(BAD_UTF + 18) }
+    if a == 0xed && b >= 0xa0 { return .Bad(BAD_UTF + 16) }
+    if a == 0xf0 && b < 0x90 { return .Bad(BAD_UTF + 19) }
+    if more == 3 && (a > 0xf4 || a == 0xf4 && b > 0x8f) { return .Bad(BAD_UTF + 15) }
+    if a == 0xf8 && b < 0x88 { return .Bad(BAD_UTF + 20) }
+    if a == 0xfc && b < 0x84 { return .Bad(BAD_UTF + 21) }
+    if more == 4 { return .Bad(BAD_UTF + 13) }
+    if more == 5 { return .Bad(BAD_UTF + 14) }
+    .Good(more + 1)
+}
+
+/// White space, letters, digits and so on are those of ASCII. The tables that OTP builds in give no
+/// class and no case to bytes above 127.
+@inline
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+@inline
+priv fn is_space(c: u32) -> bool { c == ' ' || c >= 9 && c <= 13 }
+@inline
+priv fn is_upper(c: u32) -> bool { c >= 'A' && c <= 'Z' }
+@inline
+priv fn is_lower(c: u32) -> bool { c >= 'a' && c <= 'z' }
+@inline
+priv fn is_word(c: u32) -> bool { is_digit(c) || is_upper(c) || is_lower(c) || c == '_' }
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The value of a hexadecimal digit, or more than any has.
+priv fn hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 255 }
+}
+
+/// The other case in ASCII.
+@inline
+priv fn flip(c: u32) -> u32 { if is_upper(c) || is_lower(c) { c ^ 0x20 } else { c } }
+
+priv fn is_hspace(c: u32) -> bool {
+    match c {
+        9 | 0x20 | 0xa0 | 0x1680 | 0x180e | 0x202f | 0x205f | 0x3000 => true,
+        _ => c >= 0x2000 && c <= 0x200a,
+    }
+}
+@inline
+priv fn is_vspace(c: u32) -> bool { c >= 10 && c <= 13 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+priv const HSPACE_RANGES: [(u32, u32); 9] = [
+    (9, 9), (0x20, 0x20), (0xa0, 0xa0), (0x1680, 0x1680), (0x180e, 0x180e), (0x2000, 0x200a), (0x202f, 0x202f),
+    (0x205f, 0x205f), (0x3000, 0x3000),
+]
+priv const VSPACE_RANGES: [(u32, u32); 3] = [(10, 13), (0x85, 0x85), (0x2028, 0x2029)]

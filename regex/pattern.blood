@@ -1,0 +1,183 @@
+/// Compiles a pattern as `re:compile/2` does, and answers what `re:inspect/2` asks.
+namespace regex
+
+/// A group with a name. The table of them is in the order of the names, as bytes.
+@derive(Copy, Eq)
+pub struct NamedGroup { start: u64, len: u64, number: u32 }
+
+/// A pattern that is ready to match. It is plain data and can be copied and kept.
+pub struct Pattern {
+    source: Vec<u8>,
+    options: Options,
+    /// The number of capturing groups.
+    groups: u32,
+    /// Each name is a part of `source`.
+    names: Vec<NamedGroup>,
+    /// What ends a line, which the pattern itself can set.
+    newline: Newline,
+    /// `\R` is only what `Newline.Anycrlf` is.
+    bsr_anycrlf: bool,
+    priv code: Vec<Inst>,
+    priv classes: Vec<Class>,
+    priv asks: Vec<Ask>,
+    priv start: Start,
+    /// Both can be set by the pattern as well.
+    priv utf: bool,
+    priv ucp: bool,
+    /// The search may skip places where no match can start.
+    priv optimized: bool,
+    /// Verbs that stop a search are in it, `(*THEN)`, and calls of groups.
+    priv verbs: bool,
+    priv then: bool,
+    priv recursion: bool,
+    /// The number of characters that a match can look back at from where it starts.
+    priv lookbehind: u32,
+    /// A carriage return or a line feed is in the pattern itself.
+    priv has_newline: bool,
+    priv match_limit: u64,
+    priv depth_limit: u64,
+    priv heap_limit: u64,
+    priv notempty: bool,
+    priv notempty_atstart: bool,
+}
+
+impl std.Eq for Pattern {
+    fn eq(a: Pattern, b: Pattern) -> bool { a.source == b.source && a.options == b.options }
+}
+
+/// What can stand in front of a pattern, as in `(*UTF)`.
+@derive(Copy, Eq)
+priv enum Lead_ {
+    Utf, Ucp, NotEmpty, NotEmptyAtStart, NoAutoPossess, NoDotStar, Nothing, NoStart, Restrict, Turkish, LimitHeap, LimitMatch, LimitDepth,
+    Cr, Lf, Crlf, Any, Nul, Anycrlf, BsrAnycrlf, BsrUnicode,
+}
+priv const LEADS: [(str, Lead_); 24] = [
+    ("UTF8)", .Utf), ("UTF)", .Utf), ("UCP)", .Ucp), ("NOTEMPTY)", .NotEmpty), ("NOTEMPTY_ATSTART)", .NotEmptyAtStart),
+    ("NO_AUTO_POSSESS)", .NoAutoPossess), ("NO_DOTSTAR_ANCHOR)", .NoDotStar), ("NO_JIT)", .Nothing), ("NO_START_OPT)", .NoStart),
+    ("CASELESS_RESTRICT)", .Restrict), ("TURKISH_CASING)", .Turkish), ("LIMIT_HEAP=", .LimitHeap), ("LIMIT_MATCH=", .LimitMatch),
+    ("LIMIT_DEPTH=", .LimitDepth), ("LIMIT_RECURSION=", .LimitDepth), ("CR)", .Cr), ("LF)", .Lf), ("CRLF)", .Crlf), ("ANY)", .Any),
+    ("NUL)", .Nul), ("ANYCRLF)", .Anycrlf), ("BSR_ANYCRLF)", .BsrAnycrlf), ("BSR_UNICODE)", .BsrUnicode), ("", .Nothing),
+]
+
+/// Compiles `pattern`. For a few errors the place is one behind the end of the pattern.
+pub fn compile(pattern: [u8], options: Options) -> Pattern fails { Problem } {
+    try { compile_at(pattern, options)? } catch {
+        Stop { code, at } => { fail Problem { text: message(code), at } }
+    }
+}
+
+priv fn compile_at(p: [u8], options: Options) -> Pattern fails { Stop } {
+    let out = Pattern {
+        source: p.to_vec(), options, groups: 0, names: [], newline: options.newline, bsr_anycrlf: options.bsr_anycrlf, code: [], classes: [],
+        asks: [], start: Start {}, utf: options.utf, ucp: options.ucp, optimized: false, verbs: false, then: false, recursion: false, lookbehind: 0, has_newline: false,
+        match_limit: std.u64.MAX, depth_limit: std.u64.MAX, heap_limit: HEAP_LIMIT, notempty: false, notempty_atstart: false,
+    }
+    if out.newline is .Default { out.newline = .Lf }
+    let flags = flags_of(options)
+    let possess = true
+    let dot_star = true
+    let optimize = !options.no_start_optimize
+    let at: u64 = 0
+    while starts(p, at, b"(*") {
+        let found: Option<(u64, Lead_)> = .None
+        for (text, what) in LEADS {
+            if text.len() > 0 && starts(p, at + 2, std.bytes.of_str(text)) {
+                found = .Some((at + 2 + text.len(), what))
+                break
+            }
+        }
+        let .Some((behind, what)) = found else { break }
+        at = behind
+        match what {
+            .Utf => { flags |= UTF }
+            .Ucp => { flags |= UCP }
+            .NotEmpty => { out.notempty = true }
+            .NotEmptyAtStart => { out.notempty_atstart = true }
+            .NoAutoPossess => { possess = false }
+            .NoDotStar => { dot_star = false }
+            .Nothing => {}
+            .NoStart => { optimize = false }
+            .Restrict => { flags |= RESTRICT }
+            .Turkish => { flags |= TURKISH }
+            .LimitHeap => { out.heap_limit = std.num.min(limit(p, mut at)?, HEAP_LIMIT) }
+            .LimitMatch => { out.match_limit = limit(p, mut at)? }
+            .LimitDepth => { out.depth_limit = limit(p, mut at)? }
+            .Cr => { out.newline = .Cr }
+            .Lf => { out.newline = .Lf }
+            .Crlf => { out.newline = .Crlf }
+            .Any => { out.newline = .Any }
+            .Nul => { out.newline = .Nul }
+            .Anycrlf => { out.newline = .Anycrlf }
+            .BsrAnycrlf => { out.bsr_anycrlf = true }
+            .BsrUnicode => { out.bsr_anycrlf = false }
+        }
+    }
+    if flags & UTF != 0 {
+        if options.never_utf { fail Stop { code: 74, at } }
+        let i: u64 = 0
+        while i < p.len() {
+            match judge(p, i) {
+                .Good(len) => { i += len }
+                .Bad(code) => { fail Stop { code, at: i } }
+            }
+        }
+    }
+    if flags & TURKISH != 0 {
+        if flags & (UTF | UCP) == 0 { fail Stop { code: 104, at } }
+        if flags & UTF == 0 { fail Stop { code: 105, at } }
+        if flags & RESTRICT != 0 { fail Stop { code: 106, at } }
+    }
+    let s = Scanner { flags, newline: out.newline, at }
+    s.run(p)?
+    // Options that were changed on the way do not hold at the start.
+    s.flags = flags
+    let word: u32 = if possess { 0 } else { 0x4000 }
+    if !dot_star { word |= 0x8000 }
+    if !optimize { word |= 0x1_0000 }
+    let furthest = if s.behind { s.measure(p, options, word)? } else { 0 }
+    let b = s.build(p, furthest)?
+    if possess { b.make_possessive() }
+    out.utf = flags & UTF != 0
+    out.ucp = flags & UCP != 0
+    out.groups = s.groups
+    for n in b.table { out.names.push(NamedGroup { start: n.start, len: n.len, number: n.number }) }
+    out.start = b.analyse(options.anchored, s.shared, dot_star, optimize)
+    out.optimized = optimize
+    out.verbs = b.verbs
+    for i in b.code { if i.op is .Then { out.then = true } }
+    out.recursion = b.recursion
+    out.lookbehind = b.lookbehind
+    out.has_newline = b.newline
+    b.resolve()
+    out.classes = std.mem.take(mut b.classes)
+    out.asks = std.mem.take(mut b.asks)
+    out.code = std.mem.take(mut b.code)
+    out
+}
+
+/// The number of a limit, and goes behind it.
+priv fn limit(p: [u8], mut at: u64) -> u64 fails { Stop } {
+    let start = at
+    let n: u64 = 0
+    while at < p.len() && is_digit(p[at].to_u32()) {
+        // From here on another digit could be too much for 32 bits.
+        if n > 0xffff_ffff / 10 - 1 { break }
+        n = n * 10 + (p[at] - '0').to_u64()
+        at += 1
+    }
+    if at >= p.len() || at == start || p[at] != ')' { fail Stop { code: 60, at } }
+    at += 1
+    n
+}
+
+/// Calls go to a place from now on instead of a number.
+fn Builder.resolve(mut b: Builder) {
+    if !b.recursion { return }
+    for i in 0..b.code.len() { if b.code[i].op is .Recurse && b.code[i].a != 0 { b.code[i].a = b.find_group(0, b.code[i].a).to_u32() } }
+}
+
+/// The name of an entry of the table.
+pub fn Pattern.name(p: Pattern, i: u64) -> [u8] from { p } { p.source[p.names[i].start..p.names[i].start + p.names[i].len] }
+
+/// True if lines can end with a carriage return and a line feed, the fourth element of `re_pattern`.
+pub fn Pattern.uses_crlf(p: Pattern) -> bool { is_wide(p.newline) }
