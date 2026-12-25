@@ -1,0 +1,196 @@
+/// The real runtime, driven by the actions of [[Turns]].
+///
+/// The state it reports is rebuilt from the runtime's own trace and compared with everything its public
+/// interface can tell, so a runtime that did one thing and recorded another is caught as well.
+namespace models.sched
+
+pub struct Real {
+    priv d: Design,
+    priv h: models.stage.House,
+    /// The address of each life, in order of birth.
+    priv pids: Vec<u64>,
+    /// The life each payload was meant for.
+    priv meant: Vec<u64>,
+    priv w: World,
+    priv audited: models.stage.Audited,
+}
+
+priv fn house(d: Design) -> models.stage.House {
+    models.stage.House.new(actor.Config {
+        budget: d.budget.to_u32(), mailbox_capacity: d.mailbox.to_u32(), max_actors: d.at_once.to_u32(),
+        max_generation: d.generations.to_u32(), trace: .Record { limit: 10_000 },
+    })
+}
+
+pub fn Real.new(d: Design) -> Real { Real { d, h: house(d), pids: [], meant: [], w: dawn(), audited: models.stage.Audited.new() } }
+
+priv fn life_of(pids: Vec<u64>, pid: u64) -> u8 {
+    for i in 0..pids.len() { if pids[i] == pid { return i.to_u8() } }
+    NONE
+}
+
+/// Slot 0 is the host's, so the first actor's slot is 1.
+priv fn slot_in(pid: u64) -> u8 { ((pid & 0xffff_ffff) - 1).to_u8() }
+priv fn gen_in(pid: u64) -> u8 { (pid >> 32).to_u8() }
+
+/// Brings the picture up to date with what the runtime says it did.
+priv fn follow(mut me: Real) {
+    for e in me.h.news() {
+        if e.op is .Spawn {
+            let slot = slot_in(e.subject)
+            if me.w.free.has(slot) { me.w.free = me.w.free.without(slot) } else { me.w.opened += 1 }
+            me.w.lives[me.w.born] = Life { phase: .Unborn, slot, gen: gen_in(e.subject), mail: models.Seq.none(), owed: 0 }
+            me.w.born += 1
+            me.pids.push(e.subject)
+            joined(mut me.w, me.w.born - 1)
+            continue
+        }
+        let life = life_of(me.pids, e.subject)
+        // The host's mailbox is not in this model, and nobody is sent there.
+        if life == NONE {
+            me.w.sound = false
+            continue
+        }
+        match e.op {
+            .Wake | .Yield => joined(mut me.w, life)
+            .Suspend => me.w.lives[life].phase = .Idle
+            .Send => me.w.lives[life].mail = me.w.lives[life].mail.push(life)
+            .Receive => me.w.lives[life].mail = me.w.lives[life].mail.rest()
+            .Schedule => {
+                if me.w.queue.is_empty() || me.w.queue.at(0) != me.w.lives[life].slot { me.w.sound = false }
+                me.w.queue = me.w.queue.without(me.w.lives[life].slot)
+                me.w.lives[life].phase = .Running
+            }
+            .Exit => {
+                me.w.queue = me.w.queue.without(me.w.lives[life].slot)
+                me.w.lives[life].phase = .Dead
+                me.w.lives[life].mail = models.Seq.none()
+                if me.w.lives[life].gen < me.d.generations { me.w.free = me.w.free.push_front(me.w.lives[life].slot) }
+            }
+            .Refuse => {}
+            .Spawn | .Monitor | .Demonitor | .Down | .Clock => me.w.sound = false
+        }
+    }
+    for i in 0..LIVES { me.w.lives[i].owed = 0 }
+    for k in 0..me.w.queue.len() { me.w.lives[occupant(me.w, me.w.queue.at(k))].owed = k }
+}
+
+priv fn joined(mut w: World, life: u8) {
+    w.lives[life].phase = .Queued
+    w.queue = w.queue.push(w.lives[life].slot)
+}
+
+/// Whether the picture agrees with everything that can be asked of the runtime itself.
+priv fn agrees(me: Real) -> bool {
+    let mail: u64 = 0
+    for i in 0..me.pids.len() {
+        let a = me.w.lives[i]
+        mail += a.mail.len().to_u64()
+        if me.h.rt.is_alive(actor.Pid.from_raw(me.pids[i])) != living(a.phase) { return false }
+    }
+    let c = me.h.rt.counters()
+    me.h.rt.live() == at_once(me.w) && me.h.rt.runnable() == me.w.queue.len() && me.h.rt.queued_messages() == mail
+        && c.spawned == me.w.born && c.exited == me.h.rt.engine.ended
+}
+
+/// A payload for `to`, remembering whom it is meant for.
+priv fn addressed(mut me: Real, to: u8) -> u64 {
+    me.meant.push(to.to_u64())
+    me.meant.len() - 1
+}
+
+/// The same operation, in the runtime's terms.
+priv fn real_op(mut me: Real, op: Op) -> models.stage.Op {
+    match op {
+        .Work => .Work
+        .Take => .Take
+        .Spawn => .Spawn
+        // A target born during this very turn has no address yet that the plan could name.
+        .Send { to } => .Send { to: me.pids[to], id: addressed(mut me, to) }
+        .Kill { life } => .Kill { pid: me.pids[life] }
+    }
+}
+
+/// The runtime's answer, in the model's terms. `by` is the life that asked.
+priv fn heard(mut me: Real, did: models.stage.Did, by: u8) -> Told {
+    match did {
+        .Stopped => .Stopped
+        .Worked | .NothingThere => .Nothing
+        .Sent => .Sent
+        .NoActor => .NoActor
+        .MailboxFull => .Full
+        .Took { id } => {
+            if me.meant[id] != by { me.w.sound = false }
+            .Took
+        }
+        .Yes => .Yes
+        .No => .No
+        .Born { pid } => .Born { slot: slot_in(pid), gen: gen_in(pid) }
+        .Refused => .Refused
+        .OutOfMessages | .Swapped | .Heard { .. } | .Watching { .. } => {
+            me.w.sound = false
+            .Nothing
+        }
+    }
+}
+
+priv fn hosts(mut me: Real, op: Op) -> Told {
+    match op {
+        .Send { to } => {
+            let id = addressed(mut me, to)
+            match me.h.rt.send(actor.Pid.from_raw(me.pids[to]), models.stage.Slip { id }) {
+                .Ok(_) => .Sent
+                .Err(e) => {
+                    let told: Told = if e is .NoActor(_) { .NoActor } else if e is .MailboxFull(_) { .Full } else { .Nothing }
+                    if actor.SendError.into_message(move e).id != id { me.w.sound = false }
+                    told
+                }
+            }
+        }
+        .Kill { life } => if me.h.rt.kill(actor.Pid.from_raw(me.pids[life])) { .Yes } else { .No }
+        .Spawn => match me.h.rt.spawn(models.stage.body()) {
+            .Ok(pid) => .Born { slot: slot_in(pid.raw()), gen: gen_in(pid.raw()) }
+            .Err(_) => .Refused
+        }
+        .Work | .Take => .Nothing
+    }
+}
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut sut: Self) {
+        sut.h = house(sut.d)
+        sut.pids = []
+        sut.meant = []
+        sut.w = dawn()
+        sut.audited.restart()
+    }
+
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        let new = sut.audited.step(a.hash())
+        match a {
+            .Host { op, told } => {
+                let got = hosts(mut sut, op)
+                follow(mut sut)
+                if got != told { fail verify.Refused {} }
+            }
+            .Turn { life, n, ops, told, end } => {
+                let plan: Vec<models.stage.Op> = []
+                for i in 0..n { plan.push(real_op(mut sut, ops[i])) }
+                let last: models.stage.End = match end { .Yield => .Yield, .Wait => .Wait, .Stop => .Stop }
+                let before = sut.h.rt.counters().reductions
+                if !sut.h.turn(sut.pids[life], move plan, last) { fail verify.Refused {} }
+                let paid: u64 = 0
+                for i in 0..n {
+                    let did = sut.h.rt.engine.did[i]
+                    if !(did is .Stopped) { paid += 1 }
+                    if heard(mut sut, did, life) != told[i] { fail verify.Refused {} }
+                }
+                follow(mut sut)
+                if sut.h.rt.counters().reductions - before != paid { sut.w.sound = false }
+            }
+        }
+        if !agrees(sut) || new && sut.h.rt.audit().len() > 0 { sut.w.sound = false }
+    }
+
+    fn observe(sut: Self) -> World { sut.w }
+}

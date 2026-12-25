@@ -1,0 +1,244 @@
+/// Model of one mailbox and of who owns each payload: I4, I5, I6, I7, I10.
+///
+/// Two senders with two payloads each, one receiver, one bounded mailbox. Each place that can own a
+/// payload keeps its own account, so a broken step can lose or double one, as real code could.
+namespace models.mailbox
+
+pub const PAYLOADS: u8 = 4
+
+@derive(Copy, Eq, Hash)
+pub struct World {
+    /// Payloads the senders hold, one bit each. Sender 0 starts with 0 and 1, sender 1 with 2 and 3.
+    pub held: u8,
+    /// The mailbox and what the receiver holds, oldest first.
+    pub queued: models.Seq,
+    pub got: models.Seq,
+    /// Disposed of once, and more than once.
+    pub gone: u8,
+    pub twice: u8,
+    pub senders: u8,
+    pub receiver: bool,
+    /// Ghost: what the mailbox accepted, in order.
+    pub sent: models.Seq,
+    /// Ghost: one more than the payload the last step refused to send, or 0.
+    pub refused: u8,
+    pub sound: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None,
+    /// A refused send keeps the payload to itself.
+    RefuseDrops,
+    /// A sent payload stays with the sender as well.
+    SendCopies,
+    /// Receiving leaves the message in the mailbox.
+    TakeLeaves,
+    /// New messages go to the front.
+    PushFront,
+    /// Ending the receiver forgets its mailbox.
+    EndForgets,
+    /// Ending the receiver leaves its mailbox full.
+    EndLeaves,
+    /// Ending the receiver disposes of the mailbox twice.
+    EndTwice,
+    /// The mailbox takes one more than its limit.
+    OneTooMany,
+}
+
+@derive(Copy)
+pub struct Design {
+    pub mailbox: u8 = 2,
+    /// Messages in the whole runtime.
+    pub messages: u8 = 8,
+    pub fault: Fault = .None,
+}
+
+@derive(Copy, Eq)
+pub enum Act {
+    Send { payload: u8 },
+    /// Send, and dispose of the payload if refused.
+    Post { payload: u8 },
+    Take,
+    /// The receiver disposes of the oldest payload it holds.
+    Drop,
+    EndSender { sender: u8 },
+    /// From outside, and by itself at the end of its turn.
+    KillReceiver,
+    StopReceiver,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Told { Nothing, Sent, NoActor, Full, NoRoom, Took { payload: u8 }, Yes, No }
+
+/// What an action does and what the actor is told.
+@derive(Copy, Eq)
+pub struct Move { pub act: Act, pub told: Told }
+
+pub fn bit(i: u8) -> u8 { 1u8 << i }
+pub fn sender_of(payload: u8) -> u8 { payload / 2 }
+
+pub fn dawn() -> World {
+    World {
+        held: 15, queued: models.Seq.none(), got: models.Seq.none(), gone: 0, twice: 0, senders: 3, receiver: true,
+        sent: models.Seq.none(), refused: 0, sound: true,
+    }
+}
+
+priv fn dispose(mut w: World, payload: u8) {
+    if w.gone & bit(payload) != 0 { w.twice = w.twice | bit(payload) }
+    w.gone = w.gone | bit(payload)
+}
+
+priv fn offer(d: Design, mut w: World, payload: u8) -> Told {
+    let limit = if d.fault is .OneTooMany { d.mailbox + 1 } else { d.mailbox }
+    if !w.receiver { return .NoActor }
+    if w.queued.len() >= limit { return .Full }
+    if w.queued.len() >= d.messages { return .NoRoom }
+    if !(d.fault is .SendCopies) { w.held = w.held & ~bit(payload) }
+    w.queued = if d.fault is .PushFront { w.queued.push_front(payload) } else { w.queued.push(payload) }
+    w.sent = w.sent.push(payload)
+    .Sent
+}
+
+priv fn end_receiver(d: Design, mut w: World) {
+    w.receiver = false
+    if !(d.fault is .EndForgets | .EndLeaves) {
+        for i in 0..w.queued.len() { dispose(mut w, w.queued.at(i)) }
+        if d.fault is .EndTwice { for i in 0..w.queued.len() { dispose(mut w, w.queued.at(i)) } }
+    }
+    for i in 0..w.got.len() { dispose(mut w, w.got.at(i)) }
+    if !(d.fault is .EndLeaves) { w.queued = models.Seq.none() }
+    w.got = models.Seq.none()
+    w.sent = models.Seq.none()
+}
+
+/// Nothing if the action makes no sense here.
+pub fn act(d: Design, before: World, a: Act) -> Option<(World, Told)> {
+    let w = before
+    w.refused = 0
+    let told: Told = .Nothing
+    match a {
+        .Send { payload } => {
+            if w.held & bit(payload) == 0 { return .None }
+            told = offer(d, mut w, payload)
+            if !(told is .Sent) {
+                w.refused = payload + 1
+                if d.fault is .RefuseDrops { w.held = w.held & ~bit(payload) }
+            }
+        }
+        .Post { payload } => {
+            if w.held & bit(payload) == 0 { return .None }
+            let r = offer(d, mut w, payload)
+            told = .Yes
+            if !(r is .Sent) {
+                told = .No
+                w.held = w.held & ~bit(payload)
+                dispose(mut w, payload)
+            }
+        }
+        .Take => {
+            if !w.receiver { return .None }
+            if !w.queued.is_empty() {
+                let payload = w.queued.at(0)
+                told = .Took { payload }
+                w.got = w.got.push(payload)
+                if !(d.fault is .TakeLeaves) { w.queued = w.queued.rest() }
+            }
+        }
+        .Drop => {
+            if !w.receiver || w.got.is_empty() { return .None }
+            dispose(mut w, w.got.at(0))
+            w.got = w.got.rest()
+        }
+        .EndSender { sender } => {
+            if w.senders & bit(sender) == 0 { return .None }
+            w.senders = w.senders & ~bit(sender)
+            for p in 0..PAYLOADS {
+                if sender_of(p) == sender && w.held & bit(p) != 0 {
+                    w.held = w.held & ~bit(p)
+                    dispose(mut w, p)
+                }
+            }
+        }
+        .KillReceiver | .StopReceiver => {
+            if !w.receiver { return .None }
+            end_receiver(d, mut w)
+        }
+    }
+    .Some((w, told))
+}
+
+/// The items of `s` that came from `sender`, in order.
+priv fn from(s: models.Seq, sender: u8) -> models.Seq {
+    let out = models.Seq.none()
+    for i in 0..s.len() { if sender_of(s.at(i)) == sender { out = out.push(s.at(i)) } }
+    out
+}
+
+/// Whether `tail` is what is left of `all` after dropping some from the front.
+priv fn is_tail(tail: models.Seq, all: models.Seq) -> bool {
+    if tail.len() > all.len() { return false }
+    let skip = all.len() - tail.len()
+    for i in 0..tail.len() { if tail.at(i) != all.at(skip + i) { return false } }
+    true
+}
+
+pub fn audit(d: Design, w: World, mut out: Vec<verify.FailureId>) {
+    if w.refused > 0 && w.held & bit(w.refused - 1) == 0 { out.push(verify.FailureId.invariant("I5", .Custom("refused but not returned"))) }
+    for p in 0..PAYLOADS {
+        let inside = w.queued.count(p) + w.got.count(p)
+        let outside: u8 = (if w.held & bit(p) != 0 { 1u8 } else { 0u8 }) + (if w.gone & bit(p) != 0 { 1u8 } else { 0u8 })
+        if inside > 1 { out.push(verify.FailureId.invariant("I6", .Custom("message doubled"))) }
+        if inside + outside == 0 { out.push(verify.FailureId.invariant("I4", .Custom("payload without owner"))) }
+        if inside + outside > 1 { out.push(verify.FailureId.invariant("I4", .Custom("payload with two owners"))) }
+        if w.twice & bit(p) != 0 { out.push(verify.FailureId.invariant("I4", .Custom("disposed of twice"))) }
+    }
+    if w.queued.len() <= 4 && w.got.len() <= 4 {
+        for sender in 0..2u8 {
+            if !is_tail(from(w.got.then(w.queued), sender), from(w.sent, sender)) && w.receiver { out.push(verify.FailureId.invariant("I7", .Custom("out of order"))) }
+        }
+    }
+    if !w.receiver && !(w.queued.is_empty() && w.got.is_empty()) { out.push(verify.FailureId.invariant("I10", .Custom("ended with messages"))) }
+    if w.queued.len() > d.mailbox { out.push(verify.FailureId.invariant("limit", .Custom("mailbox over its limit"))) }
+}
+
+@derive(Copy)
+pub struct Mailbox { pub d: Design, pub lax: bool = false }
+
+impl verify.Model<World, Move> for Mailbox {
+    fn init(m: Self, mut out: Vec<World>) { out.push(dawn()) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Move>) {
+        let all: Vec<Act> = [.Take, .Drop, .EndSender { sender: 0 }, .EndSender { sender: 1 }, .KillReceiver, .StopReceiver]
+        for payload in 0..PAYLOADS {
+            all.push(.Send { payload })
+            all.push(.Post { payload })
+        }
+        for a in all { if act(m.d, s, a) is .Some(r) { out.push(Move { act: a, told: r.1 }) } }
+    }
+
+    fn step(m: Self, s: World, a: Move) -> Option<World> {
+        match act(m.d, s, a.act) {
+            .Some(r) => .Some(r.0)
+            .None => .None
+        }
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) { if !m.lax { audit(m.d, s, mut broken) } }
+}
+
+impl verify.Named<Move> for Mailbox {
+    fn action_name(m: Self, a: Move) -> str {
+        let what: str = match a.act {
+            .Send { payload } => "send $payload"
+            .Post { payload } => "post $payload"
+            .Take => "take"
+            .Drop => "drop"
+            .EndSender { sender } => "end sender $sender"
+            .KillReceiver => "kill receiver"
+            .StopReceiver => "receiver stops"
+        }
+        "$what (${a.told})"
+    }
+}

@@ -1,0 +1,171 @@
+/// What the mailbox model shows, what the runtime does about it, and that both checks can fail.
+namespace models.mailbox
+
+/// The real runtime with the same four payloads: two actors that hold them, one that receives.
+pub struct Real {
+    priv d: Design,
+    priv h: models.stage.House,
+    /// Sender 0, sender 1, the receiver.
+    priv who: [actor.Pid; 3],
+    priv accepted: models.Seq,
+    priv refused: u8,
+    /// Refused posts. The runtime disposed of their payloads.
+    priv given_up: u64,
+    priv sound: bool,
+}
+
+priv fn settled(d: Design) -> Real {
+    let h = models.stage.House.new(actor.Config { mailbox_capacity: d.mailbox.to_u32(), max_messages: d.messages.to_u32() })
+    let who: [actor.Pid; 3] = [h.rt.host(), h.rt.host(), h.rt.host()]
+    for i in 0..3u64 {
+        let kept: Vec<models.stage.Slip> = if i == 2 { [] } else { [models.stage.Slip { id: 2 * i }, models.stage.Slip { id: 2 * i + 1 }] }
+        if h.rt.spawn(models.stage.Body { kept: move kept }) is .Ok(pid) { who[i] = pid }
+    }
+    Real { d, h: move h, who, accepted: models.Seq.none(), refused: 0, given_up: 0, sound: true }
+}
+
+/// Lets one actor do one thing at its next turn and answers what it was told.
+priv fn does(mut me: Real, i: u64, op: models.stage.Op, end: models.stage.End) -> Told {
+    if !me.h.reach(me.who[i].raw(), [op], end) || me.h.rt.engine.did.len() != 1 {
+        me.sound = false
+        return .Nothing
+    }
+    match me.h.rt.engine.did[0] {
+        .Worked | .NothingThere => .Nothing
+        .Sent => .Sent
+        .NoActor => .NoActor
+        .MailboxFull => .Full
+        .OutOfMessages => .NoRoom
+        .Took { id } => .Took { payload: id.to_u8() }
+        .Yes => .Yes
+        .No => .No
+        _ => {
+            me.sound = false
+            .Nothing
+        }
+    }
+}
+
+priv fn holds(me: Real, i: u64) -> models.Seq {
+    let out = models.Seq.none()
+    if me.h.rt.peek(me.who[i]) is .Some(b) { for s in b.kept { out = out.push(s.id.to_u8()) } }
+    out
+}
+
+impl verify.Sut<World, Move> for Real {
+    fn reset(mut sut: Self) { sut = settled(sut.d) }
+
+    fn apply(mut sut: Self, a: Move) fails { verify.Refused } {
+        let to = sut.who[2].raw()
+        sut.refused = 0
+        let told: Told = match a.act {
+            .Send { payload } => {
+                let t = does(mut sut, sender_of(payload).to_u64(), .Send { to, id: payload.to_u64() }, .Yield)
+                if t is .Sent { sut.accepted = sut.accepted.push(payload) } else { sut.refused = payload + 1 }
+                t
+            }
+            .Post { payload } => {
+                let t = does(mut sut, sender_of(payload).to_u64(), .Post { to, id: payload.to_u64() }, .Yield)
+                if t is .Yes { sut.accepted = sut.accepted.push(payload) } else { sut.given_up += 1 }
+                t
+            }
+            .Take => does(mut sut, 2, .Take, .Yield)
+            .Drop => does(mut sut, 2, .Drop, .Yield)
+            .StopReceiver => does(mut sut, 2, .Work, .Stop)
+            .KillReceiver => {
+                if !sut.h.rt.kill(sut.who[2]) { sut.sound = false }
+                .Nothing
+            }
+            .EndSender { sender } => {
+                if !sut.h.rt.kill(sut.who[sender]) { sut.sound = false }
+                .Nothing
+            }
+        }
+        if told != a.told { fail verify.Refused {} }
+    }
+
+    fn observe(sut: Self) -> World {
+        let w = dawn()
+        w.receiver = sut.h.rt.is_alive(sut.who[2])
+        w.senders = (if sut.h.rt.is_alive(sut.who[0]) { 1u8 } else { 0u8 }) + (if sut.h.rt.is_alive(sut.who[1]) { 2u8 } else { 0u8 })
+        w.sound = sut.sound && sut.h.rt.audit().len() == 0
+        w.refused = sut.refused
+        w.got = holds(sut, 2)
+        w.held = 0
+        for i in 0..2u64 {
+            let mine = holds(sut, i)
+            for k in 0..mine.len() { w.held += bit(mine.at(k)) }
+        }
+        // What was seen being disposed of, by an actor or with its state.
+        let seen: u8 = 0
+        for id in sut.h.rt.engine.dropped {
+            if seen & bit(id.to_u8()) != 0 { w.twice = w.twice | bit(id.to_u8()) }
+            seen = seen | bit(id.to_u8())
+        }
+        if w.receiver {
+            w.sent = sut.accepted
+            // The mailbox cannot be looked into. It holds what was accepted and is nowhere else.
+            for i in 0..w.sent.len() { if !w.got.has(w.sent.at(i)) && seen & bit(w.sent.at(i)) == 0 { w.queued = w.queued.push(w.sent.at(i)) } }
+        }
+        for p in 0..PAYLOADS { if w.held & bit(p) == 0 && !w.queued.has(p) && !w.got.has(p) { w.gone += bit(p) } }
+        // So the runtime's own counts must say the same.
+        let c = sut.h.rt.counters()
+        let disposed: u64 = c.reclaimed + sut.given_up + sut.h.rt.engine.dropped.len()
+        let gone: u64 = 0
+        for p in 0..PAYLOADS { if w.gone & bit(p) != 0 { gone += 1 } }
+        if gone != disposed || sut.h.rt.queued_messages() != w.queued.len() { w.sound = false }
+        w
+    }
+}
+
+priv fn walk(d: Design) -> verify.Proof<Move> {
+    verify.spec<Mailbox, World, Move>(Mailbox { d }).try_explore(.{ name: "mailbox" }).verdict
+}
+
+priv fn conform(real: Design, d: Design) -> verify.Proof<Move> {
+    let sp = verify.spec<Mailbox, World, Move>(Mailbox { d, lax: true })
+    let found = sp.try_explore(.{ name: "mailbox", max_states: .Some(200_000) })
+    let sut = settled(real)
+    sp.try_conform(found.space, mut sut, .{ name: "mailbox" })
+}
+
+priv fn gate(fault: Fault, op: str, why: str) -> verify.BreakVerdict {
+    verify.breaks("$fault", walk(Design { fault }), op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "I4 I5 I6 I7 I10 hold in every state of the mailbox model" {
+    models.check_proved("room for 1", walk(Design { mailbox: 1 }), 3053, 17820)
+    models.check_proved("room for 2", walk(Design {}), 3413, 18824)
+    models.check_proved("room for all 4", walk(Design { mailbox: 4 }), 2805, 14728)
+    models.check_proved("room for 3, but 2 in the whole runtime", walk(Design { mailbox: 3, messages: 2 }), 3413, 18824)
+}
+
+test "the mailbox model catches broken designs" {
+    verify.assert_all_break([
+        gate(.RefuseDrops, "I5", "refused but not returned"),
+        gate(.SendCopies, "I4", "payload with two owners"),
+        gate(.TakeLeaves, "I6", "message doubled"),
+        gate(.PushFront, "I7", "out of order"),
+        gate(.EndForgets, "I4", "payload without owner"),
+        gate(.EndLeaves, "I10", "ended with messages"),
+        gate(.EndTwice, "I4", "disposed of twice"),
+        gate(.OneTooMany, "limit", "mailbox over its limit"),
+    ])
+}
+
+test "the runtime does what the mailbox model says, message by message" {
+    let one = Design { mailbox: 1 }
+    models.check_proved("room for 1", conform(one, one), 3053, 17820)
+    models.check_proved("room for 2", conform(Design {}, Design {}), 3413, 18824)
+    let all = Design { mailbox: 4 }
+    models.check_proved("room for all 4", conform(all, all), 2805, 14728)
+    let tight = Design { mailbox: 3, messages: 2 }
+    models.check_proved("room for 3, but 2 in the whole runtime", conform(tight, tight), 3413, 18824)
+}
+
+test "the comparison with the runtime catches a mailbox model that is wrong" {
+    let caught: Vec<verify.BreakVerdict> = []
+    let faults: [Fault; 4] = [.RefuseDrops, .PushFront, .EndForgets, .OneTooMany]
+    for fault in faults { caught.push(verify.breaks("$fault", conform(Design {}, Design { fault }), .{})) }
+    verify.assert_all_break(caught)
+}

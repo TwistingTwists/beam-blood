@@ -1,0 +1,204 @@
+/// A process the test moves by hand, one turn at a time.
+///
+/// A model says "now actor 2 kills actor 1 and yields". [[Stage]] is an engine that does exactly that:
+/// the test writes a plan into the engine between turns, and the actor it names carries it out at its
+/// next turn. It uses only the public interface of the runtime, as any engine would.
+namespace models.stage
+
+/// A payload. Not `linear`, only because `verify` drives code it is able to throw away. The random
+/// tests use a `linear` one.
+pub struct Slip { pub id: u64 }
+
+impl actor.Message for Slip {
+    fn reclaim(move m: Slip) {}
+}
+
+/// Addresses and monitors are raw words here, so that a plan is plain data.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Work,
+    /// Receive the oldest event and keep it.
+    Take,
+    /// Send a payload this actor holds. If it holds none with that id, make one.
+    Send { to: u64, id: u64 },
+    /// The same, for a sender that gives up when refused.
+    Post { to: u64, id: u64 },
+    Kill { pid: u64 },
+    Spawn,
+    SpawnOwned,
+    Watch { pid: u64 },
+    /// Cancel the monitor at this index of [[Stage.refs]]. A `MonitorRef` cannot be made from a word.
+    Unwatch { index: u64 },
+    /// Dispose of the oldest payload held.
+    Drop,
+}
+
+/// An `actor.Exit<u32>` that copies.
+@derive(Copy, Eq, Show)
+pub enum Why { Normal, Raised { reason: u32 }, Exited { reason: u32 }, Fault { code: u32 }, Killed, OwnerExited, NoActor }
+
+pub fn why(exit: actor.Exit<u32>) -> Why {
+    match exit {
+        .Normal => .Normal
+        .Raised { reason, .. } => .Raised { reason }
+        .Exited(reason) => .Exited { reason }
+        .Fault { code } => .Fault { code }
+        .Killed => .Killed
+        .OwnerExited => .OwnerExited
+        .NoActor => .NoActor
+    }
+}
+
+/// What the runtime answered.
+@derive(Copy, Eq, Show)
+pub enum Did {
+    /// The budget was refused, so nothing was done.
+    Stopped,
+    Worked,
+    Sent, NoActor, MailboxFull, OutOfMessages,
+    /// A refusal that gave back something other than what was sent.
+    Swapped,
+    Took { id: u64 },
+    Heard { pid: u64, monitor: u64, exit: Why },
+    NothingThere,
+    Yes, No,
+    Born { pid: u64 },
+    Refused,
+    Watching { monitor: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum End { Yield, Wait, Stop, Raise { reason: u32 }, Exit { reason: u32 }, Fault { code: u32 } }
+
+pub struct Body {
+    /// Payloads this actor holds.
+    pub kept: Vec<Slip>,
+}
+
+pub struct Stage {
+    /// The actor the plan is for.
+    pub who: u64 = 0,
+    pub ops: Vec<Op> = [],
+    pub end: End = .Yield,
+    /// One answer per operation of the plan.
+    pub did: Vec<Did> = [],
+    pub played: bool = true,
+    /// Every actor that got a turn, in order.
+    pub ran: Vec<u64> = [],
+    /// Payloads disposed of by [[Op.Drop]] or with the state of an ended actor.
+    pub dropped: Vec<u64> = [],
+    pub ended: u64 = 0,
+    /// Every monitor placed through [[Op.Watch]], in order.
+    pub refs: Vec<actor.MonitorRef> = [],
+}
+
+pub fn body() -> Body { Body { kept: [] } }
+
+/// Gives `who` something to do at its next turn.
+pub fn Stage.plan(mut me: Stage, who: u64, move ops: Vec<Op>, end: End) {
+    me.who = who
+    me.ops = move ops
+    me.end = end
+    me.did = []
+    me.played = false
+    me.ran = []
+}
+
+impl actor.Engine<Body, Slip, u32> for Stage {
+    fn execute(mut me: Self, mut process: Body, mut cx: actor.Context<Body, Slip, u32>) -> actor.Execution<u32> {
+        let mine = cx.self_pid().raw()
+        me.ran.push(mine)
+        if me.played || me.who != mine { return .Yielded }
+        me.played = true
+        for i in 0..me.ops.len() {
+            let op = me.ops[i]
+            if !cx.spend(1) {
+                me.did.push(.Stopped)
+            } else {
+                let did = perform(op, mut process, mut me.dropped, mut me.refs, mut cx)
+                me.did.push(did)
+            }
+        }
+        match me.end {
+            .Yield => .Yielded
+            .Wait => .Waiting
+            .Stop => .Completed
+            .Raise(reason) => .Raised { class: .Error, reason }
+            .Exit(reason) => .Exited(reason)
+            .Fault(code) => .Fault { code }
+        }
+    }
+
+    fn terminate(mut me: Self, move process: Body) {
+        me.ended += 1
+        for s in process.kept { me.dropped.push(s.id) }
+    }
+}
+
+priv fn perform(op: Op, mut b: Body, mut dropped: Vec<u64>, mut refs: Vec<actor.MonitorRef>, mut cx: actor.Context<Body, Slip, u32>) -> Did {
+    match op {
+        .Work => .Worked
+        .Take => match move cx.receive() {
+            .None => .NothingThere
+            .Some(.Message(m)) => {
+                let id = m.id
+                b.kept.push(move m)
+                .Took { id }
+            }
+            .Some(.Down { pid, monitor, exit }) => .Heard { pid: pid.raw(), monitor: monitor.raw(), exit: why(exit) }
+        }
+        .Send { to, id } => {
+            let slip = pick(mut b, id)
+            match move cx.send(actor.Pid.from_raw(to), move slip) {
+                .Ok(_) => .Sent
+                .Err(e) => {
+                    let why: Did = match e {
+                        .NoActor(_) => .NoActor
+                        .MailboxFull(_) => .MailboxFull
+                        .OutOfMessages(_) => .OutOfMessages
+                    }
+                    let back = actor.SendError.into_message(move e)
+                    let same = back.id == id
+                    b.kept.push(move back)
+                    if same { why } else { .Swapped }
+                }
+            }
+        }
+        .Post { to, id } => {
+            let slip = pick(mut b, id)
+            if cx.post(actor.Pid.from_raw(to), move slip) { .Yes } else { .No }
+        }
+        .Kill { pid } => if cx.kill(actor.Pid.from_raw(pid)) { .Yes } else { .No }
+        .Spawn => born(cx.spawn(body()))
+        .SpawnOwned => born(cx.spawn_owned(body()))
+        .Watch { pid } => match try cx.monitor(actor.Pid.from_raw(pid)) {
+            .Ok(m) => {
+                refs.push(m)
+                .Watching { monitor: m.raw() }
+            }
+            .Err(_) => .Refused
+        }
+        .Unwatch { index } => if cx.demonitor(refs[index]) { .Yes } else { .No }
+        .Drop => {
+            if b.kept.len() == 0 { return .NothingThere }
+            dropped.push(b.kept[0].id)
+            let _ = b.kept.remove(0) catch { NotFound {} => Slip { id: 0 } }
+            .Worked
+        }
+    }
+}
+
+priv fn born(r: Result<actor.Pid, actor.SpawnError<Body>>) -> Did {
+    match r {
+        .Ok(pid) => .Born { pid: pid.raw() }
+        .Err(_) => .Refused
+    }
+}
+
+/// Takes the payload `id` out of what the actor holds, or makes it.
+priv fn pick(mut b: Body, id: u64) -> Slip {
+    for i in 0..b.kept.len() {
+        if b.kept[i].id == id { return b.kept.remove(i) catch { NotFound {} => Slip { id } } }
+    }
+    Slip { id }
+}

@@ -1,0 +1,212 @@
+/// Actors for the random tests. They do what their messages say, and their payloads are counted.
+///
+/// Payloads, messages and actor states are all `linear`, so the compiler already refuses code that
+/// forgets one. The ledger shows that the runtime also disposes of each once, and when.
+namespace models.crew
+
+/// How often each payload was disposed of. Every payload holds a handle to it, because the runtime
+/// reclaims a message with nothing but the message in hand.
+pub linear struct Ledger { priv cells: Shared<Mutex<Vec<u8>>> }
+
+pub fn Ledger.new(payloads: u64) -> Ledger { Ledger { cells: Shared.new_mutex(Vec.filled<u8>(payloads, 0)) } }
+pub fn Ledger.counts(l: Ledger) -> Vec<u8> { Shared.with_mutex(l.cells) { mut v => v.clone() } }
+pub fn Ledger.share(l: Ledger) -> Ledger { Ledger { cells: l.cells.share() } }
+pub fn Ledger.close(move l: Ledger) {
+    let Ledger { cells } = move l
+    Shared.release_mutex(move cells)
+}
+
+pub linear struct Parcel { priv id: u64, priv ledger: Ledger }
+
+pub fn Parcel.new(id: u64, l: Ledger) -> Parcel { Parcel { id, ledger: l.share() } }
+pub fn Parcel.id(p: Parcel) -> u64 { p.id }
+pub fn Parcel.dispose(move p: Parcel) {
+    let Parcel { id, ledger } = move p
+    Shared.with_mutex(ledger.cells) { mut v => v[id] += 1 }
+    Ledger.close(move ledger)
+}
+
+/// One thing an actor does while it handles a message. Addresses are raw words.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    /// Make payload `id` and send it. Keep it if refused.
+    Send { to: u64, id: u64, then: Then },
+    /// The same, giving up if refused.
+    Post { to: u64, id: u64, then: Then },
+    /// Send the payload held longest. Keep it if refused.
+    PassOn { to: u64 },
+    /// Dispose of the payload held longest.
+    Drop,
+    Watch { who: u64 },
+    /// Cancel the monitor placed `nth`.
+    Unwatch { nth: u64 },
+    Kill { who: u64 },
+    Beget { owned: bool },
+    /// Work already done, whatever the budget.
+    Cost { n: u32 },
+}
+
+/// What the actor does after the message.
+@derive(Copy, Eq, Show)
+pub enum Then { Listen, Work { n: u64 }, Stop, Raise { reason: u32 } }
+
+pub linear struct Note { pub parcel: Parcel, pub acts: Vec<Act>, pub then: Then }
+
+/// Blood lets only the namespace that declares a `linear` struct build it or take it apart.
+pub fn Note.new(id: u64, l: Ledger, acts: Vec<Act>, then: Then) -> Note { Note { parcel: Parcel.new(id, l), acts: acts.clone(), then } }
+
+/// Disposes of a message and answers which payload it held.
+pub fn Note.dispose(move note: Note) -> u64 {
+    let Note { parcel, .. } = move note
+    let id = parcel.id
+    Parcel.dispose(move parcel)
+    id
+}
+
+impl actor.Message for Note {
+    fn reclaim(move m: Note) {
+        let Note { parcel, .. } = move m
+        Parcel.dispose(move parcel)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Cause { pub reason: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum How { Normal, Raised { reason: u32 }, Killed, OwnerExited, NoActor, Other }
+
+/// Something that happened to an actor and that only it can tell.
+@derive(Copy, Eq, Show)
+pub enum Saw {
+    Got { id: u64 },
+    /// `nth` is the place of the monitor among those it placed, or [[OWNED]].
+    Down { who: u64, nth: u64, how: How },
+    /// The answer to an [[Act]].
+    Did { ok: bool },
+}
+
+pub const OWNED: u64 = 9_999
+
+pub linear struct Hand {
+    pub kept: Vec<Parcel>,
+    pub saw: Vec<Saw>,
+    priv refs: Vec<actor.MonitorRef>,
+    priv work: u64,
+    priv ledger: Ledger,
+}
+
+pub fn hand(l: Ledger) -> actor.Machine<Hand> { actor.Machine.new(Hand { kept: [], saw: [], refs: [], work: 0, ledger: l.share() }) }
+
+pub fn how(exit: actor.Exit<Cause>) -> How {
+    match exit {
+        .Normal => .Normal
+        .Raised { reason, .. } => .Raised { reason: reason.reason }
+        .Killed => .Killed
+        .OwnerExited => .OwnerExited
+        .NoActor => .NoActor
+        .Exited(_) | .Fault { .. } => .Other
+    }
+}
+
+/// The first place of `m` in `refs`. A reference used twice would be found at the wrong one.
+pub fn nth_of(refs: Vec<actor.MonitorRef>, m: actor.MonitorRef) -> u64 {
+    for i in 0..refs.len() { if refs[i] == m { return i } }
+    OWNED
+}
+
+priv fn perform(mut me: Hand, act: Act, mut cx: actor.Context<actor.Machine<Hand>, Note, Cause>) -> bool {
+    match act {
+        .Send { to, id, then } => hand_over(mut me, to, Parcel.new(id, me.ledger), then, mut cx)
+        .Post { to, id, then } => cx.post(actor.Pid.from_raw(to), Note { parcel: Parcel.new(id, me.ledger), acts: [], then })
+        .PassOn { to } => match move try me.kept.remove(0) {
+            .Ok(p) => hand_over(mut me, to, move p, .Listen, mut cx)
+            .Err(_) => false
+        }
+        .Drop => match move try me.kept.remove(0) {
+            .Ok(p) => {
+                Parcel.dispose(move p)
+                true
+            }
+            .Err(_) => false
+        }
+        .Watch { who } => match try cx.monitor(actor.Pid.from_raw(who)) {
+            .Ok(m) => {
+                me.refs.push(m)
+                true
+            }
+            .Err(_) => false
+        }
+        .Unwatch { nth } => nth < me.refs.len() && cx.demonitor(me.refs[nth])
+        .Kill { who } => cx.kill(actor.Pid.from_raw(who))
+        .Beget { owned } => {
+            let r = if owned { cx.spawn_owned(hand(me.ledger)) } else { cx.spawn(hand(me.ledger)) }
+            match move r {
+                .Ok(_) => true
+                .Err(.Refused(m)) => {
+                    discard(actor.Machine.into_state(move m))
+                    false
+                }
+            }
+        }
+        .Cost { n } => {
+            cx.charge(n)
+            true
+        }
+    }
+}
+
+priv fn hand_over(mut me: Hand, to: u64, move p: Parcel, then: Then, mut cx: actor.Context<actor.Machine<Hand>, Note, Cause>) -> bool {
+    match move cx.send(actor.Pid.from_raw(to), Note { parcel: move p, acts: [], then }) {
+        .Ok(_) => true
+        .Err(e) => {
+            let Note { parcel, .. } = actor.SendError.into_message(move e)
+            me.kept.push(move parcel)
+            false
+        }
+    }
+}
+
+priv fn Hand.on(mut me: Hand, move input: actor.Step<Note, Cause>, mut cx: actor.Context<actor.Machine<Hand>, Note, Cause>) -> actor.Next fails { Cause } {
+    match move input {
+        .Start => .Receive
+        .Continue => {
+            me.work -= 1
+            if me.work > 0 { .Continue } else { .Receive }
+        }
+        .Got(.Down { pid, monitor, exit }) => {
+            me.saw.push(.Down { who: pid.raw(), nth: nth_of(me.refs, monitor), how: how(exit) })
+            .Receive
+        }
+        .Got(.Message(note)) => {
+            let Note { parcel, acts, then } = move note
+            me.saw.push(.Got { id: parcel.id })
+            me.kept.push(move parcel)
+            for act in acts {
+                let ok = perform(mut me, act, mut cx)
+                me.saw.push(.Did { ok })
+            }
+            match then {
+                .Listen => .Receive
+                .Work { n } => {
+                    me.work = n
+                    if n > 0 { .Continue } else { .Receive }
+                }
+                .Stop => .Stop
+                .Raise { reason } => fail Cause { reason }
+            }
+        }
+    }
+}
+
+/// Disposes of an actor's state and every payload in it.
+pub fn discard(move me: Hand) {
+    let Hand { kept, ledger, .. } = move me
+    kept.drain_with() { move p => Parcel.dispose(move p) }
+    Ledger.close(move ledger)
+}
+
+impl actor.Behavior<Note, Cause> for Hand {
+    fn step(mut me: Self, move input: actor.Step<Note, Cause>, mut cx: actor.Context<actor.Machine<Self>, Note, Cause>) -> Result<actor.Next, Cause> { try Hand.on(mut me, move input, mut cx) }
+    fn finish(move me: Self) { discard(move me) }
+}

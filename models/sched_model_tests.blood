@@ -1,0 +1,499 @@
+/// Model of the scheduler and the actor life cycle: I1, I2, I3, I8, I9.
+///
+/// A slot is reused, so the model keeps the two things apart that the runtime must not confuse: a
+/// *life* (one actor, from spawn to end) and the *slot* it lives in. Operations name lives, and the
+/// step resolves them through slot and generation, the way the runtime resolves a `Pid`.
+///
+/// [[Fine]] has a step for every operation inside a turn. [[Turns]] takes whole turns, made of the very
+/// same steps, because that is what can be seen of the real runtime from outside.
+namespace models.sched
+
+pub const LIVES: u64 = 5
+pub const NONE: u8 = 14
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase { Unborn, Idle, Queued, Running, Exiting, Dead }
+
+@derive(Copy, Eq, Hash)
+pub struct Life {
+    pub phase: Phase,
+    pub slot: u8,
+    pub gen: u8,
+    /// The mailbox. A message is the life it was addressed to, which is all I3 is about.
+    pub mail: models.Seq,
+    /// Ghost: turns of others that may still start before this actor's own.
+    pub owed: u8,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct World {
+    pub lives: [Life; 5],
+    pub born: u8,
+    /// Slots ever opened, the free ones last freed first, and the run queue. All hold slots.
+    pub opened: u8,
+    pub free: models.Seq,
+    pub queue: models.Seq,
+    /// The life whose turn it is.
+    pub running: u8,
+    pub spent: u8,
+    /// Lives ended during this turn, oldest first.
+    pub dying: models.Seq,
+    /// Ghost: some actor waited longer than it should have.
+    pub starved: bool,
+    /// False only when the real runtime contradicted itself. No step of the model clears it.
+    pub sound: bool,
+}
+
+/// Ways to get it wrong, for the mutation gates.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None,
+    /// A message to an actor that is already queued queues it again.
+    WakeAgain,
+    /// Ending a life leaves its generation as it was.
+    KeepGeneration,
+    /// An address is resolved by slot alone.
+    IgnoreGeneration,
+    /// A slot is reused past its last generation, starting over at the first.
+    WrapGeneration,
+    /// Killing a queued actor leaves it in the run queue.
+    StayQueued,
+    /// Ending a life leaves its messages in the slot.
+    ForgetMail,
+    /// An actor that waits is suspended even if a message came during its turn.
+    LoseWake,
+    /// An actor that waits is suspended and gets in the run queue all the same.
+    StayRunnable,
+    /// An actor out of budget goes to the front of the run queue.
+    YieldFirst,
+    /// The budget is checked after the work, not before.
+    Overrun,
+}
+
+@derive(Copy)
+pub struct Design {
+    /// Lives in all, lives at once, generations per slot.
+    pub lives: u8 = 4,
+    pub at_once: u8 = 3,
+    pub generations: u8 = 2,
+    pub budget: u8 = 2,
+    pub mailbox: u8 = 1,
+    pub fault: Fault = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Op { Work, Take, Send { to: u8 }, Kill { life: u8 }, Spawn }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum End { Yield, Wait, Stop }
+
+/// What the caller of an operation is told.
+@derive(Copy, Eq, Hash, Show)
+pub enum Told {
+    Nothing,
+    Stopped,
+    Sent, NoActor, Full,
+    Took,
+    Yes, No,
+    Born { slot: u8, gen: u8 },
+    Refused,
+}
+
+pub fn dawn() -> World {
+    let nobody = Life { phase: .Unborn, slot: 0, gen: 0, mail: models.Seq.none(), owed: 0 }
+    World {
+        lives: [nobody, nobody, nobody, nobody, nobody], born: 0, opened: 0, free: models.Seq.none(), queue: models.Seq.none(),
+        running: NONE, spent: 0, dying: models.Seq.none(), starved: false, sound: true,
+    }
+}
+
+/// The newest life in `slot`.
+pub fn occupant(w: World, slot: u8) -> u8 {
+    let found = NONE
+    for i in 0..LIVES { if w.lives[i].phase != Phase.Unborn && w.lives[i].slot == slot { found = i.to_u8() } }
+    found
+}
+
+pub fn living(p: Phase) -> bool { p is .Idle | .Queued | .Running }
+
+pub fn at_once(w: World) -> u8 {
+    let n: u8 = 0
+    for i in 0..LIVES { if living(w.lives[i].phase) || w.lives[i].phase is .Exiting { n += 1 } }
+    n
+}
+
+/// The life that the address of `life` reaches now, or [[NONE]].
+priv fn resolve(d: Design, w: World, life: u8) -> u8 {
+    let asked = w.lives[life]
+    if asked.phase is .Unborn { return NONE }
+    let now = occupant(w, asked.slot)
+    if !living(w.lives[now].phase) { return NONE }
+    if w.lives[now].gen != asked.gen && !(d.fault is .IgnoreGeneration) { return NONE }
+    now
+}
+
+priv fn enqueue(mut w: World, life: u8, first: bool) {
+    w.lives[life].phase = .Queued
+    w.lives[life].owed = w.queue.len()
+    w.queue = if first { w.queue.push_front(w.lives[life].slot) } else { w.queue.push(w.lives[life].slot) }
+}
+
+priv fn doom(d: Design, mut w: World, life: u8) {
+    if w.lives[life].phase is .Queued && !(d.fault is .StayQueued) {
+        // Everyone behind it now has one turn less to wait for.
+        for i in 0..LIVES { if w.lives[i].phase is .Queued && w.lives[i].owed > w.lives[life].owed { w.lives[i].owed -= 1 } }
+        w.queue = w.queue.without(w.lives[life].slot)
+    }
+    w.lives[life].phase = .Exiting
+    w.lives[life].owed = 0
+    w.dying = w.dying.push(life)
+}
+
+/// Reclaims everything that ended.
+priv fn settle(d: Design, mut w: World) {
+    for i in 0..w.dying.len() {
+        let life = w.dying.at(i)
+        w.lives[life].phase = .Dead
+        if !(d.fault is .ForgetMail) { w.lives[life].mail = models.Seq.none() }
+        if w.lives[life].gen < d.generations || d.fault is .WrapGeneration { w.free = w.free.push_front(w.lives[life].slot) }
+    }
+    w.dying = models.Seq.none()
+}
+
+/// One operation of whoever is running, or of the host. Answers what the caller is told.
+pub fn perform(d: Design, mut w: World, op: Op) -> Told {
+    match op {
+        .Work => .Nothing
+        .Take => {
+            let mail = w.lives[w.running].mail
+            if mail.is_empty() { return .Nothing }
+            w.lives[w.running].mail = mail.rest()
+            .Took
+        }
+        .Send { to } => {
+            let life = resolve(d, w, to)
+            if life == NONE { return .NoActor }
+            if w.lives[life].mail.len() >= d.mailbox { return .Full }
+            w.lives[life].mail = w.lives[life].mail.push(to)
+            let again = d.fault is .WakeAgain && w.lives[life].phase is .Queued
+            if w.lives[life].phase is .Idle || again { enqueue(mut w, life, false) }
+            .Sent
+        }
+        .Kill { life } => {
+            let hit = resolve(d, w, life)
+            if hit == NONE { return .No }
+            doom(d, mut w, hit)
+            .Yes
+        }
+        .Spawn => {
+            if at_once(w) >= d.at_once { return .Refused }
+            let life = w.born
+            let slot = w.opened
+            let gen: u8 = 1
+            let mail = models.Seq.none()
+            if w.free.is_empty() { w.opened += 1 } else {
+                slot = w.free.at(0)
+                w.free = w.free.rest()
+                let before = w.lives[occupant(w, slot)]
+                gen = if d.fault is .KeepGeneration { before.gen } else if before.gen >= d.generations { 1 } else { before.gen + 1 }
+                mail = before.mail
+            }
+            w.lives[life] = Life { phase: .Unborn, slot, gen, mail, owed: 0 }
+            w.born += 1
+            enqueue(mut w, life, false)
+            .Born { slot, gen }
+        }
+    }
+}
+
+/// Gives the head of the run queue its turn.
+pub fn dispatch(mut w: World) {
+    let life = occupant(w, w.queue.at(0))
+    w.queue = w.queue.rest()
+    for i in 0..LIVES {
+        if i != life.to_u64() && w.lives[i].phase is .Queued {
+            if w.lives[i].owed == 0 { w.starved = true } else { w.lives[i].owed -= 1 }
+        }
+    }
+    w.lives[life].phase = .Running
+    w.lives[life].owed = 0
+    w.running = life
+    w.spent = 0
+}
+
+pub fn finish(d: Design, mut w: World, end: End) {
+    let life = w.running
+    if w.lives[life].phase is .Running {
+        match end {
+            .Yield => enqueue(mut w, life, d.fault is .YieldFirst)
+            .Wait => if w.lives[life].mail.is_empty() || d.fault is .LoseWake { w.lives[life].phase = .Idle } else { enqueue(mut w, life, false) }
+            .Stop => doom(d, mut w, life)
+        }
+        if d.fault is .StayRunnable && w.lives[life].phase is .Idle {
+            enqueue(mut w, life, false)
+            w.lives[life].phase = .Idle
+        }
+    }
+    w.running = NONE
+    w.spent = 0
+    settle(d, mut w)
+}
+
+/// Whether the actor whose turn it is may do one more thing.
+pub fn may_spend(d: Design, w: World) -> bool {
+    let limit = if d.fault is .Overrun { d.budget + 1 } else { d.budget }
+    w.spent < limit && w.lives[w.running].phase is .Running
+}
+
+/// The operations worth trying: every life ever born is a possible target, ended ones included.
+pub fn ops(d: Design, w: World, host: bool, mut out: Vec<Op>) {
+    if !host {
+        out.push(.Work)
+        out.push(.Take)
+    }
+    if w.born < d.lives { out.push(.Spawn) }
+    for i in 0..w.born {
+        out.push(.Send { to: i })
+        out.push(.Kill { life: i })
+    }
+}
+
+priv fn broken(mut out: Vec<verify.FailureId>, op: str, why: str) {
+    out.push(verify.FailureId.invariant(op, .Custom(why.clone())))
+}
+
+/// The invariants. They look at the state alone, not at how it came about.
+pub fn audit(d: Design, w: World, mut out: Vec<verify.FailureId>) {
+    let running: u8 = 0
+    for i in 0..LIVES {
+        let a = w.lives[i]
+        if a.phase is .Unborn { continue }
+        // A slot can stand in the queue for an older life than the one that has it now.
+        let mine = occupant(w, a.slot).to_u64() == i
+        let queued = if mine { w.queue.count(a.slot) } else { 0 }
+        if queued > 1 { broken(mut out, "I1", "queued twice") }
+        match a.phase {
+            .Running => {
+                running += 1
+                if queued > 0 { broken(mut out, "I1", "running and queued") }
+                if w.running.to_u64() != i { broken(mut out, "I1", "runs out of turn") }
+            }
+            .Queued => {
+                if queued == 0 { broken(mut out, "I9", "runnable but not queued") }
+            }
+            .Idle => {
+                if queued > 0 { broken(mut out, "I8", "suspended but queued") }
+                if !a.mail.is_empty() { broken(mut out, "I9", "suspended with mail") }
+            }
+            .Exiting | .Dead => if queued > 0 { broken(mut out, "I2", "ended but queued") }
+            .Unborn => {}
+        }
+        if a.phase is .Dead && !a.mail.is_empty() { broken(mut out, "I10", "ended with mail") }
+        for k in 0..a.mail.len() { if a.mail.at(k).to_u64() != i { broken(mut out, "I3", "mail for another life") } }
+        for j in 0..i {
+            if w.lives[j].slot == a.slot && w.lives[j].gen == a.gen { broken(mut out, "I3", "two lives share an address") }
+            if w.lives[j].slot == a.slot && !(w.lives[j].phase is .Dead) { broken(mut out, "I1", "two lives share a slot") }
+        }
+    }
+    if running > 1 { broken(mut out, "I1", "two actors running") }
+    if w.starved { broken(mut out, "I9", "waited too long") }
+    if w.spent > d.budget { broken(mut out, "I9", "over budget") }
+    if w.running == NONE && !w.dying.is_empty() { broken(mut out, "I10", "ended but not reclaimed") }
+}
+
+// ---- one step per operation
+
+@derive(Copy, Eq)
+pub enum Step { Host(Op), Dispatch, Do(Op), Finish(End) }
+
+@derive(Copy)
+pub struct Fine {
+    pub d: Design,
+    /// Leaves the invariants out, to walk all of a broken design: [[verify]] stops at the first broken
+    /// invariant, and liveness and conformance need every state.
+    pub lax: bool = false,
+}
+
+pub fn Op.words(op: Op) -> str {
+    match op {
+        .Work => "work"
+        .Take => "take"
+        .Send { to } => "send to $to"
+        .Kill { life } => "kill $life"
+        .Spawn => "spawn"
+    }
+}
+
+impl verify.Named<Step> for Fine {
+    fn action_name(m: Self, a: Step) -> str {
+        match a {
+            .Host(op) => "host: ${op.words()}"
+            .Dispatch => "dispatch"
+            .Do(op) => op.words()
+            .Finish(.Yield) => "yield"
+            .Finish(.Wait) => "wait"
+            .Finish(.Stop) => "stop"
+        }
+    }
+}
+
+impl verify.Model<World, Step> for Fine {
+    fn init(m: Self, mut out: Vec<World>) { out.push(dawn()) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Step>) {
+        let some: Vec<Op> = []
+        if s.running == NONE {
+            ops(m.d, s, true, mut some)
+            for op in some { out.push(.Host(op)) }
+            if !s.queue.is_empty() { out.push(.Dispatch) }
+            return
+        }
+        if may_spend(m.d, s) {
+            ops(m.d, s, false, mut some)
+            for op in some { out.push(.Do(op)) }
+        }
+        out.push(.Finish(.Yield))
+        out.push(.Finish(.Wait))
+        out.push(.Finish(.Stop))
+    }
+
+    fn step(m: Self, s: World, a: Step) -> Option<World> {
+        let w = s
+        match a {
+            .Host(op) => {
+                let _ = perform(m.d, mut w, op)
+                settle(m.d, mut w)
+            }
+            .Dispatch => dispatch(mut w)
+            .Do(op) => {
+                w.spent += 1
+                let _ = perform(m.d, mut w, op)
+            }
+            .Finish(end) => finish(m.d, mut w, end)
+        }
+        .Some(w)
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) { if !m.lax { audit(m.d, s, mut broken) } }
+}
+
+// ---- liveness
+
+@derive(Copy, Eq)
+pub enum Fact {
+    Waits { life: u8 },
+    HasMail { life: u8 },
+    Served { life: u8 },
+}
+
+@derive(Copy, Eq)
+pub enum Law { Machine }
+
+impl verify.Temporal<World, Step, Fact, Law> for Fine {
+    fn holds(m: Self, p: Fact, s: World) -> bool {
+        match p {
+            .Waits { life } => s.lives[life].phase is .Queued
+            .HasMail { life } => living(s.lives[life].phase) && !s.lives[life].mail.is_empty()
+            .Served { life } => s.lives[life].phase is .Running | .Dead
+        }
+    }
+    /// The one assumption: the machine goes on taking its own steps. The host may do what it likes
+    /// between turns, for ever, but cannot keep it from ever running.
+    fn law(m: Self, a: Step) -> Option<Law> { if a is .Host(_) { .None } else { .Some(.Machine) } }
+    fn properties(m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for life in 0..m.d.lives {
+            props.push(.LeadsTo { trigger: .Waits { life }, response: .Served { life } })
+            props.push(.LeadsTo { trigger: .HasMail { life }, response: .Served { life } })
+        }
+        fair.push(.Weak { law: .Machine })
+    }
+}
+
+// ---- one step per turn
+
+/// `told` is what the design says the caller hears. It is part of the action so that the real runtime
+/// has to give the same answers, not only reach the same state.
+@derive(Copy, Eq, Hash)
+pub enum Act {
+    Host { op: Op, told: Told },
+    /// `n` operations of the actor at the head of the run queue. Those beyond the budget, or after it
+    /// killed itself, are answered [[Told.Stopped]].
+    Turn { life: u8, n: u8, ops: [Op; 3], told: [Told; 3], end: End },
+}
+
+@derive(Copy)
+pub struct Turns { pub d: Design, pub lax: bool = false }
+
+pub fn hosted(d: Design, w: World, op: Op) -> (World, Told) {
+    let after = w
+    let told = perform(d, mut after, op)
+    settle(d, mut after)
+    (after, told)
+}
+
+pub fn turned(d: Design, w: World, n: u8, ops: [Op; 3], end: End) -> (World, [Told; 3]) {
+    let after = w
+    let told: [Told; 3] = [.Nothing, .Nothing, .Nothing]
+    dispatch(mut after)
+    for i in 0..n {
+        if may_spend(d, after) {
+            after.spent += 1
+            told[i] = perform(d, mut after, ops[i])
+        } else { told[i] = .Stopped }
+    }
+    finish(d, mut after, end)
+    (after, told)
+}
+
+impl verify.Model<World, Act> for Turns {
+    fn init(m: Self, mut out: Vec<World>) { out.push(dawn()) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let some: Vec<Op> = []
+        ops(m.d, s, true, mut some)
+        for op in some { out.push(.Host { op, told: hosted(m.d, s, op).1 }) }
+        if s.queue.is_empty() { return }
+        let life = occupant(s, s.queue.at(0))
+        let ends: [End; 3] = [.Yield, .Wait, .Stop]
+        some.clear()
+        ops(m.d, s, false, mut some)
+        for end in ends {
+            let still: [Op; 3] = [.Work, .Work, .Work]
+            out.push(.Turn { life, n: 0, ops: still, told: turned(m.d, s, 0, still, end).1, end })
+            for a in some {
+                // One operation, then two and one more than the budget allows.
+                let one: [Op; 3] = [a, .Work, .Work]
+                out.push(.Turn { life, n: 1, ops: one, told: turned(m.d, s, 1, one, end).1, end })
+                if a is .Work { continue }
+                for b in some {
+                    if b is .Spawn && a is .Spawn && s.born + 1 >= m.d.lives { continue }
+                    let two: [Op; 3] = [a, b, .Work]
+                    out.push(.Turn { life, n: 3, ops: two, told: turned(m.d, s, 3, two, end).1, end })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        match a {
+            .Host { op, .. } => .Some(hosted(m.d, s, op).0)
+            .Turn { n, ops, end, .. } => .Some(turned(m.d, s, n, ops, end).0)
+        }
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) { if !m.lax { audit(m.d, s, mut broken) } }
+}
+
+impl verify.Named<Act> for Turns {
+    fn action_name(m: Self, a: Act) -> str {
+        match a {
+            .Host { op, told } => "host: ${op.words()} ($told)"
+            .Turn { life, n, ops, told, end } => {
+                let out: str = "turn of $life:"
+                for i in 0..n { out.push(" ${ops[i].words()} (${told[i]}),") }
+                out.push(" $end")
+                out
+            }
+        }
+    }
+}

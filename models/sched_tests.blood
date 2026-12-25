@@ -1,0 +1,83 @@
+/// What the scheduler model shows, what the runtime does about it, and that both checks can fail.
+namespace models.sched
+
+priv fn walk(d: Design) -> verify.Proof<Step> {
+    verify.spec<Fine, World, Step>(Fine { d }).try_explore(.{ name: "sched" }).verdict
+}
+
+priv fn live(d: Design) -> verify.Proof<Step> {
+    let sp = verify.spec<Fine, World, Step>(Fine { d, lax: true })
+    let found = sp.try_explore(.{ name: "sched" })
+    sp.try_liveness(found.space, .{ name: "sched" })
+}
+
+/// Checks the real runtime, set up as `real`, against the model of `d`.
+priv fn conform(real: Design, d: Design) -> verify.Proof<Act> {
+    let sp = verify.spec<Turns, World, Act>(Turns { d, lax: true })
+    let found = sp.try_explore(.{ name: "turns" })
+    let sut = Real.new(real)
+    sp.try_conform(found.space, mut sut, .{ name: "turns" })
+}
+
+priv fn gate(fault: Fault, op: str, why: str) -> verify.BreakVerdict {
+    verify.breaks("$fault", walk(Design { fault }), op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "I1 I2 I3 I8 I9 hold in every state of the scheduler model" {
+    models.check_proved("4 lives", walk(Design {}), 8474, 57652)
+    models.check_proved("5 lives", walk(Design { lives: 5 }), 31082, 235984)
+    models.check_proved("5 lives, 2 messages each", walk(Design { lives: 5, mailbox: 2 }), 81110, 608539)
+    models.check_proved("5 lives, budget 3", walk(Design { lives: 5, budget: 3 }), 46318, 370270)
+    models.check_proved("5 lives, every slot retired after one", walk(Design { lives: 5, generations: 1 }), 9471, 69953)
+}
+
+test "I9 every runnable actor and every actor with mail runs in the end" {
+    models.check_proved("4 lives", live(Design {}), 8474, 57652)
+    models.check_proved("5 lives", live(Design { lives: 5 }), 31082, 235984)
+}
+
+test "the scheduler model catches broken designs" {
+    verify.assert_all_break([
+        gate(.WakeAgain, "I1", "queued twice"),
+        gate(.StayQueued, "I2", "ended but queued"),
+        gate(.KeepGeneration, "I3", "two lives share an address"),
+        gate(.WrapGeneration, "I3", "two lives share an address"),
+        gate(.IgnoreGeneration, "I3", "mail for another life"),
+        gate(.StayRunnable, "I8", "suspended but queued"),
+        gate(.LoseWake, "I9", "suspended with mail"),
+        gate(.YieldFirst, "I9", "waited too long"),
+        gate(.Overrun, "I9", "over budget"),
+        gate(.ForgetMail, "I10", "ended with mail"),
+    ])
+}
+
+test "the liveness check catches a starving and a sleeping actor" {
+    verify.assert_all_break([
+        verify.breaks("YieldFirst", live(Design { fault: .YieldFirst }), kind: .Some(.Liveness)),
+        verify.breaks("LoseWake", live(Design { fault: .LoseWake }), kind: .Some(.Liveness)),
+    ])
+}
+
+test "the runtime does what the scheduler model says, turn by turn" {
+    let two = Design { lives: 3, at_once: 2 }
+    models.check_proved("2 at once", conform(two, two), 90, 12660)
+    let three = Design { lives: 3, at_once: 3 }
+    models.check_proved("3 at once", conform(three, three), 232, 38082)
+    let once = Design { lives: 3, at_once: 2, generations: 1 }
+    models.check_proved("one life per slot", conform(once, once), 61, 8687)
+    let roomy = Design { lives: 3, at_once: 2, mailbox: 2 }
+    models.check_proved("2 messages each", conform(roomy, roomy), 148, 23463)
+}
+
+test "the runtime does what the scheduler model says with four lives" {
+    models.check_proved("4 lives", conform(Design {}, Design {}), 1084, 289846)
+}
+
+test "the comparison with the runtime catches a model that is wrong" {
+    let real = Design { lives: 3, at_once: 2 }
+    let caught: Vec<verify.BreakVerdict> = []
+    // Without the invariants `WakeAgain`, `StayQueued` and `StayRunnable` queue an actor without end.
+    let faults: [Fault; 7] = [.KeepGeneration, .IgnoreGeneration, .WrapGeneration, .ForgetMail, .LoseWake, .YieldFirst, .Overrun]
+    for fault in faults { caught.push(verify.breaks("$fault", conform(real, Design { fault, ..real }), .{})) }
+    verify.assert_all_break(caught)
+}

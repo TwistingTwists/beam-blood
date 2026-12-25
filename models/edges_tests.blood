@@ -1,0 +1,77 @@
+/// What the model of edges shows, what the runtime does about it, and that both checks can fail.
+namespace models.edges
+
+priv fn walk(d: Design) -> verify.Proof<Step> {
+    verify.spec<Fine, World, Step>(Fine { d }).try_explore(.{ name: "edges", max_states: .Some(1_000_000) }).verdict
+}
+priv fn live(d: Design) -> verify.Proof<Step> {
+    let sp = verify.spec<Fine, World, Step>(Fine { d, lax: true })
+    let found = sp.try_explore(.{ name: "edges" })
+    sp.try_liveness(found.space, .{ name: "edges" })
+}
+/// Checks the real runtime, set up as `real`, against the model of `d`.
+priv fn conform(real: Design, d: Design) -> verify.Proof<Act> {
+    let sp = verify.spec<Turns, World, Act>(Turns { d, lax: true })
+    let found = sp.try_explore(.{ name: "edge turns" })
+    let sut = Real.new(real)
+    sp.try_conform(found.space, mut sut, .{ name: "edge turns" })
+}
+
+priv fn gate(fault: Fault, op: str, why: str) -> verify.BreakVerdict {
+    verify.breaks("$fault", walk(Design { edges: 2, interleaved: true, fault }), op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+/// Two actors that may watch each other, and the host. No ownership.
+priv fn mutual() -> Design { Design { lives: 3, first: 3, edges: 3, at_once: 3 } }
+/// One actor that may own a second, which may own a third.
+priv fn chain() -> Design { Design { lives: 4, first: 2, edges: 3, at_once: 3 } }
+/// Two actors to start with and one that either may own.
+priv fn mixed() -> Design { Design { lives: 4, first: 3, edges: 2, at_once: 2 } }
+
+test "I2 I10 I11 hold with two actors watching each other" {
+    models.check_proved("endings one after another", walk(mutual()), 310023, 1602751)
+}
+test "I2 I10 I11 hold with two actors watching each other, endings in any order" {
+    models.check_proved("endings mixed", walk(Design { interleaved: true, ..mutual() }), 558247, 5422303)
+}
+test "I2 I10 I11 hold with a chain of owners" {
+    models.check_proved("endings one after another", walk(chain()), 63146, 270273)
+    models.check_proved("endings mixed", walk(Design { interleaved: true, ..chain() }), 227604, 1859381)
+}
+test "I2 I10 I11 hold with watchers and an owned actor" {
+    models.check_proved("endings one after another", walk(mixed()), 32505, 149071)
+    models.check_proved("endings mixed", walk(Design { interleaved: true, ..mixed() }), 94725, 842235)
+}
+
+test "I10 what began to end is gone in the end" {
+    models.check_proved("endings mixed", live(Design { interleaved: true, ..mixed() }), 94725, 842235)
+}
+
+test "the model of edges catches broken designs" {
+    verify.assert_all_break([
+        gate(.TellThenUnlink, "I11", "fired and still active"),
+        gate(.SilentLate, "I11", "never fired"),
+        gate(.CancelLies, "I11", "cancelled and fired"),
+        gate(.ForgetWatching, "I10", "edge to the dead"),
+        gate(.OrphansLive, "I10", "owned actor outlives its owner"),
+        gate(.EndTwice, "I10", "reclaimed twice"),
+        gate(.TellTheEnding, "I2", "the dead have mail"),
+    ])
+}
+
+test "the runtime does what the model of edges says with watchers and an owned actor" {
+    models.check_proved("mixed", conform(mixed(), mixed()), 14403, 461599)
+}
+test "the runtime does what the model of edges says with a chain of owners" {
+    let d = Design { at_once: 2, ..chain() }
+    models.check_proved("chain", conform(d, d), 23611, 478418)
+}
+
+test "the comparison with the runtime catches a model of edges that is wrong" {
+    let real = Design { at_once: 1, ..mixed() }
+    let caught: Vec<verify.BreakVerdict> = []
+    // Without the invariants `TellThenUnlink` has too many states to compare here.
+    let faults: [Fault; 6] = [.ForgetWatching, .OrphansLive, .TellTheEnding, .EndTwice, .SilentLate, .CancelLies]
+    for fault in faults { caught.push(verify.breaks("$fault", conform(real, Design { fault, ..real }), .{})) }
+    verify.assert_all_break(caught)
+}

@@ -1,0 +1,269 @@
+/// The real runtime, driven by the actions of [[Turns]] in this namespace.
+///
+/// Who is alive, what became of each edge and which `Down` waits where are rebuilt from the trace. What a
+/// `Down` says is checked when it is read, reference included. The counts the runtime offers must agree.
+namespace models.edges
+
+pub struct Real {
+    priv d: Design,
+    priv h: models.stage.House,
+    /// The address of each life. The host's is first.
+    priv pids: Vec<u64>,
+    /// For each edge, where its reference is in the stage's list. [[UNKNOWN]] for ownership.
+    priv refs: Vec<u64>,
+    priv w: World,
+    priv audited: models.stage.Audited,
+}
+
+/// `spawn_owned` does not tell its caller the reference its `Down` will carry.
+priv const UNKNOWN: u64 = 1_000
+
+pub fn Real.new(d: Design) -> Real {
+    let h = models.stage.House.new(actor.Config { max_monitors: d.at_once.to_u32(), trace: .Record { limit: 10_000 } })
+    let pids: Vec<u64> = [h.rt.host().raw()]
+    for _ in 1..d.first { if h.rt.spawn(models.stage.body()) is .Ok(pid) { pids.push(pid.raw()) } }
+    let _ = h.news()
+    Real { d, h: move h, pids: move pids, refs: [], w: dawn(d), audited: models.stage.Audited.new() }
+}
+
+priv fn life_of(me: Real, pid: u64) -> u8 {
+    for i in 0..me.pids.len() { if me.pids[i] == pid { return i.to_u8() } }
+    NONE
+}
+
+/// The newest edge from `watcher` to `target` for which `Down` may still come.
+priv fn waiting_edge(w: World, watcher: u8, target: u8) -> u8 {
+    let found = NONE
+    for i in 0..w.placed {
+        let e = w.edges[i]
+        if e.watcher == watcher && e.target == target && e.sent == 0 && !e.cancelled && (e.active || e.late) { found = i }
+    }
+    found
+}
+
+/// Brings the picture up to date with what the runtime says it did.
+priv fn follow(mut me: Real) {
+    let news = me.h.news()
+    for i in 0..news.len() {
+        let e = news[i]
+        if e.op is .Spawn {
+            me.pids.push(e.subject)
+            let owner = life_of(me, e.detail)
+            let life = me.w.born
+            me.w.phases[life] = .Live
+            me.w.owner[life] = owner
+            me.w.born += 1
+            let _ = place(mut me.w, owner, life, true, false)
+            me.refs.push(UNKNOWN)
+            continue
+        }
+        if e.op is .Schedule | .Yield | .Wake | .Suspend | .Receive {
+            // Only which `Down` was read matters, and the answer to the read tells that.
+            continue
+        }
+        let life = life_of(me, e.subject)
+        match e.op {
+            .Monitor => {
+                // `Down` at once, and only then, means that the target was already gone.
+                let late = i + 1 < news.len() && news[i + 1].op is .Down && news[i + 1].subject == e.subject && news[i + 1].detail == e.detail
+                let _ = place(mut me.w, life_of(me, e.detail), life, false, late)
+                me.refs.push(UNKNOWN)
+            }
+            .Down => {
+                let watcher = life_of(me, e.detail)
+                let edge = waiting_edge(me.w, watcher, life)
+                if edge == NONE { me.w.sound = false } else {
+                    me.w.edges[edge].active = false
+                    tell(mut me.w, edge)
+                }
+            }
+            .Exit => {
+                me.w.phases[life] = .Dead
+                me.w.how[life] = match e.detail & 7 {
+                    0 => .Normal
+                    4 => .Killed
+                    5 => .OwnerExited
+                    _ => .NotYet
+                }
+                for k in 0..me.w.placed { if me.w.edges[k].watcher == life { me.w.edges[k].active = false } }
+            }
+            // The edge is known from the operation that cancelled it.
+            .Demonitor => {}
+            _ => me.w.sound = false
+        }
+    }
+    // An actor that was itself ending is told nothing, and its edges go all the same.
+    for k in 0..me.w.placed {
+        let e = me.w.edges[k]
+        if e.active && me.w.phases[e.target] is .Dead && !(me.w.phases[e.watcher] is .Live) { me.w.edges[k].active = false }
+    }
+}
+
+/// Whether the picture agrees with everything that can be asked of the runtime itself.
+priv fn agrees(me: Real) -> bool {
+    let live: u64 = 0
+    for i in 0..me.pids.len() {
+        let is = me.w.phases[i] is .Live
+        if is && i > 0 { live += 1 }
+        if me.h.rt.is_alive(actor.Pid.from_raw(me.pids[i])) != is { return false }
+    }
+    me.h.rt.live() == live && me.h.rt.active_monitors() == active(me.w) && me.h.rt.queued_messages() == 0
+}
+
+/// The dead keep no mail. Done last, because what an actor read in its last turn is checked against its mail.
+priv fn bury(mut me: Real) {
+    for i in 0..me.w.born { if me.w.phases[i] is .Dead { me.w.mail[i] = models.Seq.none() } }
+}
+
+/// Notes that the reference of a new monitor is at `at`. It must differ from every earlier one.
+priv fn note(mut me: Real, edge: u8, at: u64) {
+    for k in 0..at { if me.h.rt.engine.refs[k] == me.h.rt.engine.refs[at] { me.w.sound = false } }
+    if me.refs.len() <= edge || me.refs[edge] != UNKNOWN { me.w.sound = false } else { me.refs[edge] = at }
+}
+
+/// The model's `Down` for the runtime's: which edge, and why.
+priv fn read(mut me: Real, by: u8, pid: u64, monitor: u64, exit: models.stage.Why) -> Told {
+    let life = life_of(me, pid)
+    let edge = NONE
+    for k in 0..me.w.placed {
+        let at = me.refs[k]
+        if at != UNKNOWN && me.h.rt.engine.refs[at].raw() == monitor { edge = k }
+    }
+    // A reference nobody was given belongs to an ownership edge, and there is one per life.
+    if edge == NONE { for k in 0..me.w.placed { if me.w.edges[k].owns && me.w.edges[k].target == life && me.w.edges[k].watcher == by { edge = k } } }
+    if edge == NONE || me.w.edges[edge].target != life || me.w.mail[by].is_empty() || me.w.mail[by].at(0) != edge {
+        me.w.sound = false
+        return .Nothing
+    }
+    me.w.mail[by] = me.w.mail[by].rest()
+    me.w.edges[edge].read += 1
+    let late = exit is .NoActor
+    let how: How = if late { me.w.how[life] } else {
+        match exit {
+            .Normal => .Normal
+            .Killed => .Killed
+            .OwnerExited => .OwnerExited
+            _ => .NotYet
+        }
+    }
+    .Down { edge, how, late }
+}
+
+/// The answers of one turn, in the model's terms. `edge` and `life` are the next numbers to be given.
+priv fn heard(mut me: Real, by: u8, did: models.stage.Did, mut edge: u8, mut life: u8) -> Told {
+    match did {
+        .Stopped => .Stopped
+        .NothingThere => .Nothing
+        .Yes => .Yes
+        .No => .No
+        .Refused => .Refused
+        .Watching { .. } => {
+            edge += 1
+            .Watching { edge: edge - 1 }
+        }
+        .Born { pid } => {
+            edge += 1
+            life += 1
+            if life_of(me, pid) != life - 1 { me.w.sound = false }
+            .Born { life: life - 1 }
+        }
+        .Heard { pid, monitor, exit } => read(mut me, by, pid, monitor, exit)
+        _ => {
+            me.w.sound = false
+            .Nothing
+        }
+    }
+}
+
+priv fn hosts(mut me: Real, op: Op) -> Told {
+    match op {
+        .Watch { target } => match try me.h.rt.monitor(actor.Pid.from_raw(me.pids[target])) {
+            .Ok(m) => {
+                let edge = me.w.placed
+                me.h.rt.engine.refs.push(m)
+                follow(mut me)
+                note(mut me, edge, me.h.rt.engine.refs.len() - 1)
+                .Watching { edge }
+            }
+            .Err(_) => .Refused
+        }
+        .Unwatch { edge } => cancel(mut me, edge)
+        .Kill { life } => if me.h.rt.kill(actor.Pid.from_raw(me.pids[life])) { .Yes } else { .No }
+        .Read => match move me.h.rt.receive() {
+            .Some(.Down { pid, monitor, exit }) => read(mut me, 0, pid.raw(), monitor.raw(), models.stage.why(exit))
+            .Some(.Message(_)) | .None => .Nothing
+        }
+        .Beget => .Nothing
+    }
+}
+
+priv fn cancel(mut me: Real, edge: u8) -> Told {
+    if !me.h.rt.demonitor(me.h.rt.engine.refs[me.refs[edge]]) { return .No }
+    me.w.edges[edge].active = false
+    me.w.edges[edge].cancelled = true
+    .Yes
+}
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut sut: Self) {
+        let fresh = Real.new(sut.d)
+        sut.h = move fresh.h
+        sut.pids = move fresh.pids
+        sut.refs = []
+        sut.w = dawn(sut.d)
+        sut.audited.restart()
+    }
+
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        let new = sut.audited.step(a.hash())
+        if a.by == 0 {
+            let told = hosts(mut sut, a.ops[0])
+            follow(mut sut)
+            bury(mut sut)
+            if !agrees(sut) || new && sut.h.rt.audit().len() > 0 { sut.w.sound = false }
+            if told != a.told[0] { fail verify.Refused {} }
+            return
+        }
+        let plan: Vec<models.stage.Op> = []
+        let known = sut.w.placed
+        let next = sut.h.rt.engine.refs.len()
+        for i in 0..a.n {
+            plan.push(match a.ops[i] {
+                .Watch { target } => .Watch { pid: sut.pids[target] }
+                // One placed by the operation before this one comes next in the stage's list.
+                .Unwatch { edge } => .Unwatch { index: if edge < known { sut.refs[edge] } else { next } }
+                .Beget => .SpawnOwned
+                .Kill { life } => .Kill { pid: sut.pids[life] }
+                .Read => .Take
+            })
+        }
+        if !sut.h.reach(sut.pids[a.by], move plan, if a.stops { .Stop } else { .Yield }) { fail verify.Refused {} }
+        // Cancelled before anything that happened at the end of the turn.
+        for i in 0..a.n {
+            if a.ops[i] is .Unwatch { edge } && sut.h.rt.engine.did[i] is .Yes && edge < known {
+                sut.w.edges[edge].active = false
+                sut.w.edges[edge].cancelled = true
+            }
+        }
+        follow(mut sut)
+        let edge = known
+        let life = sut.w.born
+        for i in 0..a.n { if sut.h.rt.engine.did[i] is .Born { .. } { life -= 1 } }
+        for i in 0..a.n {
+            let did = sut.h.rt.engine.did[i]
+            if did is .Watching { .. } {
+                note(mut sut, edge, next)
+                next += 1
+            }
+            if a.ops[i] is .Unwatch { edge: e } && did is .Yes && e >= known {
+                sut.w.edges[e].active = false
+                sut.w.edges[e].cancelled = true
+            }
+            if heard(mut sut, a.by, did, mut edge, mut life) != a.told[i] { fail verify.Refused {} }
+        }
+        bury(mut sut)
+        if !agrees(sut) || new && sut.h.rt.audit().len() > 0 { sut.w.sound = false }
+    }
+
+    fn observe(sut: Self) -> World { sut.w }
+}

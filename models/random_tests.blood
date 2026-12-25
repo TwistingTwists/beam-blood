@@ -1,0 +1,409 @@
+/// Long random runs of the real runtime.
+///
+/// Each case drives three runtimes with the same operations. The first is compared with [[models.oracle]]
+/// after every one of them. The second gets the same calls. The third gets one long `run` where the
+/// others get several short ones.
+namespace models.random
+
+/// Payloads one case may make.
+priv const PAYLOADS: u64 = 512
+priv const OPERATIONS: u64 = 80
+
+@derive(Copy, Eq, Show)
+priv enum Host {
+    Spawn,
+    Send { to: u64 }, Post { to: u64 },
+    Watch { who: u64 }, Unwatch { nth: u64 },
+    Kill { who: u64 },
+    Receive,
+    Tick,
+    Run { reductions: u64, times: u64 },
+}
+
+/// A runtime with what its host holds.
+priv linear struct Side {
+    rt: actor.Runtime<actor.Native<models.crew.Hand>, actor.Machine<models.crew.Hand>, models.crew.Note, models.crew.Cause>,
+    ledger: models.crew.Ledger,
+    refs: Vec<actor.MonitorRef>,
+}
+
+priv fn side(config: actor.Config) -> Side {
+    Side { rt: actor.Runtime.new<actor.Native<models.crew.Hand>, actor.Machine<models.crew.Hand>, models.crew.Note, models.crew.Cause>(actor.Native<models.crew.Hand> {}, config),
+        ledger: models.crew.Ledger.new(PAYLOADS), refs: [] }
+}
+
+/// What the host was answered, with addresses as words.
+@derive(Copy, Eq, Show)
+priv enum Answer { Yes, No, NoActor, MailboxFull, OutOfMessages, Got { id: u64 }, Down { who: u64, nth: u64, how: models.crew.How }, Idle, Paused }
+
+/// Does one operation. `note` is the payload and orders of a message, addresses as words.
+priv fn act(mut s: Side, op: Host, id: u64, acts: Vec<models.crew.Act>, then: models.crew.Then) -> Answer {
+    match op {
+        .Spawn => match move s.rt.spawn(models.crew.hand(s.ledger)) {
+            .Ok(_) => .Yes
+            .Err(.Refused(m)) => {
+                models.crew.discard(actor.Machine.into_state(move m))
+                .No
+            }
+        }
+        .Send { to } => match move s.rt.send(actor.Pid.from_raw(to), models.crew.Note.new(id, s.ledger, acts, then)) {
+            .Ok(_) => .Yes
+            .Err(e) => {
+                let back: (Answer, u64) = match move e {
+                    .NoActor(m) => (.NoActor, models.crew.Note.dispose(move m))
+                    .MailboxFull(m) => (.MailboxFull, models.crew.Note.dispose(move m))
+                    .OutOfMessages(m) => (.OutOfMessages, models.crew.Note.dispose(move m))
+                }
+                if back.1 == id { back.0 } else { .No }
+            }
+        }
+        .Post { to } => if s.rt.post(actor.Pid.from_raw(to), models.crew.Note.new(id, s.ledger, acts, then)) { .Yes } else { .No }
+        .Watch { who } => match try s.rt.monitor(actor.Pid.from_raw(who)) {
+            .Ok(m) => {
+                s.refs.push(m)
+                .Yes
+            }
+            .Err(_) => .No
+        }
+        .Unwatch { nth } => if nth < s.refs.len() && s.rt.demonitor(s.refs[nth]) { .Yes } else { .No }
+        .Kill { who } => if s.rt.kill(actor.Pid.from_raw(who)) { .Yes } else { .No }
+        .Receive => match move s.rt.receive() {
+            .None => .No
+            .Some(.Message(note)) => .Got { id: models.crew.Note.dispose(move note) }
+            .Some(.Down { pid, monitor, exit }) => .Down { who: pid.raw(), nth: models.crew.nth_of(s.refs, monitor), how: models.crew.how(exit) }
+        }
+        .Tick => {
+            s.rt.advance_clock(id)
+            .Yes
+        }
+        .Run { reductions, times } => {
+            let last: Answer = .Paused
+            for _ in 0..times { last = if s.rt.run(reductions) is .Idle { .Idle } else { .Paused } }
+            last
+        }
+    }
+}
+
+/// The same operation on the oracle, in names.
+priv fn expect(mut o: models.oracle.Oracle, op: Host, id: u64, acts: Vec<models.crew.Act>, then: models.crew.Then) -> Answer {
+    let answer: Answer = match op {
+        .Spawn => if o.spawn(0, false) { .Yes } else { .No }
+        .Send { to } => {
+            o.made[id] = true
+            let before = o.rare
+            if o.send(0, to, id, acts, then) { .Yes } else {
+                // The host disposes of what comes back.
+                o.disposed[id] += 1
+                if o.rare.no_actor > before.no_actor { .NoActor } else if o.rare.full > before.full { .MailboxFull } else { .OutOfMessages }
+            }
+        }
+        .Post { to } => {
+            o.made[id] = true
+            if o.post(0, to, id, acts, then) { .Yes } else { .No }
+        }
+        .Watch { who } => if o.watch(0, who) { .Yes } else { .No }
+        .Unwatch { nth } => if o.unwatch(0, nth) { .Yes } else { .No }
+        .Kill { who } => if o.kill(0, who) { .Yes } else { .No }
+        .Receive => match move o.take(0) {
+            .None => .No
+            .Some(.Note { id: got, .. }) => {
+                o.disposed[got] += 1
+                .Got { id: got }
+            }
+            .Some(.Down { who, nth, how }) => .Down { who, nth, how }
+        }
+        .Tick => {
+            o.lines.push(models.oracle.Line { op: .Clock, who: 0, other: id })
+            .Yes
+        }
+        .Run { reductions, times } => {
+            let last: Answer = .Paused
+            for _ in 0..times { last = if o.run(reductions) { .Idle } else { .Paused } }
+            last
+        }
+    }
+    o.settle()
+    answer
+}
+
+/// The addresses of the oracle's names, in order of birth.
+priv struct Names { pids: Vec<u64>, seen: u64 }
+
+/// An address nobody has: a slot that exists in a generation it never reaches here, or no slot at all.
+priv fn made_up(name: u64) -> u64 { if name % 2 == 0 { 0x7fff_0000_0000_0001 } else { 0x1_0000_ffff } }
+priv fn Names.raw(n: Names, name: u64) -> u64 { if name < n.pids.len() { n.pids[name] } else { made_up(name) } }
+priv fn Names.of(n: Names, raw: u64) -> u64 {
+    for i in 0..n.pids.len() { if n.pids[i] == raw { return i } }
+    for i in 0..2u64 { if made_up(i) == raw { return models.oracle.NOBODY + i } }
+    8_888_888
+}
+
+priv fn aim(n: Names, op: Host) -> Host {
+    match op {
+        .Send { to } => .Send { to: n.raw(to) }
+        .Post { to } => .Post { to: n.raw(to) }
+        .Watch { who } => .Watch { who: n.raw(who) }
+        .Kill { who } => .Kill { who: n.raw(who) }
+        _ => op
+    }
+}
+priv fn aim_act(n: Names, a: models.crew.Act) -> models.crew.Act {
+    match a {
+        .Send { to, id, then } => .Send { to: n.raw(to), id, then }
+        .Post { to, id, then } => .Post { to: n.raw(to), id, then }
+        .PassOn { to } => .PassOn { to: n.raw(to) }
+        .Watch { who } => .Watch { who: n.raw(who) }
+        .Kill { who } => .Kill { who: n.raw(who) }
+        _ => a
+    }
+}
+
+/// The first difference between a runtime and the oracle, or nothing.
+priv fn differs(s: Side, o: models.oracle.Oracle, mut n: Names) -> str {
+    let entries = s.rt.trace().entries()
+    if entries.len() != o.lines.len() { return "the trace has ${entries.len()} entries, expected ${o.lines.len()}" }
+    for i in n.seen..entries.len() {
+        let e = entries[i]
+        let want = o.lines[i]
+        if e.op is .Spawn {
+            if n.of(e.subject) != 8_888_888 { return "entry $i: address given twice" }
+            n.pids.push(e.subject)
+        }
+        let who = if e.op is .Clock { e.subject } else { n.of(e.subject) }
+        let other = match e.op {
+            .Spawn | .Send | .Refuse | .Monitor | .Demonitor | .Down => n.of(e.detail)
+            .Exit => e.detail & 7
+            _ => e.detail
+        }
+        if e.op != want.op || who != want.who || other != want.other { return "entry $i: ${e.op} $who $other, expected ${want.op} ${want.who} ${want.other}" }
+    }
+    n.seen = entries.len()
+    let bad = s.rt.audit()
+    if bad.len() > 0 { return "audit: ${bad[0]}" }
+    let c = s.rt.counters()
+    let w = o.counters
+    if c.spawned != w.spawned || c.exited != w.exited || c.turns != w.turns || c.reductions != w.reductions || c.faults != 0 { return "life counters" }
+    if c.sent != w.sent || c.refused != w.refused || c.delivered != w.delivered || c.reclaimed != w.reclaimed || c.downs != w.downs { return "message counters" }
+    if c.sent != c.delivered + c.reclaimed + s.rt.queued_messages() { return "messages do not balance" }
+    if s.rt.live() != o.live() || s.rt.runnable() != o.queue.len() || s.rt.queued_messages() != o.queued() || s.rt.active_monitors() != o.active() { return "live, runnable, queued or monitors" }
+    for i in 0..n.pids.len() {
+        let pid = actor.Pid.from_raw(n.pids[i])
+        if s.rt.is_alive(pid) != o.alive(i) { return "actor $i alive" }
+        if i == 0 { continue }
+        if s.rt.peek(pid) is .Some(p) {
+            let kept: Vec<u64> = []
+            for x in p.state.kept { kept.push(x.id()) }
+            if kept != o.lives[i].kept { return "payloads held by actor $i" }
+            if p.state.saw.len() != o.lives[i].saw.len() { return "what actor $i saw" }
+            for k in 0..p.state.saw.len() {
+                let saw: models.crew.Saw = match p.state.saw[k] {
+                    .Down { who, nth, how } => .Down { who: n.of(who), nth, how }
+                    other => other
+                }
+                if saw != o.lives[i].saw[k] { return "actor $i saw $saw, expected ${o.lives[i].saw[k]}" }
+            }
+        } else if o.alive(i) { return "actor $i cannot be seen" }
+    }
+    let counts = s.ledger.counts()
+    let made: u64 = 0
+    let gone: u64 = 0
+    let held: u64 = 0
+    for id in 0..PAYLOADS {
+        if counts[id] != o.disposed[id] { return "payload $id disposed of ${counts[id]} times, expected ${o.disposed[id]}" }
+        if counts[id] > 1 { return "payload $id disposed of twice" }
+        if o.made[id] { made += 1 }
+        gone += counts[id].to_u64()
+    }
+    // Nothing is lost: from the runtime's own numbers, and payload by payload.
+    for l in o.lives { held += l.kept.len() }
+    if made != gone + held + s.rt.queued_messages() { return "$made payloads made, $gone gone, $held held, ${s.rt.queued_messages()} queued" }
+    ""
+}
+
+/// Ends a runtime. Answers how often each payload was disposed of in the end.
+priv fn close(move s: Side) -> (Vec<u8>, actor.Counters) {
+    let Side { rt, ledger, .. } = move s
+    let totals = actor.Runtime.shutdown(move rt)
+    let counts = ledger.counts()
+    models.crew.Ledger.close(move ledger)
+    (move counts, totals)
+}
+
+priv fn draw_config(mut t: std.Tape) -> actor.Config {
+    let generations: [u32; 4] = [4_294_967_295, 1, 2, 3]
+    actor.Config { budget: 1 + t.pick(5).to_u32(), mailbox_capacity: 1 + t.pick(3).to_u32(), max_actors: 2 + t.pick(4).to_u32(), max_messages: 2 + t.pick(5).to_u32(),
+        max_monitors: 1 + t.pick(5).to_u32(), max_generation: generations[t.pick(4)], trace: .Record { limit: 1_000_000 } }
+}
+
+/// Somebody: mostly one of the living, sometimes the host, the dead or nobody.
+priv fn draw_name(mut t: std.Tape, o: models.oracle.Oracle) -> u64 {
+    if t.pick(4) > 0 {
+        let living: Vec<u64> = []
+        for i in 1..o.lives.len() { if o.alive(i) { living.push(i) } }
+        if living.len() > 0 { return living[t.pick(living.len())] }
+    }
+    let i = t.pick(o.lives.len() + 2)
+    if i < o.lives.len() { i } else { models.oracle.NOBODY + (i - o.lives.len()) }
+}
+
+priv fn draw_then(mut t: std.Tape) -> models.crew.Then {
+    match t.pick(8) {
+        5 => .Work { n: t.pick(6) }
+        6 => .Stop
+        7 => .Raise { reason: t.pick(3).to_u32() }
+        _ => .Listen
+    }
+}
+
+priv fn draw_act(mut t: std.Tape, o: models.oracle.Oracle, mut next: u64) -> models.crew.Act {
+    match t.pick(12) {
+        0 => .Drop
+        1 | 2 | 3 => {
+            next += 1
+            .Send { to: draw_name(mut t, o), id: next - 1, then: draw_then(mut t) }
+        }
+        4 => {
+            next += 1
+            .Post { to: draw_name(mut t, o), id: next - 1, then: draw_then(mut t) }
+        }
+        5 => .PassOn { to: draw_name(mut t, o) }
+        6 | 7 => .Watch { who: draw_name(mut t, o) }
+        8 => .Unwatch { nth: t.pick(3) }
+        9 => .Kill { who: draw_name(mut t, o) }
+        10 => .Beget { owned: t.pick(3) > 0 }
+        _ => .Cost { n: t.pick(8).to_u32() }
+    }
+}
+
+priv fn draw_host(mut t: std.Tape, o: models.oracle.Oracle) -> Host {
+    match t.pick(20) {
+        0 | 1 => .Spawn
+        2 | 3 | 4 | 5 => .Send { to: draw_name(mut t, o) }
+        6 => .Post { to: draw_name(mut t, o) }
+        7 => .Watch { who: draw_name(mut t, o) }
+        8 => .Unwatch { nth: t.pick(4) }
+        9 => .Kill { who: draw_name(mut t, o) }
+        10 | 11 => .Receive
+        12 => .Tick
+        _ => .Run { reductions: t.pick(9), times: 1 + t.pick(4) }
+    }
+}
+
+/// Sums over all cases, to know what the cases did.
+priv struct Tally { cases: u64, operations: u64, entries: u64, turns: u64, exits: u64, retired: u64, joined: u64, rare: models.oracle.Rare }
+
+priv fn tally() -> Tally { Tally { cases: 0, operations: 0, entries: 0, turns: 0, exits: 0, retired: 0, joined: 0, rare: models.oracle.Rare {} } }
+
+/// One case. True if the runtimes and the oracle agree throughout.
+priv fn play(mut t: std.Tape, twist: models.oracle.Twist, mut sum: Tally) -> bool {
+    let config = draw_config(mut t)
+    let o = models.oracle.Oracle.new(config, twist, PAYLOADS)
+    let first = side(config)
+    let twin = side(config)
+    let joined = side(config)
+    let names = Names { pids: [first.rt.host().raw()], seen: 0 }
+    let wrong = ""
+    let next: u64 = 0
+    let clock: u64 = 0
+    for step in 0..OPERATIONS {
+        let op = draw_host(mut t, o)
+        let acts: Vec<models.crew.Act> = []
+        let then: models.crew.Then = .Listen
+        let id = next
+        if op is .Send { .. } | .Post { .. } {
+            next += 1
+            for _ in 0..t.pick(5) { acts.push(draw_act(mut t, o, mut next)) }
+            then = draw_then(mut t)
+        }
+        if op is .Tick { clock += 1 }
+        let number = if op is .Tick { clock } else { id }
+        if t.tracing { t.show("$step", "$op $acts $then") }
+        let aimed: Vec<models.crew.Act> = []
+        for a in acts { aimed.push(aim_act(names, a)) }
+        let real = aim(names, op)
+        let spent = first.rt.counters().reductions
+        let answer = act(mut first, real, number, aimed, then)
+        let want = expect(mut o, op, number, acts, then)
+        let again = if twist is .UnequalTwin && op is .Run { reductions, times } { Host.Run { reductions: reductions + 1, times } } else { real }
+        let _ = act(mut twin, again, number, aimed, then)
+        spent = first.rt.counters().reductions - spent
+        if op is .Run { times, .. } {
+            if spent > 0 && times > 1 { sum.joined += 1 }
+            let _ = act(mut joined, .Run { reductions: if twist is .UnequalJoin { spent + 1 } else { spent }, times: 1 }, number, aimed, then)
+        } else { let _ = act(mut joined, real, number, aimed, then) }
+        sum.operations += 1
+        wrong = differs(first, o, mut names)
+        let named = if answer is .Down { who, nth, how } { Answer.Down { who: names.of(who), nth, how } } else { answer }
+        if wrong == "" && named != want { wrong = "answer $named, expected $want" }
+        if wrong == "" && !same(first, twin) { wrong = "equal inputs, different traces" }
+        if wrong == "" && !same(first, joined) { wrong = "a joined run went differently" }
+        if wrong != "" { break }
+    }
+    sum.cases += 1
+    sum.entries += o.lines.len()
+    sum.turns += o.counters.turns
+    sum.exits += o.counters.exited
+    for i in 1..names.pids.len() { if !o.alive(i) && names.pids[i] >> 32 == config.max_generation.to_u64() { sum.retired += 1 } }
+    add(mut sum.rare, o.rare)
+    let queued = o.queued()
+    let sent = o.counters.sent
+    let before = o.counters.reclaimed
+    for s in [close(move first), close(move twin), close(move joined)] {
+        for id in 0..PAYLOADS { if wrong == "" && s.0[id] != (if o.made[id] { 1 } else { 0 }) { wrong = "after shutdown, payload $id disposed of ${s.0[id]} times" } }
+        if wrong == "" && (s.1.spawned != s.1.exited || s.1.sent != sent || s.1.reclaimed != before + queued) { wrong = "counters after shutdown" }
+    }
+    if wrong != "" && t.tracing { t.show("wrong", wrong) }
+    wrong == ""
+}
+
+priv fn same(a: Side, b: Side) -> bool {
+    a.rt.trace().count() == b.rt.trace().count() && a.rt.trace().digest() == b.rt.trace().digest() && a.ledger.counts() == b.ledger.counts()
+}
+
+priv fn add(mut a: models.oracle.Rare, b: models.oracle.Rare) {
+    a.no_actor += b.no_actor
+    a.full += b.full
+    a.no_messages += b.no_messages
+    a.no_place += b.no_place
+    a.no_edge += b.no_edge
+    a.no_monitor += b.no_monitor
+    a.late += b.late
+    a.orphans += b.orphans
+    a.suicide += b.suicide
+    a.overspent += b.overspent
+    a.lost_mail += b.lost_mail
+    a.cancelled += b.cancelled
+}
+
+priv const CASES: u64 = 4_000
+
+/// Runs one campaign. The totals are fixed by the seed: a change means that the cases changed.
+///
+/// `verify` runs trial `i` on seed + `i`, so seeds must lie further apart than [[CASES]] or the campaigns
+/// repeat each other.
+priv fn campaign(seed: u64, entries: u64, turns: u64, exits: u64) needs { std.test.Asserts } {
+    let sum = tally()
+    verify.property(name: "random", seed: seed, trials: CASES, shrink_replays: 2000) { mut t => play(mut t, .None, mut sum) }
+    std.test.assert_eq("operations", sum.operations, CASES * OPERATIONS)
+    let r = sum.rare
+    let least = r.no_actor
+    for n in [r.full, r.no_messages, r.no_place, r.no_edge, r.no_monitor, r.late, r.orphans, r.suicide, r.overspent, r.lost_mail, r.cancelled, sum.retired, sum.joined] { if n < least { least = n } }
+    // Every limit and every rare path, hundreds of times.
+    assert least >= 100
+    if sum.entries != entries || sum.turns != turns || sum.exits != exits { std.test.fail_msg("${sum.entries} trace entries, ${sum.turns} turns, ${sum.exits} exits, retired ${sum.retired}, joined ${sum.joined}, $r") }
+}
+
+test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, 416281, 64012, 23282) }
+test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, 411861, 62974, 22939) }
+test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, 413644, 63142, 23245) }
+
+test "the random runs catch a wrong oracle and unequal inputs" {
+    let caught: Vec<verify.BreakVerdict> = []
+    let twists: [models.oracle.Twist; 9] = [.WokenFirst, .KeepsMail, .NoLateDown, .OneStepMore, .OrphansLive, .RoomForOneMore, .OldestToldFirst, .UnequalTwin, .UnequalJoin]
+    for twist in twists {
+        let sum = tally()
+        let proof = verify.check(name: "twist", seed: 1_000_000, trials: 200, shrink_replays: 500) { mut t => play(mut t, twist, mut sum) }
+        caught.push(verify.breaks("$twist", proof, .{}))
+    }
+    verify.assert_all_break(caught)
+}

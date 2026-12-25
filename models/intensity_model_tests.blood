@@ -1,0 +1,147 @@
+/// Model of restart intensity: I12.
+///
+/// One supervisor, one logical clock. The history of restarts is a ghost: the property is stated on it,
+/// not on the list a rule keeps. OTP's rule runs beside the one under test and must decide the same.
+namespace models.intensity
+
+@derive(Copy, Eq, Show)
+pub enum Rule {
+    /// What `Supervisor.decide` does: a restart exactly `window` ago still counts.
+    Shipped,
+    /// What it did before: the edge of the window counted only while the clock was young.
+    Old,
+    /// One restart more than allowed.
+    OneMore,
+    /// The edge of the window never counts.
+    Shorter,
+    /// Old restarts count for ever.
+    KeepAll,
+}
+
+@derive(Copy)
+pub struct Design {
+    pub max: u8,
+    pub window: u8,
+    /// Below this many restarts OTP does not look at their age. 1000 there, small here to see its effect.
+    pub dirty: u8 = 100,
+    /// The clock stops here, so that there is an end of states. Below 15.
+    pub end: u8 = 9,
+    pub rule: Rule = .Shipped,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct World {
+    pub now: u8,
+    /// Ghost: how many restarts there were at each moment, four bits each.
+    pub history: u64,
+    /// The rule's own list, oldest first, and OTP's, newest first.
+    pub kept: models.Seq,
+    pub otp: models.Seq,
+    pub over: bool,
+    pub otp_over: bool,
+    pub sound: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act { Tick, Fail { restarted: bool } }
+
+pub fn dawn() -> World { World { now: 0, history: 0, kept: models.Seq.none(), otp: models.Seq.none(), over: false, otp_over: false, sound: true } }
+
+/// Whether another restart is allowed. Notes it if so.
+priv fn allows(d: Design, now: u8, mut kept: models.Seq) -> bool {
+    let left = models.Seq.none()
+    for i in 0..kept.len() {
+        let t = kept.at(i)
+        let counts = match d.rule {
+            .Shipped | .OneMore => now - t <= d.window
+            .Old => now <= d.window || t > now - d.window
+            .Shorter => now - t < d.window
+            .KeepAll => true
+        }
+        if counts { left = left.push(t) }
+    }
+    kept = left
+    if kept.len() >= (if d.rule is .OneMore { d.max + 1 } else { d.max }) { return false }
+    kept = kept.push(now)
+    true
+}
+
+/// `add_restart` and `can_restart` of OTP's `supervisor`, clause by clause.
+priv fn otp_allows(d: Design, now: u8, mut r: models.Seq) -> bool {
+    if d.max == 0 { return false }
+    if r.len() < (if d.max < d.dirty { d.max } else { d.dirty }) {
+        r = r.push_front(now)
+        return true
+    }
+    let n = d.max - 1
+    let left = models.Seq.none()
+    for i in 0..r.len() {
+        if r.at(i) + d.window < now { break }
+        if n == 0 {
+            r = left
+            return false
+        }
+        n -= 1
+        left = left.push(r.at(i))
+    }
+    r = left.push_front(now)
+    true
+}
+
+/// The restarts of the last `window` units, both ends included.
+priv fn within(d: Design, w: World) -> u64 {
+    let n: u64 = 0
+    for t in 0..=w.now { if w.now - t <= d.window { n += w.history >> (4 * t.to_u32()) & 15 } }
+    n
+}
+
+pub fn act(d: Design, s: World, fails: bool) -> Option<(World, Act)> {
+    let w = s
+    if w.over || w.otp_over { return .None }
+    if !fails {
+        if w.now == d.end { return .None }
+        w.now += 1
+        return .Some((w, .Tick))
+    }
+    let restarted = allows(d, w.now, mut w.kept)
+    w.over = !restarted
+    w.otp_over = !otp_allows(d, w.now, mut w.otp)
+    if restarted { w.history += 1u64 << (4 * w.now.to_u32()) }
+    .Some((w, .Fail { restarted }))
+}
+
+pub fn audit(d: Design, w: World, mut out: Vec<verify.FailureId>) {
+    // Every window ends at some moment, and each moment is checked while it is now.
+    if within(d, w) > d.max.to_u64() { out.push(verify.FailureId.invariant("I12", .Custom("too many restarts in a window"))) }
+    if w.over && within(d, w) < d.max.to_u64() { out.push(verify.FailureId.invariant("I12", .Custom("gave up too soon"))) }
+    if w.over != w.otp_over { out.push(verify.FailureId.invariant("OTP", .Custom("OTP decides otherwise"))) }
+}
+
+@derive(Copy)
+pub struct Clock { pub d: Design, pub lax: bool = false }
+
+impl verify.Model<World, Act> for Clock {
+    fn init(m: Self, mut out: Vec<World>) { out.push(dawn()) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for fails in [false, true] { if act(m.d, s, fails) is .Some(r) { out.push(r.1) } }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        match act(m.d, s, a is .Fail { .. }) {
+            .Some(r) => .Some(r.0)
+            .None => .None
+        }
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) { if !m.lax { audit(m.d, s, mut broken) } }
+}
+
+impl verify.Named<Act> for Clock {
+    fn action_name(m: Self, a: Act) -> str {
+        match a {
+            .Tick => "tick"
+            .Fail { restarted } => if restarted { "child fails, restarted" } else { "child fails, supervisor gives up" }
+        }
+    }
+}

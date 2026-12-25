@@ -1,0 +1,8 @@
+// Models of the runtime's design, and the runtime checked against them. Nothing depends on this
+// package. See README.md for what each result does and does not show.
+Package {
+    name: "models"
+    caps: []
+    deps: [Dep { name: "actor" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

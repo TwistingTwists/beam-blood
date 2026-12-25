@@ -1,0 +1,397 @@
+/// Model of monitors, ownership and exits that cause exits: I2, I10, I11.
+///
+/// Ending an actor takes many small steps: one per edge, then the mailbox. [[Fine]] makes each of them a
+/// step of its own. With `interleaved` it even lets every live actor act between two of them, which the
+/// runtime never does. The invariants hold there too, so they do not depend on reclaiming in one go.
+/// [[Turns]] takes whole turns, for the comparison with the real runtime.
+namespace models.edges
+
+/// Life 0 is the host: it never ends.
+pub const LIVES: u64 = 4
+pub const EDGES: u64 = 4
+pub const NONE: u8 = 14
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase { Unborn, Live, Exiting, Dead }
+
+/// How a life ended, as its monitors are told.
+@derive(Copy, Eq, Hash, Show)
+pub enum How { NotYet, Normal, Killed, OwnerExited }
+
+/// One monitor or ownership edge, kept after it is finished, to see what became of it.
+@derive(Copy, Eq, Hash)
+pub struct Edge {
+    pub watcher: u8,
+    pub target: u8,
+    pub owns: bool,
+    pub active: bool,
+    pub cancelled: bool,
+    /// The target was already gone when it was placed.
+    pub late: bool,
+    /// `Down` events sent for it, and read by the watcher.
+    pub sent: u8,
+    pub read: u8,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct World {
+    pub phases: [Phase; 4],
+    pub how: [How; 4],
+    /// Ghost: who owns each life, or [[NONE]].
+    pub owner: [u8; 4],
+    pub born: u8,
+    /// Oldest first, never forgotten.
+    pub edges: [Edge; 4],
+    pub placed: u8,
+    /// `Down` events waiting in each mailbox, as edges.
+    pub mail: [models.Seq; 4],
+    /// Lives that ended and are not yet reclaimed, oldest first.
+    pub dying: models.Seq,
+    pub sound: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None,
+    /// `Down` is sent before the edge is removed, and the edge stays for the next step to find.
+    TellThenUnlink,
+    /// Ending a watcher leaves its monitors behind.
+    ForgetWatching,
+    /// Ending an owner does not end what it owns.
+    OrphansLive,
+    /// `Down` is sent to an actor that is itself ending.
+    TellTheEnding,
+    /// An actor already ending is ended again by its owner.
+    EndTwice,
+    /// Monitoring an actor that is gone reports nothing.
+    SilentLate,
+    /// Cancelling hides from the watcher that the monitor had already fired, but not the event.
+    CancelLies,
+}
+
+@derive(Copy)
+pub struct Design {
+    /// Lives in all, the host included, and those there at the start.
+    pub lives: u8 = 4,
+    pub first: u8 = 3,
+    /// Edges placed in all, and active at once.
+    pub edges: u8 = 3,
+    pub at_once: u8 = 2,
+    /// Whether live actors act while others are being reclaimed. Only [[Fine]] can.
+    pub interleaved: bool = false,
+    pub fault: Fault = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Op {
+    Watch { target: u8 },
+    Unwatch { edge: u8 },
+    Beget,
+    Kill { life: u8 },
+    Read,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Told {
+    Nothing,
+    /// The caller killed itself, so its budget is gone.
+    Stopped,
+    Watching { edge: u8 },
+    Born { life: u8 },
+    Refused,
+    Yes, No,
+    Down { edge: u8, how: How, late: bool },
+}
+
+pub fn dawn(d: Design) -> World {
+    let none = Edge { watcher: NONE, target: NONE, owns: false, active: false, cancelled: false, late: false, sent: 0, read: 0 }
+    let empty = models.Seq.none()
+    let w = World {
+        phases: [.Unborn, .Unborn, .Unborn, .Unborn], how: [.NotYet, .NotYet, .NotYet, .NotYet], owner: [NONE, NONE, NONE, NONE],
+        born: d.first, edges: [none, none, none, none], placed: 0, mail: [empty, empty, empty, empty], dying: empty, sound: true,
+    }
+    for i in 0..d.first { w.phases[i] = .Live }
+    w
+}
+
+pub fn active(w: World) -> u8 {
+    let n: u8 = 0
+    for i in 0..EDGES { if w.edges[i].active { n += 1 } }
+    n
+}
+
+priv fn doom(mut w: World, life: u8, how: How) {
+    w.phases[life] = .Exiting
+    w.how[life] = how
+    w.dying = w.dying.push(life)
+}
+
+priv fn tell(mut w: World, edge: u8) {
+    w.edges[edge].sent += 1
+    w.mail[w.edges[edge].watcher] = w.mail[w.edges[edge].watcher].push(edge)
+}
+
+priv fn place(mut w: World, watcher: u8, target: u8, owns: bool, late: bool) -> u8 {
+    let edge = w.placed
+    w.edges[edge] = Edge { watcher, target, owns, active: !late, cancelled: false, late, sent: 0, read: 0 }
+    w.placed += 1
+    edge
+}
+
+pub fn perform(d: Design, mut w: World, by: u8, op: Op) -> Told {
+    match op {
+        .Watch { target } => {
+            if active(w) >= d.at_once { return .Refused }
+            let late = !(w.phases[target] is .Live)
+            let edge = place(mut w, by, target, false, late)
+            if late && !(d.fault is .SilentLate) { tell(mut w, edge) }
+            .Watching { edge }
+        }
+        .Unwatch { edge } => {
+            let e = w.edges[edge]
+            if e.watcher != by || e.owns { return .No }
+            if !e.active {
+                if d.fault is .CancelLies && !e.cancelled {
+                    w.edges[edge].cancelled = true
+                    return .Yes
+                }
+                return .No
+            }
+            w.edges[edge].active = false
+            w.edges[edge].cancelled = true
+            .Yes
+        }
+        .Beget => {
+            if active(w) >= d.at_once { return .Refused }
+            let life = w.born
+            w.phases[life] = .Live
+            w.owner[life] = by
+            w.born += 1
+            let _ = place(mut w, by, life, true, false)
+            .Born { life }
+        }
+        .Kill { life } => {
+            if life == 0 || !(w.phases[life] is .Live) { return .No }
+            doom(mut w, life, .Killed)
+            .Yes
+        }
+        .Read => {
+            if w.mail[by].is_empty() { return .Nothing }
+            let edge = w.mail[by].at(0)
+            w.mail[by] = w.mail[by].rest()
+            w.edges[edge].read += 1
+            .Down { edge, how: w.how[w.edges[edge].target], late: w.edges[edge].late }
+        }
+    }
+}
+
+/// The newest active edge on which `life` is the watcher, or else the target.
+priv fn edge_of(w: World, life: u8, watching: bool) -> u8 {
+    let found = NONE
+    for i in 0..EDGES {
+        let e = w.edges[i]
+        if e.active && (if watching { e.watcher } else { e.target }) == life { found = i.to_u8() }
+    }
+    found
+}
+
+/// The next small step of reclaiming the life that ended first.
+pub fn reap(d: Design, mut w: World) {
+    let life = w.dying.at(0)
+    let edge = edge_of(w, life, true)
+    if edge != NONE && !(d.fault is .ForgetWatching) {
+        let e = w.edges[edge]
+        w.edges[edge].active = false
+        let again = d.fault is .EndTwice && w.phases[e.target] is .Exiting && e.target != life
+        if e.owns && !(d.fault is .OrphansLive) && (w.phases[e.target] is .Live || again) { doom(mut w, e.target, .OwnerExited) }
+        return
+    }
+    edge = edge_of(w, life, false)
+    if edge != NONE {
+        let watcher = w.edges[edge].watcher
+        // The broken order leaves the edge for the next step, which finds it again.
+        if !(d.fault is .TellThenUnlink) || w.edges[edge].sent > 0 { w.edges[edge].active = false }
+        if w.phases[watcher] is .Live || d.fault is .TellTheEnding { tell(mut w, edge) }
+        return
+    }
+    if !(d.fault is .TellTheEnding) { w.mail[life] = models.Seq.none() }
+    w.phases[life] = .Dead
+    w.dying = w.dying.rest()
+}
+
+pub fn ops(d: Design, w: World, by: u8, mut out: Vec<Op>) {
+    if w.placed < d.edges {
+        for target in 0..w.born { out.push(.Watch { target }) }
+        if w.born < d.lives && by != 0 { out.push(.Beget) }
+    }
+    for edge in 0..w.placed { if !w.edges[edge].owns { out.push(.Unwatch { edge }) } }
+    for life in 0..w.born { out.push(.Kill { life }) }
+    out.push(.Read)
+}
+
+pub fn audit(d: Design, w: World, mut out: Vec<verify.FailureId>) {
+    for i in 0..LIVES {
+        let waiting = w.dying.count(i.to_u8())
+        let exiting = w.phases[i] is .Exiting
+        if waiting > 1 || waiting == 1 && !exiting { out.push(verify.FailureId.invariant("I10", .Custom("reclaimed twice"))) }
+        if waiting == 0 && exiting { out.push(verify.FailureId.invariant("I10", .Custom("never reclaimed"))) }
+        if w.phases[i] is .Dead && !w.mail[i].is_empty() { out.push(verify.FailureId.invariant("I2", .Custom("the dead have mail"))) }
+        if w.dying.is_empty() && w.phases[i] is .Live && w.owner[i] != NONE && !(w.phases[w.owner[i]] is .Live) {
+            out.push(verify.FailureId.invariant("I10", .Custom("owned actor outlives its owner")))
+        }
+    }
+    for i in 0..w.placed {
+        let e = w.edges[i]
+        let target = w.phases[e.target]
+        let watcher = w.phases[e.watcher]
+        if e.sent > 1 || e.read > 1 { out.push(verify.FailureId.invariant("I11", .Custom("fired twice"))) }
+        if e.sent > 0 && e.active { out.push(verify.FailureId.invariant("I11", .Custom("fired and still active"))) }
+        if e.sent > 0 && e.cancelled { out.push(verify.FailureId.invariant("I11", .Custom("cancelled and fired"))) }
+        if e.sent > 0 && target is .Live { out.push(verify.FailureId.invariant("I11", .Custom("fired for a live actor"))) }
+        if e.active && (target is .Dead || watcher is .Dead) { out.push(verify.FailureId.invariant("I10", .Custom("edge to the dead"))) }
+        if target is .Dead && watcher is .Live && !e.cancelled && e.sent == 0 { out.push(verify.FailureId.invariant("I11", .Custom("never fired"))) }
+        // Sent, and neither waiting nor read: lost.
+        if watcher is .Live && e.sent != e.read + w.mail[e.watcher].count(i) { out.push(verify.FailureId.invariant("I11", .Custom("event lost or doubled"))) }
+    }
+}
+
+// ---- one step per operation
+
+@derive(Copy, Eq)
+pub enum Step { Do { by: u8, op: Op }, Stop { by: u8 }, Reap }
+
+@derive(Copy)
+pub struct Fine { pub d: Design, pub lax: bool = false }
+
+impl verify.Model<World, Step> for Fine {
+    fn init(m: Self, mut out: Vec<World>) { out.push(dawn(m.d)) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Step>) {
+        if !s.dying.is_empty() { out.push(.Reap) }
+        if !s.dying.is_empty() && !m.d.interleaved { return }
+        let some: Vec<Op> = []
+        for by in 0..s.born {
+            if !(s.phases[by] is .Live) { continue }
+            some.clear()
+            ops(m.d, s, by, mut some)
+            for op in some { out.push(.Do { by, op }) }
+            if by != 0 { out.push(.Stop { by }) }
+        }
+    }
+
+    fn step(m: Self, s: World, a: Step) -> Option<World> {
+        let w = s
+        match a {
+            .Do { by, op } => { let _ = perform(m.d, mut w, by, op) }
+            .Stop { by } => doom(mut w, by, .Normal)
+            .Reap => reap(m.d, mut w)
+        }
+        .Some(w)
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) { if !m.lax { audit(m.d, s, mut broken) } }
+}
+
+impl verify.Named<Step> for Fine {
+    fn action_name(m: Self, a: Step) -> str {
+        match a {
+            .Do { by, op } => "$by: ${op.words()}"
+            .Stop { by } => "$by: stop"
+            .Reap => "reap"
+        }
+    }
+}
+
+pub fn Op.words(op: Op) -> str {
+    match op {
+        .Watch { target } => "watch $target"
+        .Unwatch { edge } => "unwatch #$edge"
+        .Beget => "spawn owned"
+        .Kill { life } => "kill $life"
+        .Read => "read"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Fact { Ending { life: u8 }, Gone { life: u8 } }
+
+@derive(Copy, Eq)
+pub enum Law { Machine }
+
+impl verify.Temporal<World, Step, Fact, Law> for Fine {
+    fn holds(m: Self, p: Fact, s: World) -> bool {
+        match p {
+            .Ending { life } => s.phases[life] is .Exiting
+            .Gone { life } => s.phases[life] is .Dead
+        }
+    }
+    fn law(m: Self, a: Step) -> Option<Law> { if a is .Reap { .Some(.Machine) } else { .None } }
+    fn properties(m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for life in 1..m.d.lives { props.push(.LeadsTo { trigger: .Ending { life }, response: .Gone { life } }) }
+        fair.push(.Weak { law: .Machine })
+    }
+}
+
+// ---- one step per turn
+
+/// Up to two operations of one actor in one turn, and whether it then ends itself. The host does one at
+/// a time and has no turns.
+@derive(Copy, Eq, Hash)
+pub struct Act { pub by: u8, pub n: u8, pub ops: [Op; 2], pub told: [Told; 2], pub stops: bool }
+
+pub fn turned(d: Design, w: World, by: u8, n: u8, ops: [Op; 2], stops: bool) -> (World, [Told; 2]) {
+    let after = w
+    let told: [Told; 2] = [.Nothing, .Nothing]
+    for i in 0..n { told[i] = if after.phases[by] is .Live { perform(d, mut after, by, ops[i]) } else { .Stopped } }
+    if stops && after.phases[by] is .Live { doom(mut after, by, .Normal) }
+    while !after.dying.is_empty() { reap(d, mut after) }
+    (after, told)
+}
+
+@derive(Copy)
+pub struct Turns { pub d: Design, pub lax: bool = false }
+
+impl verify.Model<World, Act> for Turns {
+    fn init(m: Self, mut out: Vec<World>) { out.push(dawn(m.d)) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let some: Vec<Op> = []
+        let more: Vec<Op> = []
+        for by in 0..s.born {
+            if !(s.phases[by] is .Live) { continue }
+            some.clear()
+            ops(m.d, s, by, mut some)
+            for a in some {
+                let one: [Op; 2] = [a, .Read]
+                out.push(Act { by, n: 1, ops: one, told: turned(m.d, s, by, 1, one, false).1, stops: false })
+                if by == 0 { continue }
+                out.push(Act { by, n: 1, ops: one, told: turned(m.d, s, by, 1, one, true).1, stops: true })
+                // The second one may use the monitor the first one placed.
+                let between = s
+                let _ = perform(m.d, mut between, by, a)
+                more.clear()
+                ops(m.d, between, by, mut more)
+                for b in more {
+                    // An actor born in this turn has no address the plan could name.
+                    if b is .Kill { life } && life >= s.born { continue }
+                    if b is .Watch { target } && target >= s.born { continue }
+                    let two: [Op; 2] = [a, b]
+                    out.push(Act { by, n: 2, ops: two, told: turned(m.d, s, by, 2, two, false).1, stops: false })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> { .Some(turned(m.d, s, a.by, a.n, a.ops, a.stops).0) }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) { if !m.lax { audit(m.d, s, mut broken) } }
+}
+
+impl verify.Named<Act> for Turns {
+    fn action_name(m: Self, a: Act) -> str {
+        let out: str = "${a.by}:"
+        for i in 0..a.n { out.push(" ${a.ops[i].words()} (${a.told[i]})") }
+        if a.stops { out.push(" stop") }
+        out
+    }
+}

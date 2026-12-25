@@ -1,0 +1,35 @@
+/// Reading what `verify` found.
+namespace models
+
+/// A verdict on one line, with the shortest counterexample if there is one.
+pub fn told<M: verify.Named<A>, A>(m: M, p: verify.Proof<A>) -> str {
+    match p {
+        .Proved { stats: .Graph { states, edges, depth, sccs, .. } } => "proved: $states states, $edges edges, depth $depth, $sccs cycles"
+        .Violated { id, witness, .. } => match witness {
+            .Trace { steps, .. } => "${id.text()}: ${path(m, steps)}"
+            .Lasso { stem, cycle, .. } => "${id.text()}: ${path(m, stem)}, then for ever: ${path(m, cycle)}"
+            .Edge { steps, .. } => "${id.text()}: ${path(m, steps)}"
+            .Tape { .. } => "${id.text()}"
+        }
+        .Bounded { states, edges, .. } => "stopped after $states states, $edges edges"
+        .Unknown { detail, .. } => "undecided: $detail"
+        _ => "neither proved nor refuted"
+    }
+}
+
+priv fn path<M: verify.Named<A>, A>(m: M, steps: Vec<A>) -> str {
+    let names: Vec<str> = []
+    for a in steps { names.push(verify.Named.action_name(m, a)) }
+    std.text.join(names, "; ")
+}
+
+/// Passes if `p` proved exactly `states` states and `edges` edges. The counts are in the test so that a
+/// model that quietly loses behaviour does not go on passing.
+pub fn check_proved<A>(what: str, p: verify.Proof<A>, states: u64, edges: u64) needs { std.test.Asserts } {
+    match p {
+        .Proved { stats: .Graph { states: s, edges: e, .. } } => if s != states || e != edges {
+            std.test.fail_msg("$what: proved, but with $s states and $e edges instead of $states and $edges")
+        } else { assert true }
+        _ => p.assert_proved()
+    }
+}

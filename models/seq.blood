@@ -1,0 +1,71 @@
+/// A short list in one word, so that model states stay small, `Copy` and cheap to hash.
+namespace models
+
+/// Up to eight items, each 0 to 14, oldest first.
+@derive(Copy, Eq, Hash)
+pub struct Seq { priv bits: u32 }
+
+pub fn Seq.none() -> Seq { Seq { bits: 0 } }
+
+pub fn Seq.is_empty(s: Seq) -> bool { s.bits == 0 }
+
+pub fn Seq.len(s: Seq) -> u8 {
+    let n: u8 = 0
+    let rest = s.bits
+    while rest != 0 {
+        n += 1
+        rest = rest >> 4
+    }
+    n
+}
+
+pub fn Seq.at(s: Seq, i: u8) -> u8 { ((s.bits >> (4 * i.to_u32())) & 15).to_u8() - 1 }
+
+pub fn Seq.push(s: Seq, x: u8) -> Seq {
+    assert s.len() < 8 && x < 15
+    Seq { bits: s.bits | (x.to_u32() + 1) << (4 * s.len().to_u32()) }
+}
+
+pub fn Seq.push_front(s: Seq, x: u8) -> Seq {
+    assert s.len() < 8 && x < 15
+    Seq { bits: s.bits << 4 | x.to_u32() + 1 }
+}
+
+/// Everything after the first item.
+pub fn Seq.rest(s: Seq) -> Seq { Seq { bits: s.bits >> 4 } }
+
+pub fn Seq.count(s: Seq, x: u8) -> u8 {
+    let n: u8 = 0
+    for i in 0..s.len() { if s.at(i) == x { n += 1 } }
+    n
+}
+
+pub fn Seq.has(s: Seq, x: u8) -> bool { s.count(x) > 0 }
+
+/// Without the first `x` in it.
+pub fn Seq.without(s: Seq, x: u8) -> Seq {
+    let out = Seq.none()
+    let gone = false
+    for i in 0..s.len() {
+        if s.at(i) == x && !gone { gone = true } else { out = out.push(s.at(i)) }
+    }
+    out
+}
+
+/// This list, then the other.
+pub fn Seq.then(s: Seq, more: Seq) -> Seq {
+    let out = s
+    for i in 0..more.len() { out = out.push(more.at(i)) }
+    out
+}
+
+impl std.Show for Seq {
+    fn show(s: Self, mut out: str) {
+        out.push("[")
+        for i in 0..s.len() {
+            if i > 0 { out.push(" ") }
+            std.text.push_u64(mut out, s.at(i).to_u64())
+        }
+        out.push("]")
+    }
+}

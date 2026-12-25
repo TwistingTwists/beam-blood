@@ -1,0 +1,126 @@
+/// What the model of restart intensity shows, what the real supervisor does about it, and that both
+/// checks can fail.
+namespace models.intensity
+
+/// The real supervisor. The list it keeps is private, so [[World]]'s lists follow the model's rule, and
+/// what is compared is every decision, the number of restarts and who is alive.
+pub struct Real { priv d: Design, priv ward: models.ward.Ward, priv w: World, priv restarts: u64 }
+
+priv fn opened(d: Design) -> Real { Real { d, ward: models.ward.Ward.new(d.max.to_u32(), d.window.to_u64()), w: dawn(), restarts: 0 } }
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut sut: Self) { sut = opened(sut.d) }
+
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        if a is .Fail { restarted } {
+            let lived = sut.ward.fall()
+            if lived { sut.restarts += 1 }
+            let counted: Option<u64> = if lived { .Some(sut.restarts) } else { .None }
+            if sut.ward.restarts() != counted || sut.ward.rt.live() != (if lived { 3 } else { 0 }) || sut.ward.rt.audit().len() != 0 { sut.w.sound = false }
+            if lived != restarted { fail verify.Refused {} }
+        } else {
+            sut.ward.rt.advance_clock(sut.w.now.to_u64() + 1)
+        }
+        if act(sut.d, sut.w, a is .Fail { .. }) is .Some(r) { sut.w = r.0 }
+    }
+
+    fn observe(sut: Self) -> World { sut.w }
+}
+
+priv fn walk(d: Design) -> verify.Proof<Act> { verify.spec<Clock, World, Act>(Clock { d }).try_explore(.{ name: "intensity" }).verdict }
+
+priv fn conform(d: Design) -> verify.Proof<Act> {
+    let sp = verify.spec<Clock, World, Act>(Clock { d, lax: true })
+    let found = sp.try_explore(.{ name: "intensity" })
+    let sut = opened(Design { rule: .Shipped, ..d })
+    sp.try_conform(found.space, mut sut, .{ name: "intensity" })
+}
+
+/// Every limit from 0 to 3 with every window from 0 to 4.
+priv fn grid() -> Vec<Design> {
+    let out: Vec<Design> = []
+    for max in 0..4u8 { for window in 0..5u8 { out.push(Design { max, window }) } }
+    out
+}
+
+/// Passes if all are proofs, with `states` states and `edges` edges in total.
+priv fn check_total(proofs: Vec<verify.Proof<Act>>, states: u64, edges: u64) needs { std.test.Asserts } {
+    let seen: u64 = 0
+    let taken: u64 = 0
+    for p in proofs {
+        match p {
+            .Proved { stats: .Graph { states: s, edges: e, .. } } => {
+                seen += s
+                taken += e
+            }
+            _ => p.assert_proved()
+        }
+    }
+    if seen != states || taken != edges { std.test.fail_msg("proved, but with $seen states and $taken edges") }
+}
+
+priv fn gate(rule: Rule, why: str) -> verify.BreakVerdict {
+    verify.breaks("$rule", walk(Design { max: 1, window: 2, rule }), op: .Some("I12"), kind: .Some(.Custom(why.clone())))
+}
+
+test "I12 no window holds more than max restarts, and OTP decides the same" {
+    let proofs: Vec<verify.Proof<Act>> = []
+    for d in grid() { proofs.push(walk(d)) }
+    check_total(proofs, 2027482, 2027462)
+}
+
+test "I12 OTP's shortcut for few restarts changes no decision" {
+    let proofs: Vec<verify.Proof<Act>> = []
+    for d in grid() { for dirty in 1..3u8 { proofs.push(walk(Design { dirty, ..d })) } }
+    check_total(proofs, 4054964, 4054924)
+}
+
+test "the intensity model catches broken rules" {
+    verify.assert_all_break([
+        gate(.Old, "too many restarts in a window"),
+        gate(.OneMore, "too many restarts in a window"),
+        gate(.Shorter, "too many restarts in a window"),
+        gate(.KeepAll, "gave up too soon"),
+    ])
+}
+
+test "I12 the real supervisor decides as the model says" {
+    let proofs: Vec<verify.Proof<Act>> = []
+    for d in grid() { proofs.push(conform(Design { end: 6, ..d })) }
+    check_total(proofs, 42096, 42076)
+}
+
+test "the comparison with the supervisor catches a rule that is wrong" {
+    let caught: Vec<verify.BreakVerdict> = []
+    for rule in [Rule.Old, .OneMore, .Shorter, .KeepAll] { caught.push(verify.breaks("$rule", conform(Design { max: 1, window: 2, rule }), .{})) }
+    verify.assert_all_break(caught)
+}
+
+/// The place in `times` of the first failure the supervisor does not survive, from 1, or 0.
+priv fn outcome(max: u32, window: u64, times: [u64; 5]) -> u64 {
+    let ward = models.ward.Ward.new(max, window)
+    for i in 0..5u64 {
+        ward.rt.advance_clock(times[i])
+        if !ward.fall() { return i + 1 }
+    }
+    0
+}
+
+/// `otp_intensity.escript` runs the text of OTP's own `add_restart` over the same sequences and prints
+/// the same three numbers.
+test "I12 the real supervisor and OTP's own code agree on every short sequence" {
+    let cases: u64 = 0
+    let gave_up: u64 = 0
+    let digest: u64 = 0
+    for max in 0..4u32 { for window in 1..5u64 {
+        for a in 0..8u64 { for b in a..8 { for c in b..8 { for d in c..8 { for e in d..8 {
+            let o = outcome(max, window, [a, b, c, d, e])
+            cases += 1
+            if o > 0 { gave_up += 1 }
+            digest = (digest * 31 + o) % 1_000_000_007
+        } } } } }
+    } }
+    std.test.assert_eq("sequences", cases, 12672)
+    std.test.assert_eq("gave up", gave_up, 11024)
+    std.test.assert_eq("digest", digest, 339212866)
+}

@@ -1,0 +1,62 @@
+/// A real runtime running [[Stage]], and what every conformance driver needs from it.
+namespace models.stage
+
+/// Blood has no type aliases, so the runtime gets a struct around it.
+pub struct House {
+    pub rt: actor.Runtime<Stage, Body, Slip, u32>,
+    /// Trace entries already looked at.
+    priv seen: u64,
+}
+
+pub fn House.new(config: actor.Config) -> House {
+    House { rt: actor.Runtime.new<Stage, Body, Slip, u32>(Stage {}, config), seen: 0 }
+}
+
+/// The trace entries written since the last call.
+pub fn House.news(mut h: House) -> Vec<actor.TraceEntry> {
+    let out: Vec<actor.TraceEntry> = []
+    let all = h.rt.trace().entries()
+    for i in h.seen..all.len() { out.push(all[i]) }
+    h.seen = all.len()
+    out
+}
+
+/// Gives exactly one turn, to whoever is next, and tells whether that was `who`.
+pub fn House.turn(mut h: House, who: u64, move ops: Vec<Op>, end: End) -> bool {
+    h.rt.engine.plan(who, move ops, end)
+    let _ = h.rt.run(1)
+    h.rt.engine.played && h.rt.engine.ran.len() == 1
+}
+
+/// Gives turns until `who` has had its own. Everyone else yields.
+pub fn House.reach(mut h: House, who: u64, move ops: Vec<Op>, end: End) -> bool {
+    h.rt.engine.plan(who, move ops, end)
+    for _ in 0..64u64 {
+        if h.rt.engine.played { return true }
+        let _ = h.rt.run(1)
+    }
+    h.rt.engine.played
+}
+
+/// Which runs were audited already.
+///
+/// A conformance check starts every edge from a fresh runtime and repeats the whole way to it, so it walks
+/// each prefix thousands of times. The runtime has no input but its calls, so the same calls lead to the
+/// same state, and each distinct sequence of calls needs one audit. The key is the calls and not the
+/// trace, because a refused call leaves no trace.
+pub struct Audited { priv trail: u64, priv seen: Map<u64, bool> }
+
+pub fn Audited.new() -> Audited { Audited { trail: 0, seen: Map.new() } }
+
+/// Back to a fresh runtime.
+pub fn Audited.restart(mut a: Audited) { a.trail = 0 }
+
+/// Notes one more call, given by its hash. True if this sequence of calls is new.
+@overflow(wrap)
+pub fn Audited.step(mut a: Audited, call: u64) -> bool {
+    let x = (a.trail ^ call) * 0xff51_afd7_ed55_8ccd
+    a.trail = (x ^ (x >> 32)) + 1
+    if a.seen.contains(a.trail) { return false }
+    a.seen.insert(a.trail, true)
+    true
+}

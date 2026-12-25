@@ -1,0 +1,394 @@
+/// What the runtime should do, written the slow and obvious way.
+///
+/// Plain lists that are searched from end to end: no slots, generations, free lists or links. It gives
+/// actors names, 0 for the host and then in the order of their birth, and never reuses one. It writes the
+/// trace it expects, so the order of everything is compared and not only the result.
+namespace models.oracle
+
+/// Two names that never belong to anybody.
+pub const NOBODY: u64 = 1_000_000
+
+/// A way for the oracle to be wrong, to show that the comparison notices.
+@derive(Copy, Eq, Show)
+pub enum Twist {
+    None, WokenFirst, KeepsMail, NoLateDown, OneStepMore, OrphansLive, RoomForOneMore, OldestToldFirst,
+    /// These two leave the oracle right. The test gives one of its other runtimes a reduction too many.
+    UnequalTwin, UnequalJoin,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Start, Listen, Work { n: u64 } }
+
+pub enum Mail {
+    Note { id: u64, acts: Vec<models.crew.Act>, then: models.crew.Then },
+    Down { who: u64, nth: u64, how: models.crew.How },
+}
+
+pub struct Life {
+    /// Can be sent to.
+    pub alive: bool,
+    /// Its end is complete and its place is free.
+    pub gone: bool,
+    priv phase: Phase,
+    priv mail: Vec<Mail>,
+    pub kept: Vec<u64>,
+    pub saw: Vec<models.crew.Saw>,
+    /// The edges it placed with a monitor, in order.
+    priv placed: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Edge { watcher: u64, target: u64, nth: u64, on: bool }
+
+@derive(Copy)
+priv struct Death { who: u64, how: models.crew.How }
+
+/// One entry of the expected trace. `other` is a name or a number, as in `actor.TraceEntry`.
+@derive(Copy, Eq, Show)
+pub struct Line { pub op: actor.Op, pub who: u64, pub other: u64 }
+
+/// How often each rare case came up. The tests insist that every one did.
+@derive(Copy, Show)
+pub struct Rare {
+    pub no_actor: u64 = 0, pub full: u64 = 0, pub no_messages: u64 = 0, pub no_place: u64 = 0, pub no_edge: u64 = 0, pub no_monitor: u64 = 0,
+    pub late: u64 = 0, pub orphans: u64 = 0, pub suicide: u64 = 0, pub overspent: u64 = 0, pub lost_mail: u64 = 0, pub cancelled: u64 = 0,
+}
+
+pub struct Oracle {
+    priv config: actor.Config,
+    priv twist: Twist,
+    pub lives: Vec<Life>,
+    /// Who runs next, in order.
+    pub queue: Vec<u64>,
+    priv edges: Vec<Edge>,
+    priv deaths: Vec<Death>,
+    pub lines: Vec<Line>,
+    pub made: Vec<bool>,
+    pub disposed: Vec<u8>,
+    pub counters: actor.Counters,
+    pub rare: Rare,
+    priv left: u32,
+    priv over: u32,
+}
+
+priv fn newborn(phase: Phase) -> Life { Life { alive: true, gone: false, phase, mail: [], kept: [], saw: [], placed: [] } }
+
+pub fn Oracle.new(config: actor.Config, twist: Twist, payloads: u64) -> Oracle {
+    Oracle { config, twist, lives: [newborn(.Listen)], queue: [], edges: [], deaths: [], lines: [], made: Vec.filled<bool>(payloads, false),
+        disposed: Vec.filled<u8>(payloads, 0), counters: actor.Counters {}, rare: Rare {}, left: 0, over: 0 }
+}
+
+pub fn Oracle.alive(o: Oracle, who: u64) -> bool { who < o.lives.len() && o.lives[who].alive }
+
+/// Actors whose place is taken, the host not counted.
+pub fn Oracle.live(o: Oracle) -> u64 {
+    let n: u64 = 0
+    for i in 1..o.lives.len() { if !o.lives[i].gone { n += 1 } }
+    n
+}
+
+priv fn messages_of(l: Life) -> u64 {
+    let n: u64 = 0
+    for m in l.mail { if m is .Note { .. } { n += 1 } }
+    n
+}
+
+pub fn Oracle.queued(o: Oracle) -> u64 {
+    let n: u64 = 0
+    for l in o.lives { n += messages_of(l) }
+    n
+}
+
+pub fn Oracle.active(o: Oracle) -> u64 {
+    let n: u64 = 0
+    for e in o.edges { if e.on { n += 1 } }
+    n
+}
+
+priv fn write(mut o: Oracle, op: actor.Op, who: u64, other: u64) { o.lines.push(Line { op, who, other }) }
+
+priv fn dispose(mut o: Oracle, id: u64) { o.disposed[id] += 1 }
+
+/// Puts one event in a mailbox. Whoever waits for one gets in the queue.
+priv fn put(mut o: Oracle, by: u64, to: u64, move m: Mail) {
+    o.lives[to].mail.push(move m)
+    if to == 0 || to == by || !o.lives[to].alive { return }
+    for w in o.queue { if w == to { return } }
+    write(mut o, .Wake, to, 0)
+    if !(o.twist is .WokenFirst) { o.queue.push(to)
+        return }
+    let queue: Vec<u64> = [to]
+    for w in o.queue { queue.push(w) }
+    o.queue = move queue
+}
+
+/// The host is told of a refusal as the actors are: true if the message went in.
+pub fn Oracle.send(mut o: Oracle, by: u64, to: u64, id: u64, acts: Vec<models.crew.Act>, then: models.crew.Then) -> bool {
+    let room = o.config.mailbox_capacity.to_u64() + (if o.twist is .RoomForOneMore { 1 } else { 0 })
+    let refused = true
+    if !o.alive(to) { o.rare.no_actor += 1 } else if messages_of(o.lives[to]) >= room { o.rare.full += 1 } else if o.queued() >= o.config.max_messages.to_u64() { o.rare.no_messages += 1 } else { refused = false }
+    if refused {
+        write(mut o, .Refuse, to, by)
+        o.counters.refused += 1
+        return false
+    }
+    write(mut o, .Send, to, by)
+    o.counters.sent += 1
+    put(mut o, by, to, .Note { id, acts: acts.clone(), then })
+    true
+}
+
+pub fn Oracle.post(mut o: Oracle, by: u64, to: u64, id: u64, acts: Vec<models.crew.Act>, then: models.crew.Then) -> bool {
+    if o.send(by, to, id, acts, then) { return true }
+    dispose(mut o, id)
+    false
+}
+
+pub fn Oracle.spawn(mut o: Oracle, by: u64, owned: bool) -> bool {
+    if o.live() >= o.config.max_actors.to_u64() {
+        o.rare.no_place += 1
+        return false
+    }
+    if owned && o.active() >= o.config.max_monitors.to_u64() {
+        o.rare.no_edge += 1
+        return false
+    }
+    let who = o.lives.len()
+    o.lives.push(newborn(.Start))
+    if owned { o.edges.push(Edge { watcher: by, target: who, nth: models.crew.OWNED, on: true }) }
+    write(mut o, .Spawn, who, by)
+    o.counters.spawned += 1
+    o.queue.push(who)
+    true
+}
+
+pub fn Oracle.watch(mut o: Oracle, by: u64, who: u64) -> bool {
+    if o.active() >= o.config.max_monitors.to_u64() {
+        o.rare.no_monitor += 1
+        return false
+    }
+    let nth = o.lives[by].placed.len()
+    o.lives[by].placed.push(o.edges.len())
+    let alive = o.alive(who)
+    o.edges.push(Edge { watcher: by, target: who, nth, on: alive })
+    write(mut o, .Monitor, who, by)
+    if !alive && !(o.twist is .NoLateDown) {
+        o.rare.late += 1
+        tell(mut o, by, by, who, nth, .NoActor)
+    }
+    true
+}
+
+priv fn tell(mut o: Oracle, by: u64, to: u64, who: u64, nth: u64, how: models.crew.How) {
+    write(mut o, .Down, who, to)
+    o.counters.downs += 1
+    put(mut o, by, to, .Down { who, nth, how })
+}
+
+pub fn Oracle.unwatch(mut o: Oracle, by: u64, nth: u64) -> bool {
+    if nth >= o.lives[by].placed.len() { return false }
+    let at = o.lives[by].placed[nth]
+    if !o.edges[at].on { return false }
+    o.edges[at].on = false
+    o.rare.cancelled += 1
+    write(mut o, .Demonitor, o.edges[at].target, by)
+    true
+}
+
+priv fn doom(mut o: Oracle, who: u64, how: models.crew.How) {
+    o.lives[who].alive = false
+    let left: Vec<u64> = []
+    for w in o.queue { if w != who { left.push(w) } }
+    o.queue = move left
+    o.deaths.push(Death { who, how })
+}
+
+pub fn Oracle.kill(mut o: Oracle, by: u64, who: u64) -> bool {
+    if who == 0 || !o.alive(who) { return false }
+    if who == by { o.rare.suicide += 1 }
+    doom(mut o, who, .Killed)
+    true
+}
+
+priv fn code(how: models.crew.How) -> u64 {
+    match how {
+        .Normal => 0
+        .Raised { .. } => 1
+        .Killed => 4
+        .OwnerExited => 5
+        .NoActor => 6
+        .Other => 7
+    }
+}
+
+/// Completes every ending, the ones it causes included. Newest edges go first.
+pub fn Oracle.settle(mut o: Oracle) {
+    let k: u64 = 0
+    while k < o.deaths.len() {
+        let d = o.deaths[k]
+        k += 1
+        write(mut o, .Exit, d.who, code(d.how))
+        o.counters.exited += 1
+        let n = o.edges.len()
+        for i in 0..n {
+            let e = o.edges[n - 1 - i]
+            if !e.on || e.watcher != d.who { continue }
+            o.edges[n - 1 - i].on = false
+            if e.nth == models.crew.OWNED && o.lives[e.target].alive && !(o.twist is .OrphansLive) {
+                o.rare.orphans += 1
+                doom(mut o, e.target, .OwnerExited)
+            }
+        }
+        for i in 0..n {
+            let at = if o.twist is .OldestToldFirst { i } else { n - 1 - i }
+            let e = o.edges[at]
+            if !e.on || e.target != d.who { continue }
+            o.edges[at].on = false
+            if o.lives[e.watcher].alive { tell(mut o, 0, e.watcher, d.who, e.nth, d.how) }
+        }
+        let lost: Vec<u64> = []
+        for m in o.lives[d.who].mail { if m is .Note { id, .. } { lost.push(id) } }
+        o.lives[d.who].mail = []
+        for id in lost {
+            o.rare.lost_mail += 1
+            o.counters.reclaimed += 1
+            if !(o.twist is .KeepsMail) { dispose(mut o, id) }
+        }
+        let kept = o.lives[d.who].kept.clone()
+        for id in kept { dispose(mut o, id) }
+        o.lives[d.who].kept = []
+        o.lives[d.who].gone = true
+    }
+    o.deaths = []
+}
+
+/// Takes the oldest event of `who`, if any.
+pub fn Oracle.take(mut o: Oracle, who: u64) -> Option<Mail> {
+    match move try o.lives[who].mail.remove(0) {
+        .Ok(m) => {
+            write(mut o, .Receive, who, if m is .Note { .. } { 0 } else { 1 })
+            if m is .Note { .. } { o.counters.delivered += 1 }
+            .Some(move m)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// What `Runtime.run` should do. True if everybody is suspended afterwards.
+pub fn Oracle.run(mut o: Oracle, reductions: u64) -> bool {
+    let left = reductions
+    while left > 0 && o.queue.len() > 0 {
+        let used = turn(mut o)
+        left = if used >= left { 0 } else { left - used }
+    }
+    o.queue.len() == 0
+}
+
+@derive(Copy)
+priv enum Ended { Budget, Waiting, Stopped, Raised { reason: u32 } }
+
+priv fn turn(mut o: Oracle) -> u64 {
+    let who = o.queue.remove(0) catch { NotFound {} => 0 }
+    let budget = o.config.budget + (if o.twist is .OneStepMore { 1 } else { 0 })
+    o.left = budget
+    o.over = 0
+    write(mut o, .Schedule, who, 0)
+    let ended = work(mut o, who)
+    let used = (budget - o.left).to_u64() + o.over.to_u64()
+    if o.over > 0 { o.rare.overspent += 1 }
+    o.counters.turns += 1
+    o.counters.reductions += used
+    if o.lives[who].alive {
+        match ended {
+            .Stopped => doom(mut o, who, .Normal)
+            .Raised { reason } => doom(mut o, who, .Raised { reason })
+            .Budget | .Waiting => {
+                let listens = o.lives[who].phase is .Listen
+                if listens && o.lives[who].mail.len() == 0 { write(mut o, .Suspend, who, used) } else {
+                    write(mut o, .Yield, who, used)
+                    o.queue.push(who)
+                }
+            }
+        }
+    }
+    o.settle()
+    used
+}
+
+priv fn work(mut o: Oracle, who: u64) -> Ended {
+    while o.left > 0 && o.lives[who].alive {
+        match o.lives[who].phase {
+            .Start => {
+                o.left -= 1
+                o.lives[who].phase = .Listen
+            }
+            .Work { n } => {
+                o.left -= 1
+                o.lives[who].phase = if n > 1 { .Work { n: n - 1 } } else { .Listen }
+            }
+            .Listen => match move o.take(who) {
+                // Looking into an empty mailbox costs nothing.
+                .None => return .Waiting
+                .Some(.Down { who: ended, nth, how }) => {
+                    o.left -= 1
+                    o.lives[who].saw.push(.Down { who: ended, nth, how })
+                }
+                .Some(.Note { id, acts, then }) => {
+                    o.left -= 1
+                    o.lives[who].saw.push(.Got { id })
+                    o.lives[who].kept.push(id)
+                    for act in acts {
+                        let ok = perform(mut o, who, act)
+                        o.lives[who].saw.push(.Did { ok })
+                    }
+                    match then {
+                        .Listen => {}
+                        .Work { n } => if n > 0 { o.lives[who].phase = .Work { n } }
+                        .Stop => return .Stopped
+                        .Raise { reason } => return .Raised { reason }
+                    }
+                }
+            }
+        }
+    }
+    .Budget
+}
+
+priv fn perform(mut o: Oracle, who: u64, act: models.crew.Act) -> bool {
+    match act {
+        .Send { to, id, then } => {
+            o.made[id] = true
+            let ok = o.send(who, to, id, [], then)
+            if !ok { o.lives[who].kept.push(id) }
+            ok
+        }
+        .Post { to, id, then } => {
+            o.made[id] = true
+            o.post(who, to, id, [], then)
+        }
+        .PassOn { to } => {
+            if o.lives[who].kept.len() == 0 { return false }
+            let id = o.lives[who].kept.remove(0) catch { NotFound {} => 0 }
+            let ok = o.send(who, to, id, [], .Listen)
+            if !ok { o.lives[who].kept.push(id) }
+            ok
+        }
+        .Drop => {
+            if o.lives[who].kept.len() == 0 { return false }
+            let id = o.lives[who].kept.remove(0) catch { NotFound {} => 0 }
+            dispose(mut o, id)
+            true
+        }
+        .Watch { who: target } => o.watch(who, target)
+        .Unwatch { nth } => o.unwatch(who, nth)
+        .Kill { who: target } => o.kill(who, target)
+        .Beget { owned } => o.spawn(who, owned)
+        .Cost { n } => {
+            if n <= o.left { o.left -= n } else {
+                o.over += n - o.left
+                o.left = 0
+            }
+            true
+        }
+    }
+}

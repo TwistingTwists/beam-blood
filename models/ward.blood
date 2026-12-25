@@ -1,0 +1,58 @@
+/// A real supervisor with two permanent children, in a real runtime.
+namespace models.ward
+
+/// Tells a child to fail.
+pub struct Fall {}
+
+impl actor.Message for Fall { fn reclaim(move m: Fall) {} }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Cause { NoStart, TooMany, Fell }
+
+pub struct Member { boss: bool, supervisor: actor.Supervisor<u64> }
+
+priv fn child(from: u64) -> actor.Machine<Member> { actor.Machine.new(Member { boss: false, supervisor: actor.Supervisor.new([], actor.Intensity {}) }) }
+
+priv fn Member.on(mut me: Member, move input: actor.Step<Fall, Cause>, mut cx: actor.Context<actor.Machine<Member>, Fall, Cause>) -> actor.Next fails { Cause } {
+    match move input {
+        .Start => if me.boss && (try actor.Supervisor.start(mut me.supervisor, mut cx, child)) is .Err(_) { fail .NoStart }
+        .Continue => {}
+        .Got(.Down { pid, exit, .. }) => if (try actor.Supervisor.on_down(mut me.supervisor, pid, exit, mut cx, child)) is .Err(_) { fail .TooMany }
+        .Got(.Message(_)) => fail .Fell
+    }
+    .Receive
+}
+
+impl actor.Behavior<Fall, Cause> for Member {
+    fn step(mut me: Self, move input: actor.Step<Fall, Cause>, mut cx: actor.Context<actor.Machine<Self>, Fall, Cause>) -> Result<actor.Next, Cause> { try Member.on(mut me, move input, mut cx) }
+    fn finish(move me: Self) {}
+}
+
+pub struct Ward {
+    pub rt: actor.Runtime<actor.Native<Member>, actor.Machine<Member>, Fall, Cause>,
+    pub boss: actor.Pid,
+    /// Failures so far. The children take turns failing, since the limit is on all of them together.
+    priv falls: u64,
+}
+
+pub fn Ward.new(max: u32, window: u64) -> Ward {
+    let rt = actor.Runtime.new<actor.Native<Member>, actor.Machine<Member>, Fall, Cause>(actor.Native<Member> {}, actor.Config {})
+    let specs: Vec<actor.ChildSpec<u64>> = [actor.ChildSpec { start: 0 }, actor.ChildSpec { start: 1 }]
+    let boss = rt.host()
+    if rt.spawn(actor.Machine.new(Member { boss: true, supervisor: actor.Supervisor.new(move specs, actor.Intensity { max, window }) })) is .Ok(pid) { boss = pid }
+    let _ = rt.run(1_000)
+    Ward { rt: move rt, boss, falls: 0 }
+}
+
+/// Lets a child fail and answers whether the supervisor lived on.
+pub fn Ward.fall(mut w: Ward) -> bool {
+    let i = w.falls % 2
+    w.falls += 1
+    let target: Option<actor.Pid> = if w.rt.peek(w.boss) is .Some(p) { p.state.supervisor.child(i) } else { .None }
+    if target is .Some(pid) { let _ = w.rt.post(pid, Fall {}) }
+    let _ = w.rt.run(1_000)
+    w.rt.is_alive(w.boss)
+}
+
+/// Restarts so far, or nothing once the supervisor is gone.
+pub fn Ward.restarts(w: Ward) -> Option<u64> { if w.rt.peek(w.boss) is .Some(p) { .Some(p.state.supervisor.restarts()) } else { .None } }
