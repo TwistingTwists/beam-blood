@@ -176,6 +176,212 @@ priv enum Op {
     /// `n` pairs in [[Vm.lists]]: a key, and where its value goes.
     MapGet { map: u32, at: u32, n: u32, miss: u32 },
     MapHas { map: u32, at: u32, n: u32, miss: u32 },
+
+    // What [[refine]] makes of the instructions above once a module is translated. Each does what the ones it was made from
+    // do, with the same operands. Only [[fast]] executes them.
+    //
+    // A letter for each operand says where it is known to be: X or Y for a register, C for a constant, I for a constant
+    // whose word fits in 32 bits and is no pointer. That word is then in the instruction itself, as `word`.
+
+    MoveXX { from: u32, to: u32 },
+    MoveXY { from: u32, to: u32 },
+    MoveYX { from: u32, to: u32 },
+    MoveCX { from: u32, to: u32 },
+    IsConsX { a: u32, miss: u32 },
+    IsNilX { a: u32, miss: u32 },
+    IsSameXI { a: u32, b: u32, miss: u32, word: u32 },
+    IsNotSameXI { a: u32, b: u32, miss: u32, word: u32 },
+    IsLessXX { a: u32, b: u32, miss: u32 },
+    IsLessXI { a: u32, b: u32, miss: u32, word: u32 },
+    IsLessIX { a: u32, b: u32, miss: u32, word: u32 },
+    IsAtLeastXX { a: u32, b: u32, miss: u32 },
+    IsAtLeastXI { a: u32, b: u32, miss: u32, word: u32 },
+    IsAtLeastIX { a: u32, b: u32, miss: u32, word: u32 },
+    AddXXX { a: u32, b: u32, to: u32, miss: u32 },
+    AddXIX { a: u32, b: u32, to: u32, miss: u32, word: u32 },
+    SubtractXXX { a: u32, b: u32, to: u32, miss: u32 },
+    SubtractXIX { a: u32, b: u32, to: u32, miss: u32, word: u32 },
+    PartsXXX { list: u32, head: u32, tail: u32 },
+    PartsXYX { list: u32, head: u32, tail: u32 },
+    PartsXXY { list: u32, head: u32, tail: u32 },
+    ConsXXX { head: u32, tail: u32, to: u32 },
+    ConsYXX { head: u32, tail: u32, to: u32 },
+
+    // Two instructions in one. The second is still in its place behind this one, for whoever jumps there.
+
+    /// `Move` from `a` to `b` and then `Move` from `c` to `d`.
+    Move2XXXX { a: u32, b: u32, c: u32, d: u32 },
+    Move2XYXY { a: u32, b: u32, c: u32, d: u32 },
+    Move2YXYX { a: u32, b: u32, c: u32, d: u32 },
+    /// `Allocate` and then `Move` from an X register into the new frame.
+    AllocateMoveXY { words: u32, from: u32, to: u32 },
+    /// `Deallocate` and then `Return`.
+    DeallocateReturn { words: u32 },
+    /// `Room` and then `Cons`.
+    RoomCons { live: u32, head: u32, tail: u32, to: u32 },
+    /// `Move` and then `Move`, wherever the operands are.
+    Move2 { a: u32, b: u32, c: u32, d: u32 },
+    /// `Move` and then what its name says.
+    MoveCall { from: u32, to: u32, target: u32, arity: u32 },
+    MoveCallLast { from: u32, to: u32, target: u32, arity: u32, words: u32 },
+    MoveCallOnly { from: u32, to: u32, target: u32, arity: u32 },
+    MoveReturn { from: u32, to: u32 },
+    /// `Parts` and then `Call`.
+    PartsCall { list: u32, head: u32, tail: u32, target: u32, arity: u32 },
+    /// `Allocate` and then `Parts`.
+    AllocateParts { words: u32, list: u32, head: u32, tail: u32 },
+    /// `IsCons` of an X register and then, if it is one, what the name says.
+    IsConsParts { a: u32, miss: u32, list: u32, head: u32, tail: u32 },
+    IsConsAllocate { a: u32, miss: u32, words: u32 },
+
+    // More than two in one. All but the first are still in their places.
+
+    /// `IsCons` of an X register, `Allocate` and `Parts`.
+    IsConsAllocateParts { a: u32, miss: u32, words: u32, list: u32, head: u32, tail: u32 },
+    /// `IsCons` of an X register, `Allocate` and `Move`.
+    IsConsAllocateMove { a: u32, miss: u32, words: u32, from: u32, to: u32 },
+    /// `Room`, `Cons`, `Deallocate` and `Return`.
+    RoomConsDeallocateReturn { live: u32, head: u32, tail: u32, to: u32, words: u32 },
+
+    // One operation each of [[Op.Whole]].
+
+    Multiply { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    Remainder { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    Quotient { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    BitAnd { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    BitOr { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    ShiftRight { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+}
+
+/// The word of a constant operand, if it fits in 32 bits and is no pointer: an atom, `[]`, or an integer from 0 to 2^28 - 1.
+priv fn immediate(constants: Vec<u64>, o: u32) -> Option<u32> {
+    if o & 3 != IN_CONSTANTS { return .None }
+    let w = constants[(o >> 2).to_u64()]
+    if w > 0xffff_ffff || is_pointer(w) { .None } else { .Some(w.to_u32()) }
+}
+
+/// As [[immediate]], for a small integer only.
+priv fn small_immediate(constants: Vec<u64>, o: u32) -> Option<u32> {
+    let w = immediate(constants, o)?
+    if w & 15 == TAG_SMALL.to_u32() { .Some(w) } else { .None }
+}
+
+/// Replaces the instructions from `start` on by refined ones where there is one. Every instruction keeps its place, so
+/// labels, lines and return addresses mean what they meant. Where several become one, the others also stay where they
+/// are, and the first does the work of all and goes on behind the last.
+priv fn refine(mut code: Vec<Op>, constants: Vec<u64>, start: u64) {
+    let n = code.len()
+    for i in start..n {
+        // Not refined yet, as the instructions are done in their order.
+        let next = if i + 1 < n { code[i + 1] } else { Op.Nothing }
+        let third = if i + 2 < n { code[i + 2] } else { Op.Nothing }
+        let fourth = if i + 3 < n { code[i + 3] } else { Op.Nothing }
+        code[i] = refined(code[i], next, third, fourth, constants)
+    }
+}
+
+priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>) -> Op {
+    match op {
+        .Move { from, to } => {
+            if next is .Move { from: c, to: d } {
+                if from & 3 == IN_X && to & 3 == IN_X && c & 3 == IN_X && d & 3 == IN_X { return .Move2XXXX { a: from, b: to, c, d } }
+                if from & 3 == IN_X && to & 3 == IN_Y && c & 3 == IN_X && d & 3 == IN_Y { return .Move2XYXY { a: from, b: to, c, d } }
+                if from & 3 == IN_Y && to & 3 == IN_X && c & 3 == IN_Y && d & 3 == IN_X { return .Move2YXYX { a: from, b: to, c, d } }
+                return .Move2 { a: from, b: to, c, d }
+            }
+            if next is .Call { to: target, arity } { return .MoveCall { from, to, target, arity } }
+            if next is .CallLast { to: target, arity, words } { return .MoveCallLast { from, to, target, arity, words } }
+            if next is .CallOnly { to: target, arity } { return .MoveCallOnly { from, to, target, arity } }
+            if next is .Return { return .MoveReturn { from, to } }
+            if from & 3 == IN_X && to & 3 == IN_X { return .MoveXX { from, to } }
+            if from & 3 == IN_X && to & 3 == IN_Y { return .MoveXY { from, to } }
+            if from & 3 == IN_Y && to & 3 == IN_X { return .MoveYX { from, to } }
+            if from & 3 == IN_CONSTANTS && to & 3 == IN_X { return .MoveCX { from, to } }
+            op
+        }
+        .IsCons { a, miss } => {
+            if a & 3 != IN_X { return op }
+            if next is .Allocate { words } {
+                if third is .Parts { list, head, tail } { return .IsConsAllocateParts { a, miss, words, list, head, tail } }
+                if third is .Move { from, to } { return .IsConsAllocateMove { a, miss, words, from, to } }
+                return .IsConsAllocate { a, miss, words }
+            }
+            if next is .Parts { list, head, tail } { return .IsConsParts { a, miss, list, head, tail } }
+            .IsConsX { a, miss }
+        }
+        .IsNil { a, miss } => if a & 3 == IN_X { .IsNilX { a, miss } } else { op }
+        .IsSame { a, b, miss } => {
+            if a & 3 == IN_X && immediate(constants, b) is .Some(word) { return .IsSameXI { a, b, miss, word } }
+            op
+        }
+        .IsNotSame { a, b, miss } => {
+            if a & 3 == IN_X && immediate(constants, b) is .Some(word) { return .IsNotSameXI { a, b, miss, word } }
+            op
+        }
+        .IsLess { a, b, miss } => {
+            if a & 3 == IN_X && b & 3 == IN_X { return .IsLessXX { a, b, miss } }
+            if a & 3 == IN_X && small_immediate(constants, b) is .Some(word) { return .IsLessXI { a, b, miss, word } }
+            if b & 3 == IN_X && small_immediate(constants, a) is .Some(word) { return .IsLessIX { a, b, miss, word } }
+            op
+        }
+        .IsAtLeast { a, b, miss } => {
+            if a & 3 == IN_X && b & 3 == IN_X { return .IsAtLeastXX { a, b, miss } }
+            if a & 3 == IN_X && small_immediate(constants, b) is .Some(word) { return .IsAtLeastXI { a, b, miss, word } }
+            if b & 3 == IN_X && small_immediate(constants, a) is .Some(word) { return .IsAtLeastIX { a, b, miss, word } }
+            op
+        }
+        .Add { a, b, to, miss } => {
+            if a & 3 == IN_X && to & 3 == IN_X {
+                if b & 3 == IN_X { return .AddXXX { a, b, to, miss } }
+                if small_immediate(constants, b) is .Some(word) { return .AddXIX { a, b, to, miss, word } }
+            }
+            op
+        }
+        .Subtract { a, b, to, miss } => {
+            if a & 3 == IN_X && to & 3 == IN_X {
+                if b & 3 == IN_X { return .SubtractXXX { a, b, to, miss } }
+                if small_immediate(constants, b) is .Some(word) { return .SubtractXIX { a, b, to, miss, word } }
+            }
+            op
+        }
+        .Parts { list, head, tail } => {
+            if next is .Call { to: target, arity } { return .PartsCall { list, head, tail, target, arity } }
+            if list & 3 == IN_X && head & 3 == IN_X && tail & 3 == IN_X { return .PartsXXX { list, head, tail } }
+            if list & 3 == IN_X && head & 3 == IN_Y && tail & 3 == IN_X { return .PartsXYX { list, head, tail } }
+            if list & 3 == IN_X && head & 3 == IN_X && tail & 3 == IN_Y { return .PartsXXY { list, head, tail } }
+            op
+        }
+        .Cons { head, tail, to } => {
+            if head & 3 == IN_X && tail & 3 == IN_X && to & 3 == IN_X { return .ConsXXX { head, tail, to } }
+            if head & 3 == IN_Y && tail & 3 == IN_X && to & 3 == IN_X { return .ConsYXX { head, tail, to } }
+            op
+        }
+        .Allocate { words } => {
+            if next is .Move { from, to } { if from & 3 == IN_X && to & 3 == IN_Y { return .AllocateMoveXY { words, from, to } } }
+            if next is .Parts { list, head, tail } { return .AllocateParts { words, list, head, tail } }
+            op
+        }
+        .Whole { what, native, a, b, to, miss } => {
+            match what {
+                .Multiply => .Multiply { native, a, b, to, miss }
+                .Rest => .Remainder { native, a, b, to, miss }
+                .Quotient => .Quotient { native, a, b, to, miss }
+                .And => .BitAnd { native, a, b, to, miss }
+                .Or => .BitOr { native, a, b, to, miss }
+                .Right => .ShiftRight { native, a, b, to, miss }
+                .Xor | .Left => op
+            }
+        }
+        .Deallocate { words } => if next is .Return { .DeallocateReturn { words } } else { op }
+        .Room { live } => {
+            if next is .Cons { head, tail, to } {
+                if third is .Deallocate { words } && fourth is .Return { return .RoomConsDeallocateReturn { live, head, tail, to, words } }
+                return .RoomCons { live, head, tail, to }
+            }
+            op
+        }
+        other => other
+    }
 }
 
 @derive(Copy, Eq)
@@ -363,6 +569,10 @@ pub struct World {
     /// Words a heap may grow to before the first collection. With 0 it is collected at every chance, to find what
     /// the collector is not told of.
     pub first_heap: u64,
+    /// How many words and reductions [[fast]] may use up before anybody counts them. With 0 everything is done one by one: no
+    /// instruction does the work of several, every call is paid on its own, and what a heap has is counted each time. No program may
+    /// be able to tell.
+    pub ahead: u64,
 }
 
 /// What belongs to one scheduler. Only the process that has its turn there reaches it.
@@ -559,7 +769,7 @@ pub fn Vm.new() -> Vm {
     let world = World {
         code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
         functions: [], places: [], files: [], exports: [], export_index: Map.new(), lambdas: [], modules: [], module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
-        natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096,
+        natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096, ahead: 0xffff_ffff,
     }
     let core = Core {
         atoms: Atoms.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),

@@ -54,6 +54,12 @@ priv fn arithmetic(mut h: Heap, op: Arithmetic, a: Term, b: Term) -> Result<Term
             .Multiply => if (try x.checked_mul(y)) is .Ok(n) { return .Ok(h.integer(n)) }
         }
     }
+    // Two floats need none of what follows for integers.
+    if h.is_float(a) && h.is_float(b) {
+        let p = h.float_value(a)
+        let q = h.float_value(b)
+        return finite(mut h, match op { .Add => p + q, .Subtract => p - q, .Multiply => p * q })
+    }
     let .Some(x) = h.number(a) else { return .Err(.Badarith) }
     let .Some(y) = h.number(b) else { return .Err(.Badarith) }
     if x is .Whole(m) && y is .Whole(n) {

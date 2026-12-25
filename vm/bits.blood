@@ -255,12 +255,14 @@ fn Heap.put_integer(mut h: Heap, to: Span, at: u64, n: u64, x: Term, little: boo
     if x.is_small() || n <= 64 && !h.is_big(x) {
         let value = x.small_value()
         let done: u64 = 0
+        // Found once for all the bytes.
+        let room = h.room(to.chunk)
         while done < n {
             let take = std.num.min(8, n - done)
             // Beyond 64 bits only the sign is left.
             let part = (if done < 64 { value >> done.to_i64() } else { value >> 63 }).to_u64() & 0xff
             let place = if little { start + done } else { start + n - done - take }
-            put_bits(mut h.room(to.chunk), place, take, part & (1 << take) - 1)
+            put_bits(mut room, place, take, part & (1 << take) - 1)
             done += take
         }
         return

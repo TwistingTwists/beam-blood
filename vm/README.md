@@ -73,6 +73,9 @@ One integer or `ok` per test is a coarse verdict, so more is checked:
 | Random work with binaries, answers different from OTP | 0 of 60 | 0 of 60 |
 | Modules of the installation that load | 1311 of 1311 | 1321 of 1321 |
 
+And one that OTP cannot judge. The interpreter has shortcuts, and `--plain` turns them off. [28 programs](../compat/inside/inside.erl) look at their own reductions,
+memory and collections, in six ways of running. With and without the shortcuts they see the same.
+
 - **A generated call** compares the value, or class, reason and the top entry of the stack trace, with the `error_info` that OTP
   explains errors from. [`compat/otp`](../compat/otp) makes them: built-in functions, operators, and OTP's own formatting of
   terms.
@@ -116,7 +119,8 @@ scripts/blood test vm
 | | |
 | --- | --- |
 | Terms | One tagged 64-bit word. Small integers, atoms and `[]` are in it, the rest is an offset into the process's heap or into the literals that all processes share |
-| Instructions | The loader turns each BEAM instruction into at most one of its own, with operands decoded and labels resolved |
+| Instructions | The loader turns each BEAM instruction into at most one of its own, with operands decoded and labels resolved. Where these are registers and small integers it takes a shorter form |
+| The interpreter | Two loops: a small one for sequential code, and one that does everything else and may end the turn. No program can tell which of them did something (ADR [16](../docs/decisions/0016-a-second-loop-for-sequential-code.md)) |
 | Processes | Plain data between turns. An address, a mailbox and a budget come from [the runtime](../runtime), where a process is an actor and a reduction a unit of its budget |
 | Between processes | Only signals, which are taken in at the start of a turn and when `receive` finds nothing. Links, monitors, exits, names and `process_info/2` are signals, too |
 | Messages | Copied once by the sender into one piece of memory, and once by the receiver into its heap |
@@ -184,26 +188,26 @@ Thirteen programs with one process.
 
 | Program | Here | BEAM, JIT | BEAM, interpreter | AtomVM, interpreter |
 | --- | ---: | ---: | ---: | ---: |
-| `fib` | 118,017 | 8,779 | 33,811 | 214,284 |
-| `tak` | 168,816 | 8,379 | 47,024 | 262,256 |
-| `reverse` | 152,938 | 57,577 | 43,278 | 3,067,614 |
-| `quicksort` | 157,058 | 39,907 | 54,374 | 3,997,458 |
-| `queens` | 52,611 | 4,737 | 17,749 | 192,072 |
-| `sieve` | 60,031 | 19,850 | 14,252 | 6,491,462 |
-| `floats` | 49,148 | 19,342 | 23,733 | 5,215,993 |
-| `tuples` | 79,611 | 12,412 | 21,831 | 277,726 |
-| `maps` | 33,643 | 34,189 | 14,138 | 235,166 |
-| `parse` | 121,565 | 8,349 | 53,218 | 445,373 |
-| `build` | 106,819 | 5,298 | 27,660 | 591,566 |
-| `closures` | 136,215 | 22,307 | 35,220 | 672,182 |
-| `catches` | 74,536 | 36,507 | 32,906 | 681,937 |
-| **Time here, relative to it** | | **5.6** | **3.1** | **0.12** |
+| `fib` | 52,890 | 8,445 | 32,767 | 223,678 |
+| `tak` | 90,592 | 8,091 | 44,720 | 320,628 |
+| `reverse` | 74,304 | 54,473 | 41,792 | 3,204,744 |
+| `quicksort` | 97,193 | 37,438 | 51,869 | 3,782,030 |
+| `queens` | 31,586 | 4,460 | 16,967 | 186,796 |
+| `sieve` | 35,442 | 18,903 | 13,400 | 6,094,734 |
+| `floats` | 37,016 | 18,448 | 22,488 | 4,602,276 |
+| `tuples` | 57,691 | 11,933 | 20,951 | 149,716 |
+| `maps` | 32,419 | 33,794 | 13,604 | 176,725 |
+| `parse` | 96,669 | 8,069 | 50,735 | 315,273 |
+| `build` | 95,758 | 5,049 | 26,532 | 389,726 |
+| `closures` | 76,673 | 21,601 | 33,827 | 537,308 |
+| `catches` | 59,522 | 35,062 | 31,312 | 470,244 |
+| **Time here, relative to it** | | **3.9** | **2.1** | **0.09** |
 
-- **The interpreter of the BEAM is the fair rival, and it is 2.1 to 4.2 times as fast.** With the JIT it is 1 to 20 times. The time
-  goes into the interpreter's own loop, not into collection or built-in functions.
-- **Against AtomVM this engine is faster in all thirteen**, from 1.6 times for plain calls to about 110 for programs with much
+- **The interpreter of the BEAM is the fair rival, and it is 1.6 to 3.6 times as fast.** With the JIT it is 19 times as fast at most, and not
+  faster at all in `maps`. The largest distance, to both, is in `build`, which makes long binaries out of small pieces.
+- **Against AtomVM this engine is faster in all thirteen**, from 2.6 times for tuples to 172 for programs with much
   garbage. A likely reason for the second, not measured, is that AtomVM keeps heaps as small as it can, for microcontrollers.
-- Medians of five runs, for AtomVM of two. The slowest run of a program was at most 2.52 times the fastest.
+- Medians of five runs, for AtomVM of two, each while other programs left most of the computer alone. The slowest run of a program was at most 1.24 times the fastest.
 
 ### Built-in libraries
 

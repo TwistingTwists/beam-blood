@@ -162,6 +162,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         // Calls from within the module reach what this engine has itself, too.
         if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { vm.world.code[f.from.to_u64() + 1] = .Builtin { export } } }
     }
+    if vm.world.ahead > 0 { refine(mut vm.world.code, vm.world.constants, start) }
     let attributes = chunk_term(mut vm, mut l, m, file, b"Attr")
     let compile = chunk_term(mut vm, mut l, m, file, b"CInf")
     let unit = vm.world.modules.len().to_u32()

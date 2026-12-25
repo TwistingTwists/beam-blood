@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -16,6 +18,7 @@ extern int main(int count, char **arguments, char **environment);
 struct Start { int count; char **arguments, **environment; };
 struct Order { void *(*run)(void *); void *argument; };
 static int orders[2] = {-1, -1}, answers[2] = {-1, -1};
+static atomic_int lent;
 
 static void *everything(void *at)
 {
@@ -23,7 +26,10 @@ static void *everything(void *at)
     /* For the report of a stack that is too small, which has to be written somewhere else. */
     stack_t other = {.ss_size = SIGSTKSZ, .ss_sp = malloc(SIGSTKSZ)};
     if (other.ss_sp) sigaltstack(&other, NULL);
-    exit(main(s->count, s->arguments, s->environment));
+    int code = main(s->count, s->arguments, s->environment);
+    /* `exit` would take the library's data apart while its loop still runs on the first thread. In OTP that is a crash now and then. */
+    if (lent) fflush(NULL), _exit(code);
+    exit(code);
 }
 
 /* Runs before `main`, and is the last thing this thread does for the program itself. If it cannot start another thread all goes on as
@@ -50,7 +56,9 @@ __attribute__((constructor)) static void keep_first_thread(int count, char **arg
         if (n < 0 && errno == EINTR) continue;
         /* Nobody closes the other end before the program is over. */
         if (n != (ssize_t)sizeof o) for (;;) pause();
+        lent = 1;
         void *answer = o.run(o.argument);
+        lent = 0;
         while (write(answers[1], &answer, sizeof answer) < 0 && errno == EINTR) {}
     }
 both_pipes:

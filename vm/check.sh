@@ -40,6 +40,7 @@ for bin in "" ${OTHER_OTP:-}; do
   run "load-$release" load "$library"/*/ebin/*.beam
   run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms
   run "regressions-$release" env OTHER_OTP= "$root/compat/regressions/run.py"
+  run "inside-$release" "$root/compat/inside/run.py"
   run "library-$release" "$root/compat/otp/compare.py" lists maps string binary trees small rand more
   run "functions-$release" "$root/compat/otp/functions.py"
   run "expressions-$release" "$root/compat/otp/regex.py" --vm "$VM" --count 100000 --jobs 2

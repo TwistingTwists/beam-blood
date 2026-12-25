@@ -39,20 +39,29 @@ priv fn unwind(world: World, mut core: Core, mut p: Process) -> u32 {
 /// `{Class, Top, Places}`: the call that failed, and the places that led there, the last one first. A function that
 /// called itself from the same place again and again is there once.
 priv fn note_trace(mut p: Process, f: Failure) -> Term {
-    let places: Vec<Term> = []
+    // Never more than [[TRACE_DEPTH]], so they need no memory of their own.
+    let places: [Term; 8] = [NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    let n: u64 = 0
     let most = if f.top.is_nil() { TRACE_DEPTH } else { TRACE_DEPTH - 1 }
-    if f.from != 0 { places.push(count(f.from.to_u64())) }
+    if f.from != 0 {
+        places[n] = count(f.from.to_u64())
+        n += 1
+    }
     let last = p.cp.to_u64()
-    if p.cp != 0 && p.cp != FINISH { places.push(count(last - 1)) }
+    if p.cp != 0 && p.cp != FINISH {
+        places[n] = count(last - 1)
+        n += 1
+    }
     let i = p.stack.len()
-    while i > 0 && places.len() < most {
+    while i > 0 && n < most {
         i -= 1
         let w = p.stack[i]
         if w & 15 != TAG_RETURN || w >> 4 == FINISH.to_u64() || w >> 4 == last { continue }
         last = w >> 4
-        places.push(count(last - 1))
+        places[n] = count(last - 1)
+        n += 1
     }
-    let list = p.heap.list(places, NIL)
+    let list = p.heap.list(places[0..n], NIL)
     p.heap.tuple([atom(f.class), f.top, list])
 }
 

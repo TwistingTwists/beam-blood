@@ -1,6 +1,6 @@
 /// Runs one function of a compiled module and prints what it returns.
 ///
-///     vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION]
+///     vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION]
 ///     vm.cli --damage SEED COUNT FILE...
 ///     vm.cli [FLAG]... -- -root DIRECTORY -bindir DIRECTORY [ARGUMENT]...
 ///
@@ -8,7 +8,8 @@
 /// in their order, when the program first calls it. What the program prints comes first. The last line is
 /// `result TERM`, `error {REASON, STACKTRACE}`, `exit REASON` or `fault CODE`, and only the first of them
 /// makes the exit status 0. A heap is collected first at `--heap` words, and with 0 whenever it can be. A turn ends after
-/// `--budget` reductions. With few of them processes take turns at other places than usual.
+/// `--budget` reductions. With few of them processes take turns at other places than usual. With `--plain` nothing is
+/// done in one that can be done one by one, which must make no difference but in time.
 ///
 /// The second form loads each file, and then damaged copies of it, and says how many were refused. It runs none of
 /// them. The exit status is 1 if an undamaged one is refused.
@@ -33,6 +34,7 @@ struct Options {
     machine: str,
     heap: Option<u64>,
     budget: u32,
+    plain: bool,
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
@@ -41,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         if args.len() > 3 && args[0] == "--damage" { damage(args)? } else if boot_arguments(args) is .Some(at) { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Open } { boot(args, at)? } } } else { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Open } { run(options()?)? } } }
     } catch {
         Usage {} => {
-            std.sys.Stdio.eprintln("usage: vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | vm.cli --damage SEED COUNT FILE...")
+            std.sys.Stdio.eprintln("usage: vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | vm.cli --damage SEED COUNT FILE...")
             2
         }
         std.sys.IoError { path, kind } => {
@@ -53,7 +55,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
 
 fn options() -> Options needs { std.sys.Env } fails { Usage } {
     let args = std.os.args()
-    let o = Options { directories: [], module: "", function: "start", release: "28", version: "16.4", stats: false, atomvm: false, machine: "BEAM", heap: .None, budget: 4000 }
+    let o = Options { directories: [], module: "", function: "start", release: "28", version: "16.4", stats: false, atomvm: false, machine: "BEAM", heap: .None, budget: 4000, plain: false }
     let i: u64 = 0
     let names: u64 = 0
     while i < args.len() {
@@ -81,6 +83,7 @@ fn options() -> Options needs { std.sys.Env } fails { Usage } {
                 i += 1
             }
             "--stats" => o.stats = true
+            "--plain" => o.plain = true
             "--atomvm" => o.atomvm = true
             "--machine" => {
                 if i + 1 >= args.len() { fail Usage {} }
@@ -150,6 +153,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     rt.engine.world.machine = o.machine.clone()
     if o.atomvm { rt.engine.serve_atomvm() }
     if o.heap is .Some(words) { rt.engine.world.first_heap = words }
+    if o.plain { rt.engine.world.ahead = 0 }
     let started = std.sys.Clock.now()
     let console = rt.engine.console()
     let .Ok(user) = rt.spawn(move console) else { return 2 }
