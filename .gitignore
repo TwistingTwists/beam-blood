@@ -1,0 +1,22 @@
+# What the compiler, the scripts and the checks make or fetch: build output, package caches, OTP and AtomVM.
+.blood/
+.toolchain
+.cache/
+bench/out/
+*.beam
+*.o
+*.so
+*.dylib
+*.blood-tmp-*
+__pycache__/
+
+# Logs and dumps
+*.log
+erl_crash.dump
+*.crashdump
+
+# Never to be committed
+.env*
+*.pem
+*.key
+docs/private/

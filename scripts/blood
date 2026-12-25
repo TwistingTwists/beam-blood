@@ -1,0 +1,5 @@
+#!/bin/sh
+# The pinned compiler, with its package cache inside the repository.
+root=$(cd "$(dirname "$0")/.." && pwd)
+export BLOOD_PKG_CACHE="$root/.cache/pkgs"
+exec "$root/.toolchain/blood" "$@"
