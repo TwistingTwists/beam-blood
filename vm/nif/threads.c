@@ -63,14 +63,14 @@ EXPORT void enif_cond_destroy(ErlNifCond *c) { pthread_cond_destroy(&c->cond), f
 EXPORT void enif_cond_signal(ErlNifCond *c) { pthread_cond_signal(&c->cond); }
 EXPORT void enif_cond_broadcast(ErlNifCond *c) { pthread_cond_broadcast(&c->cond); }
 EXPORT char *enif_cond_name(ErlNifCond *c) { return c ? c->name : NULL; }
-/* Waits for a millisecond at most. Answers whether it was told. */
-static bool wait_a_little(pthread_cond_t *c, pthread_mutex_t *m)
+/* Waits for a millisecond at most. */
+static void wait_a_little(pthread_cond_t *c, pthread_mutex_t *m)
 {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_nsec += 1000000;
     if (until.tv_nsec >= 1000000000) until.tv_nsec -= 1000000000, until.tv_sec++;
-    return pthread_cond_timedwait(c, m, &until) != ETIMEDOUT;
+    pthread_cond_timedwait(c, m, &until);
 }
 EXPORT void enif_cond_wait(ErlNifCond *c, ErlNifMutex *m)
 {
@@ -78,7 +78,10 @@ EXPORT void enif_cond_wait(ErlNifCond *c, ErlNifMutex *m)
         pthread_cond_wait(&c->cond, &m->lock);
         return;
     }
-    while (!wait_a_little(&c->cond, &m->lock)) serve_strangers();
+    /* It comes back even if nobody has told it, as a condition may, and the caller looks for itself. Waiting on would be wrong: who is told
+     * just after the time was up, while the other thread still has the lock, never hears of it. */
+    wait_a_little(&c->cond, &m->lock);
+    serve_strangers();
 }
 
 EXPORT ErlNifRWLock *enif_rwlock_create(char *name)

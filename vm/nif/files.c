@@ -1,5 +1,8 @@
 /* Waiting for files, for the objects of libraries and for the ports of drivers. A thread of its own waits. It sends the messages, or tells
- * the port. */
+ * the port.
+ *
+ * On macOS the kernel remembers the sockets, with `kqueue`. Whoever wants one tells the kernel, and the thread sleeps on. For everything else it
+ * uses `select` and is told of each change, because terminals and devices may mean something else to `kqueue`, or nothing. */
 #ifdef __APPLE__
 #define _DARWIN_UNLIMITED_SELECT
 #endif
@@ -11,13 +14,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 
 enum { READ, WRITE, ERROR, WAYS };
 enum { FOR_INPUT = 1 << READ, FOR_OUTPUT = 1 << WRITE, FOR_ANYTHING = (1 << WAYS) - 1 };
 /* Somebody waits for a file: a process once, or a port as long as it wants. */
 struct Wait {
-    /* `on` is false while a port that wants it is being told. The thread `asked` the operating system for it. */
+    /* `on` is false while a port that wants it is being told. The thread `asked` the operating system for it, if that does not remember it. */
     bool wants, on, asked;
     struct Door *door;
     ErlNifPid to;
@@ -25,8 +32,13 @@ struct Wait {
     ERL_NIF_TERM message;
 };
 struct File {
+    /* Among those that the kernel does not remember. */
     struct File *next;
     int fd;
+    /* The kernel remembers it, under this number, since another file can come to have the same `fd`. It has yet to say something about these ways. */
+    bool known;
+    uintptr_t serial;
+    int asked;
     struct Wait wait[WAYS];
     /* The object of a library that it belongs to. NULL if ports wait for it. */
     struct Resource *resource;
@@ -41,30 +53,109 @@ struct File {
     bool closed, lost;
     struct Driver *driver;
 };
-static struct File *files;
+/* All of them by their `fd`, and in a list those that the kernel does not remember. */
+static struct File **files, *others;
+static size_t files_room;
 static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
-static int alarm_pipe[2] = {-1, -1};
 static const short polls[WAYS] = {POLLIN, POLLOUT, POLLPRI};
 
-static struct File **file_at(int fd)
+static struct File *file_at(int fd) { return fd >= 0 && (size_t)fd < files_room ? files[fd] : NULL; }
+
+static void *watch_files(void *none);
+/* What wakes the thread: an event of the kernel's, or a byte in a pipe. */
+#ifdef __APPLE__
+static int kernel = -1;
+static void open_alarm(void)
 {
-    struct File **at = &files;
-    while (*at && (*at)->fd != fd) at = &(*at)->next;
-    return at;
+    kernel = kqueue();
+    if (kernel < 0) abort();
+    fcntl(kernel, F_SETFD, FD_CLOEXEC);
+    struct kevent alarm;
+    EV_SET(&alarm, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(kernel, &alarm, 1, NULL, 0, NULL)) abort();
 }
+static void ring(void)
+{
+    struct kevent alarm;
+    EV_SET(&alarm, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    kevent(kernel, &alarm, 1, NULL, 0, NULL);
+}
+static bool can_be_known(int fd)
+{
+    struct stat about;
+    return !fstat(fd, &about) && S_ISSOCK(about.st_mode);
+}
+/* Tells the kernel what is wanted of a file, in any case about these `ways`. It says each thing once. */
+static void tell_kernel(struct File *f, int ways)
+{
+    static const int16_t kinds[WAYS] = {EVFILT_READ, EVFILT_WRITE, EVFILT_EXCEPT};
+    for (int w = 0; w < WAYS; w++) {
+        bool on = f->wait[w].on, asked = f->asked >> w & 1;
+        /* Those that are asked for already can be asked for again: it may have been closed, and be another socket now. */
+        if (on ? asked && !(ways >> w & 1) : !asked) continue;
+        struct kevent one;
+        EV_SET(&one, (uintptr_t)f->fd, kinds[w], on ? EV_ADD | EV_ONESHOT : EV_DELETE, on && w == ERROR ? NOTE_OOB : 0, 0, (void *)f->serial);
+        /* If this fails it has been closed. Then nobody hears of it any more, as with the BEAM. */
+        kevent(kernel, &one, 1, NULL, 0, NULL);
+        f->asked = on ? f->asked | 1 << w : f->asked & ~(1 << w);
+    }
+}
+#else
+static int alarm_pipe[2] = {-1, -1};
+static void open_alarm(void)
+{
+    if (pipe(alarm_pipe)) abort();
+    for (int i = 0; i < 2; i++) fcntl(alarm_pipe[i], F_SETFL, O_NONBLOCK), fcntl(alarm_pipe[i], F_SETFD, FD_CLOEXEC);
+}
+static void ring(void) { (void)!write(alarm_pipe[1], "", 1); }
+static bool can_be_known(int fd) { (void)fd; return false; }
+static void tell_kernel(struct File *f, int ways) { (void)f, (void)ways; }
+#endif
+
 static struct File *new_file(int fd)
 {
+    static uintptr_t serial;
+    if (!serial) {
+        /* The first one of all. */
+        open_alarm();
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, watch_files, NULL)) abort();
+        pthread_detach(thread);
+    }
     struct File *f = calloc(1, sizeof *f);
     if (!f) abort();
-    f->fd = fd, f->next = files, f->closed = fcntl(fd, F_GETFD) < 0;
-    return files = f;
+    if ((size_t)fd >= files_room) {
+        size_t room = 2 * (size_t)fd + 64;
+        files = realloc(files, room * sizeof *files);
+        if (!files) abort();
+        memset(files + files_room, 0, (room - files_room) * sizeof *files);
+        files_room = room;
+    }
+    f->fd = fd, f->serial = ++serial, f->closed = fcntl(fd, F_GETFD) < 0, f->known = can_be_known(fd);
+    if (!f->known) f->next = others, others = f;
+    return files[fd] = f;
 }
 static void drop_file(struct File *f)
 {
-    struct File **at = file_at(f->fd);
-    *at = f->next;
+    if (f->known) {
+        for (int w = 0; w < WAYS; w++) f->wait[w].on = false;
+        tell_kernel(f, 0);
+    } else {
+        struct File **at = &others;
+        while (*at != f) at = &(*at)->next;
+        *at = f->next;
+    }
+    files[f->fd] = NULL;
     free(f);
 }
+/* Somebody wants it again. It can have been closed without a word, and its number can be that of something else now. */
+static void look_what_it_is(struct File *f)
+{
+    if (!f->known || can_be_known(f->fd)) return;
+    f->known = false, f->asked = 0, f->next = others, others = f;
+}
+/* What is wanted of a file has changed. The thread sees that by itself only if the kernel tells it. */
+static void look_again(void) { ring(); }
 static bool wanted(const struct File *f) { return f->wait[READ].wants || f->wait[WRITE].wants || f->wait[ERROR].wants; }
 
 /* Takes these ways to wait away from those who have them, and with the last one everything else. What comes back has to be given back
@@ -249,25 +340,87 @@ static void stop_object(struct Resource *r, int fd, bool direct)
     enif_free_env(env);
 }
 
+/* What has happened to a file, and to whom that has to be said. */
+struct Ready { struct File file; enum { STOPPED, CLOSED, LEFT, READY } what; };
+
+/* Takes out what those are waiting for who can go on in these `ways`. False if that is nobody. */
+static bool take_ready(struct File *f, int ways, struct Ready *to)
+{
+    int ready = 0, left = 0;
+    for (int w = 0; w < WAYS; w++) {
+        struct Wait *one = &f->wait[w];
+        if (!one->on || !(ways >> w & 1)) continue;
+        if (one->door && one->door->ended) left |= 1 << w; else ready |= 1 << w;
+    }
+    if (left) {
+        *to = (struct Ready){.what = LEFT, .file = take(f, left)};
+        if (!wanted(f)) drop_file(f);
+        return true;
+    }
+    if (!ready) return false;
+    *to = (struct Ready){.what = READY, .file = {.fd = f->fd}};
+    for (int w = 0; w < WAYS; w++) {
+        if (!(ready >> w & 1)) continue;
+        to->file.wait[w] = f->wait[w];
+        /* A port is told until it no longer wants to be. A process is told once. */
+        if (f->wait[w].door) f->wait[w].on = false, f->wait[w].door->count++; else f->wait[w] = (struct Wait){0};
+    }
+    return true;
+}
+/* The same for a file that the thread has asked for itself. */
+static bool take_other(struct File *f, short seen, struct Ready *to)
+{
+    if (seen & POLLNVAL && !f->stopping && !f->closed) {
+        f->lost = true;
+        for (int w = 0; w < WAYS; w++) f->wait[w].on = false;
+        return false;
+    }
+    if (f->stopping || seen & POLLNVAL) {
+        to->what = f->stopping ? STOPPED : CLOSED;
+        to->file = take(f, FOR_ANYTHING);
+        drop_file(f);
+        return true;
+    }
+    int ways = 0;
+    for (int w = 0; w < WAYS; w++) if (f->wait[w].asked && seen & (polls[w] | POLLERR | POLLHUP)) ways |= 1 << w;
+    return take_ready(f, ways, to);
+}
+static void say_ready(struct Ready *r)
+{
+    struct File *f = &r->file;
+    switch (r->what) {
+    case STOPPED: if (f->driver) stop_waiting(f->driver, f->fd); else stop_object(f->resource, f->fd, false); break;
+    case CLOSED: log_closed(f); break;
+    case LEFT: log_left(f); break;
+    case READY:
+        for (int w = WAYS - 1; w >= 0; w--) {
+            struct Wait *one = &f->wait[w];
+            if (one->door) file_is_ready(one->door, f->fd, w == READ ? ERL_DRV_READ : ERL_DRV_WRITE);
+            else if (one->env) enif_send(NULL, &one->to, one->env, one->message);
+        }
+    }
+    give_back(f);
+}
+
 static void *watch_files(void *none)
 {
     (void)none;
+    enum { AT_ONCE = 64 };
     struct pollfd *all = NULL;
-    struct Ready { struct File file; enum { STOPPED, CLOSED, LEFT, READY } what; } *found = NULL;
+    struct Ready *found = NULL;
     size_t most = 0;
     for (;;) {
         size_t n = 1;
         pthread_mutex_lock(&files_lock);
-        for (struct File *f = files; f; f = f->next) n++;
+        for (struct File *f = others; f; f = f->next) n++;
         if (n > most) {
             most = 2 * n;
             all = realloc(all, most * sizeof *all);
-            found = realloc(found, most * sizeof *found);
+            found = realloc(found, (most + AT_ONCE) * sizeof *found);
             if (!all || !found) abort();
         }
-        all[0] = (struct pollfd){alarm_pipe[0], POLLIN, 0};
         n = 1;
-        for (struct File *f = files; f; f = f->next) {
+        for (struct File *f = others; f; f = f->next) {
             short events = 0;
             for (int w = 0; w < WAYS; w++) if ((f->wait[w].asked = f->wait[w].on)) events |= polls[w];
             if (!events) continue;
@@ -275,82 +428,44 @@ static void *watch_files(void *none)
             all[n++] = (struct pollfd){f->fd, events, 0};
         }
         pthread_mutex_unlock(&files_lock);
+#ifdef __APPLE__
+        struct kevent heard[AT_ONCE];
+        int events;
+        if (n == 1) events = kevent(kernel, NULL, 0, heard, AT_ONCE, NULL);
+        else {
+            /* What the kernel remembers is a file itself, which can be read if it has something to say. */
+            all[0] = (struct pollfd){kernel, POLLIN, 0};
+            wait_for(all, n);
+            events = kevent(kernel, NULL, 0, heard, AT_ONCE, &(struct timespec){0});
+        }
+#else
+        all[0] = (struct pollfd){alarm_pipe[0], POLLIN, 0};
         wait_for(all, n);
         char some[64];
         while (read(alarm_pipe[0], some, sizeof some) > 0) { }
+#endif
         size_t many = 0;
         pthread_mutex_lock(&files_lock);
-        for (struct File *f = files, *next; f; f = next) {
+        for (struct File *f = others, *next; f; f = next) {
             next = f->next;
             short seen = f->polled ? all[f->place].revents : 0;
             f->polled = false;
             /* There were no more files than this when the thread began to wait. */
-            if (many == most) continue;
-            if (seen & POLLNVAL && !f->stopping && !f->closed) {
-                f->lost = true;
-                for (int w = 0; w < WAYS; w++) f->wait[w].on = false;
-                continue;
-            }
-            if (f->stopping || seen & POLLNVAL) {
-                found[many].what = f->stopping ? STOPPED : CLOSED;
-                found[many++].file = take(f, FOR_ANYTHING);
-                drop_file(f);
-                continue;
-            }
-            int ready = 0, left = 0;
-            for (int w = 0; w < WAYS; w++) {
-                struct Wait *one = &f->wait[w];
-                if (!one->on || !one->asked || !(seen & (polls[w] | POLLERR | POLLHUP))) continue;
-                if (one->door && one->door->ended) left |= 1 << w; else ready |= 1 << w;
-            }
-            if (left) {
-                found[many].what = LEFT;
-                found[many++].file = take(f, left);
-                if (!wanted(f)) drop_file(f);
-            } else if (ready) {
-                struct Ready *r = &found[many++];
-                *r = (struct Ready){.what = READY, .file = {.fd = f->fd}};
-                for (int w = 0; w < WAYS; w++) {
-                    if (!(ready >> w & 1)) continue;
-                    r->file.wait[w] = f->wait[w];
-                    /* A port is told until it no longer wants to be. A process is told once. */
-                    if (f->wait[w].door) f->wait[w].on = false, f->wait[w].door->count++; else f->wait[w] = (struct Wait){0};
-                }
-            }
+            if (many < most) many += take_other(f, seen, &found[many]);
         }
+#ifdef __APPLE__
+        for (int i = 0; i < events; i++) {
+            struct File *f = heard[i].filter == EVFILT_USER ? NULL : file_at((int)heard[i].ident);
+            if (!f || !f->known || (void *)f->serial != heard[i].udata) continue;
+            int way = 1 << (heard[i].filter == EVFILT_READ ? READ : heard[i].filter == EVFILT_WRITE ? WRITE : ERROR);
+            f->asked &= ~way;
+            many += take_ready(f, way, &found[many]);
+        }
+#endif
         pthread_mutex_unlock(&files_lock);
-        for (size_t i = 0; i < many; i++) {
-            struct File *f = &found[i].file;
-            switch (found[i].what) {
-            case STOPPED: if (f->driver) stop_waiting(f->driver, f->fd); else stop_object(f->resource, f->fd, false); break;
-            case CLOSED: log_closed(f); break;
-            case LEFT: log_left(f); break;
-            case READY:
-                for (int w = WAYS - 1; w >= 0; w--) {
-                    struct Wait *one = &f->wait[w];
-                    if (one->door) file_is_ready(one->door, f->fd, w == READ ? ERL_DRV_READ : ERL_DRV_WRITE);
-                    else if (one->env) enif_send(NULL, &one->to, one->env, one->message);
-                }
-            }
-            give_back(f);
-        }
+        for (size_t i = 0; i < many; i++) say_ready(&found[i]);
     }
     return NULL;
-}
-
-/* Something has changed for the thread that waits. The first time there is none yet. */
-static void look_again(void)
-{
-    pthread_mutex_lock(&files_lock);
-    bool first = alarm_pipe[0] < 0;
-    if (first && pipe(alarm_pipe) == 0) {
-        for (int i = 0; i < 2; i++) fcntl(alarm_pipe[i], F_SETFL, O_NONBLOCK), fcntl(alarm_pipe[i], F_SETFD, FD_CLOEXEC);
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, watch_files, NULL)) abort();
-        pthread_detach(thread);
-    }
-    pthread_mutex_unlock(&files_lock);
-    if (!first) (void)!write(alarm_pipe[1], "", 1);
 }
 
 /* ---- objects of libraries */
@@ -387,14 +502,14 @@ EXPORT int enif_select_x(ErlNifEnv *env, ErlNifEvent fd, int flags, void *at, co
     }
     int answer = 0;
     pthread_mutex_lock(&files_lock);
-    struct File *f = *file_at(fd);
+    struct File *f = file_at(fd);
     if (!f && !on) {
         pthread_mutex_unlock(&files_lock);
         if (!stop) return 0;
         stop_object(r, fd, true);
         return ERL_NIF_SELECT_STOP_CALLED;
     }
-    if (!f) f = new_file(fd);
+    if (!f) f = new_file(fd); else if (on) look_what_it_is(f);
     if (f->stopping) {
         /* Whoever wants it now has changed their mind, or it has been closed and this is another file with its number. */
         struct File was = {0};
@@ -422,13 +537,16 @@ EXPORT int enif_select_x(ErlNifEnv *env, ErlNifEvent fd, int flags, void *at, co
             else if (f->stopping = true, !f->resource) f->resource = r, r->count++;
         } else if (!f->resource) drop_file(f);
     }
+    f = file_at(fd);
+    bool known = f && f->known;
+    if (known) tell_kernel(f, on ? FOR_ANYTHING : 0);
     pthread_mutex_unlock(&files_lock);
     if (stolen) log_taken(object_selects(r, fd, flags, message), &other);
     if (answer & ERL_NIF_SELECT_STOP_CALLED) stop_object(r, fd, true);
     give_back(&other), give_back(&gone);
     /* A message of its own environment is used up. */
     if (on && of && flags & ERL_NIF_SELECT_CUSTOM_MSG) enif_clear_env(of);
-    if (!(answer & ERL_NIF_SELECT_STOP_CALLED)) look_again();
+    if (!known && !(answer & ERL_NIF_SELECT_STOP_CALLED)) look_again();
     return answer;
 }
 /* The reference should be one, or an atom, but OTP does not look. */
@@ -445,7 +563,7 @@ int select_file(struct Door *d, int fd, int mode, int on)
     if (too_large(fd)) return log_too_large(port_selects(d, fd, mode, on), fd), -1;
     bool give_up = !on && (mode & ERL_DRV_USE_NO_CALLBACK) == ERL_DRV_USE;
     pthread_mutex_lock(&files_lock);
-    struct File *f = *file_at(fd);
+    struct File *f = file_at(fd);
     if (!f && !on) {
         pthread_mutex_unlock(&files_lock);
         if (give_up) stop_waiting(d->driver, fd);
@@ -455,7 +573,7 @@ int select_file(struct Door *d, int fd, int mode, int on)
     int ways = (mode & ERL_DRV_READ ? FOR_INPUT : 0) | (mode & ERL_DRV_WRITE ? FOR_OUTPUT : 0);
     struct File before = {0}, other = {0}, gone = {0};
     bool stolen = false, stop = false, called_off = false;
-    if (!f) f = new_file(fd);
+    if (!f) f = new_file(fd); else if (on) look_what_it_is(f);
     if (f->stopping) {
         /* As in `enif_select_x`. */
         called_off = on || (give_up && f->driver != d->driver);
@@ -491,6 +609,8 @@ int select_file(struct Door *d, int fd, int mode, int on)
             d->driver->users++;
         } else if (!wanted(f) && (mode & ERL_DRV_USE || !f->used)) drop_file(f), stop = give_up;
     }
+    f = file_at(fd);
+    if (f && f->known) tell_kernel(f, on ? ways : 0), changed = false;
     pthread_mutex_unlock(&files_lock);
     if (called_off) log_before_stop(port_selects(d, fd, mode, on), &before);
     if (stolen) log_taken(port_selects(d, fd, mode, on), &other);
@@ -505,7 +625,9 @@ void vm_nif_files(Word to[7])
 {
     memset(to, 0, 7 * sizeof *to);
     pthread_mutex_lock(&files_lock);
-    for (struct File *f = files; f; f = f->next) {
+    for (size_t i = 0; i < files_room; i++) {
+        struct File *f = files[i];
+        if (!f) continue;
         for (int w = 0; w < WAYS; w++) to[4] += f->wait[w].wants && !f->wait[w].on;
         /* It is kept for nobody. */
         if (!wanted(f) && !f->used && !f->resource && !f->stopping) to[0]++;
@@ -521,7 +643,7 @@ bool still_selected(struct Door *d, int fd, int way)
 {
     int w = way == ERL_DRV_READ ? READ : WRITE;
     pthread_mutex_lock(&files_lock);
-    struct File *f = *file_at(fd);
+    struct File *f = file_at(fd);
     bool still = f && f->wait[w].door == d;
     pthread_mutex_unlock(&files_lock);
     return still;
@@ -531,9 +653,10 @@ void select_again(struct Door *d, int fd, int way)
 {
     int w = way == ERL_DRV_READ ? READ : WRITE;
     pthread_mutex_lock(&files_lock);
-    struct File *f = *file_at(fd);
+    struct File *f = file_at(fd);
     bool still = f && f->wait[w].door == d;
     if (still) f->wait[w].on = true;
+    if (still && f->known) tell_kernel(f, 1 << w), still = false;
     pthread_mutex_unlock(&files_lock);
     if (still) look_again();
 }
@@ -542,8 +665,11 @@ void forget_files(struct Door *d)
 {
     bool some = false;
     pthread_mutex_lock(&files_lock);
-    for (struct File *f = files; f; f = f->next) {
-        for (int w = READ; w <= WRITE; w++) if (f->wait[w].door == d) some = f->wait[w].on = true;
+    for (size_t i = 0; i < files_room; i++) {
+        struct File *f = files[i];
+        int ways = 0;
+        for (int w = READ; f && w <= WRITE; w++) if (f->wait[w].door == d) f->wait[w].on = true, ways |= 1 << w;
+        if (ways && f->known) tell_kernel(f, ways); else if (ways) some = true;
     }
     pthread_mutex_unlock(&files_lock);
     if (some) look_again();

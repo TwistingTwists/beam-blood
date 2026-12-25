@@ -114,7 +114,7 @@ struct Socket {
     unsigned ids;
 
     int active, left, mode, deliver, cut, header;
-    size_t packet_size, buffer;
+    size_t packet_size, buffer, came; /* so many bytes came at once, the last time */
     /* Somebody has said how large the buffer is, so that it does not grow with that of the operating system. */
     bool buffer_said;
     bool exits, tells_reset, delays, reads_ahead, times_out_for_good, debugs;
@@ -741,6 +741,30 @@ static void make_room(struct Socket *s, size_t n)
     if (!s->in) abort();
 }
 
+/* If much is there at once it goes to where it stays. */
+enum { NOTHING_READ, READ, READ_ALL };
+static int read_much(struct Socket *s, size_t most, bool all)
+{
+    int there = 0;
+    if (s->came < 4096 || s->mode == AS_LIST || s->header || (s->active != PASSIVE && s->deliver == AS_PORT)) return NOTHING_READ;
+    if (ioctl(s->fd, FIONREAD, &there) || there < 4096 || (all && (size_t)there < most)) return NOTHING_READ;
+    size_t n = (size_t)there < most ? (size_t)there : most;
+    struct enif_environment_t *env = enif_alloc_env();
+    ERL_NIF_TERM data;
+    unsigned char *to = enif_make_new_binary(env, n, &data);
+    ssize_t got = recv(s->fd, to, n, 0);
+    if (got != (ssize_t)n) {
+        /* Somebody else has read from it. */
+        make_room(s, n);
+        if (got > 0) memcpy(s->in + s->to, to, (size_t)got), s->to += (size_t)got;
+        enif_free_env(env);
+        return NOTHING_READ;
+    }
+    s->came = n, s->to += n;
+    deliver(s, (struct Found){.what = WHOLE, .size = n, .term = data}, env);
+    return n < most ? READ_ALL : READ;
+}
+
 static void read_stream(struct Socket *s)
 {
     for (int round = 0; round < 16; round++) {
@@ -749,6 +773,10 @@ static void read_stream(struct Socket *s)
         size_t there = s->to - s->from, n = s->buffer;
         if (s->cut == PLAIN) {
             size_t wanted = s->active == PASSIVE ? s->first->size : 0;
+            int much = there ? NOTHING_READ : read_much(s, wanted ? wanted : n, wanted);
+            if (much == READ) continue;
+            if (much == READ_ALL) break;
+            there = s->to - s->from;
             if (wanted) n = wanted - there;
         } else if (s->needs) n = s->needs - there > n || !s->reads_ahead ? s->needs - there : n;
         else if (!s->reads_ahead) n = there < head_size(s->cut) ? head_size(s->cut) - there : 1;
@@ -759,7 +787,7 @@ static void read_stream(struct Socket *s)
             break;
         }
         if (!got) return connection_over(s, 0);
-        s->to += (size_t)got;
+        s->to += (size_t)got, s->came = (size_t)got;
         if (!take_packets(s)) return;
         if ((size_t)got < n) break;
     }

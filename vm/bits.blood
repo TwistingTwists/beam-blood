@@ -40,6 +40,9 @@ fn Heap.room(mut h: Heap, chunk: Term) -> [u8] {
     if start & OUTSIDE == 0 { h.own.bytes.view_of_mut() } else { h.blobs.all[start & ~OUTSIDE].bytes.view_of_mut() }
 }
 
+/// Whether its bytes are not in a heap, but in a place of their own that others can lead to as well.
+fn Heap.lies_outside(h: Heap, s: Span) -> bool { s.chunk.word & LITERAL == 0 && h.word(s.chunk, 1) & OUTSIDE != 0 }
+
 /// How many bytes the whole of a chunk has.
 fn Heap.kept_bytes(h: Heap, t: Term) -> u64 {
     let chunk = h.span(t).chunk

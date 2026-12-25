@@ -29,6 +29,9 @@ priv struct Blob {
 /// Each turn moves this into the heap of the process and back, so it has to stay small.
 pub struct Blobs {
     priv all: Vec<Blob>, priv free: u32, priv used: u32,
+    /// The room of large ones that are gone, for the next ones that somebody else fills: to give it back and get it again costs more than to
+    /// copy it.
+    priv spare: Vec<Vec<u8>>,
     /// What only resources need, as a single entry once there has been any.
     priv more: Vec<Owned>,
 }
@@ -39,7 +42,7 @@ priv struct Owned {
     numbers: Map<u64, u32>,
 }
 
-fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, used: 0, more: [] } }
+fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, used: 0, spare: [], more: [] } }
 
 /// Makes room for what resources need.
 fn Blobs.expect(mut b: Blobs) { if b.more.is_empty() { b.more.push(Owned { ended: [], numbers: Map.new() }) } }
@@ -74,10 +77,41 @@ fn Blobs.release(mut b: Blobs, i: u32) {
     b.all[at].count -= 1
     if b.all[at].count == 0 {
         if b.all[at].kind != ORDINARY { b.end_resource(at) }
+        if b.all[at].bytes.len() >= SPARE_LEAST { b.put_aside(at) }
         b.all[at] = Blob { bytes: [], count: b.free.to_u64(), kind: ORDINARY, lent: false, owner: 0 }
         b.free = i
         b.used -= 1
     }
+}
+
+priv const SPARE_LEAST: u64 = 16_384
+priv const SPARE_MOST: u64 = 262_144
+priv fn Blobs.put_aside(mut b: Blobs, at: u64) {
+    let n = b.all[at].bytes.len()
+    if n > SPARE_MOST { return }
+    if b.spare.len() < 16 { return b.spare.push(std.mem.take(mut b.all[at].bytes)) }
+    // It takes the place of a smaller one.
+    for i in 0..b.spare.len() { if b.spare[i].len() < n {
+        b.spare[i] = std.mem.take(mut b.all[at].bytes)
+        return
+    } }
+}
+/// Room for `n` bytes. What is in it does not matter to whoever asks for this.
+fn Blobs.any_room(mut b: Blobs, n: u64) -> Vec<u8> {
+    if n >= SPARE_LEAST {
+        for i in 0..b.spare.len() {
+            let there = b.spare[i].len()
+            if there < n || there / 2 > n { continue }
+            let last = b.spare.len() - 1
+            b.spare.swap(i, last)
+            if b.spare.try_pop() is .Some(v) {
+                let room = move v
+                room.truncate(n)
+                return room
+            }
+        }
+    }
+    std.Vec.zeroed_u8(n)
 }
 
 @cold

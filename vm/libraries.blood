@@ -420,10 +420,8 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             core.talk[SAID + 2] = h.blobs.all[a.word].bytes.len()
         }
         13 => {
-            let bytes: Vec<u8> = std.Vec.zeroed_u8(b.word)
-            if a.word != 0 {
-                Gate.fetch(mut bytes, a.word)
-            }
+            let bytes = h.blobs.any_room(b.word)
+            if a.word != 0 { Gate.fetch(mut bytes, a.word) }
             let i = h.blobs.add(move bytes)
             h.blobs.all[i.to_u64()].lent = true
             if c.word != 0 {
@@ -502,9 +500,8 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             if port_is_open(core, a.word) {
                 let pieces = if front(core, a.word) is .Some(d) { d.can & TAKES_PIECES != 0 } else { false }
                 if cut(h, b, pieces) is .Some(output) {
-                    let (bytes, sizes) = move output
-                    let work = note_command(mut core, a.word, bytes.len()) << 8 | COMMAND
-                    let t = output_term(mut h, move bytes, sizes, .None)
+                    let work = note_command(mut core, a.word, output.size) << 8 | COMMAND
+                    let t = output_term(mut h, move output, .None)
                     let data = h.export(t)
                     signal(mut h.blobs, mut cx, a.word, .Do { from, reference: 0, work, data })
                     core.talk[SAID] = 1

@@ -142,7 +142,8 @@ cases() ->
             {{spawn_driver, "driver"}, [{line, -1}]}, {{spawn_driver, "driver"}, [{packet, 3}]}, {{spawn_driver, "driver"}, [{args, []}]}, {{spawn_driver, "driver"}, [{busy_limits_port, {1, 3}}]}, {{spawn_driver, "driver"}, [exit_status]}, {{spawn_driver, "driver"}, a}]] end},
         {"flags", fun() -> P = open(), [control(P, 0, [20, A, 0, 21, 0, 0]) || A <- [0, 1]] end},
         {"queue", fun() -> P = open(), [control(P, 0, [Step, A, B, 13, 0, 0, Step, B, A, 11, C, 0]) || Step <- [5, 6, 7, 8, 9, 10], {A, B, C} <- [{0, 0, 0}, {3, 0, 1}, {0, 200, 60}, {255, 255, 255}]] end},
-        {"locked", fun locking/0}
+        {"locked", fun locking/0},
+        {"waits", fun() -> P = open(), [control(P, 0, [45, 0, 0]) || _ <- lists:seq(1, 10)] end}
     ],
     [begin
         Said = in_another(fun() -> process_flag(trap_exit, true), Do() end),

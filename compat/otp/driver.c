@@ -497,23 +497,26 @@ static void of_events(Port *p, int what, int a, int b)
     }
 }
 
-typedef struct { ErlDrvMutex *lock; ErlDrvCond *moved; int at; } Turn;
+typedef struct { ErlDrvMutex *lock; ErlDrvCond *moved; int at, slow; } Turn;
 static void *take_turn(void *data)
 {
     Turn *t = data;
+    /* The other one waits by now. It is told after a while in which it could not have gone on. */
+    if (t->slow) usleep(5000);
     erl_drv_mutex_lock(t->lock);
+    if (t->slow) usleep(5000);
     t->at = 1, erl_drv_cond_signal(t->moved);
     while (t->at != 2) erl_drv_cond_wait(t->moved, t->lock);
     t->at = 3, erl_drv_cond_signal(t->moved);
     erl_drv_mutex_unlock(t->lock);
     return NULL;
 }
-static void of_locks(void)
+static void of_locks(int slow)
 {
     ErlDrvMutex *m = erl_drv_mutex_create("a mutex");
     ErlDrvCond *c = erl_drv_cond_create("a condition");
     ErlDrvRWLock *l = erl_drv_rwlock_create("a lock");
-    Turn turn = {m, c, 0};
+    Turn turn = {m, c, 0, slow};
     ErlDrvTid tid;
     ErlDrvTSDKey key;
     say("%d ", erl_drv_tsd_key_create("another key", &key));
@@ -742,7 +745,7 @@ static ErlDrvSSizeT control(ErlDrvData d, unsigned command, char *at, ErlDrvSize
         else if (what >= 15 && what <= 19) of_terms(p, what, a, b);
         else if (what <= 28) of_port(p, what, a, b);
         else if (what <= 34) of_events(p, what, a, b);
-        else if (what == 35) of_locks();
+        else if (what == 35) of_locks(0);
         else if (what == 36) of_time(a);
         else if (what == 37) of_system(p, a);
         else if (what == 38) say("%s ", erl_errno_id(a));
@@ -751,6 +754,7 @@ static ErlDrvSSizeT control(ErlDrvData d, unsigned command, char *at, ErlDrvSize
         else if (what == 41) say("%d ", remove_driver_entry(&late_entry));
         else if (what == 42) say("%d ", remove_driver_entry(&plain_entry));
         else if (what == 43) say("%d ", driver_lock_driver(p->port));
+        else if (what == 45) of_locks(1);
         else if (what == 44) {
             /* With the port `p` may go. */
             set_port_control_flags(p->port, flags), gone = 1;

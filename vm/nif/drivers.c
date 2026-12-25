@@ -644,7 +644,9 @@ static void look(struct Door *d)
     }
 }
 
-/* Gives the driver the bytes it has to write. Those that see pieces get them in binaries of their own, which they may keep. */
+/* Gives the driver the bytes it has to write. Those that see pieces get them in binaries of their own, which they may keep. The own ones keep
+ * nothing without a copy, and get long binaries where they are. */
+static bool is_size(Word w) { return !(w & 15); }
 static void command(struct Door *d, struct enif_environment_t *env, ERL_NIF_TERM bytes, ERL_NIF_TERM sizes)
 {
     ErlDrvEntry *does = &d->driver->does;
@@ -657,19 +659,28 @@ static void command(struct Door *d, struct enif_environment_t *env, ERL_NIF_TERM
         does->output(d->data, copy, size);
         return;
     }
-    /* A tuple: for each piece its size, below 0 if it shares a binary with others of that kind. In front is one without anything, where
-     * drivers put a header. */
+    /* A tuple: for each piece its size, below 0 if it shares a binary with others of that kind, or a long binary itself. In front is one
+     * without anything, where drivers put a header. */
     const Word *all = shown(sizes) == NIL ? NULL : object(sizes);
     int n = all ? (int)(all[0] >> 8) : 0;
     size_t shared = 0;
-    for (int i = 1; i <= n; i++) if ((int64_t)all[i] < 0) shared += (size_t)-((int64_t)all[i] >> 4);
+    for (int i = 1; i <= n; i++) if (is_size(all[i]) && (int64_t)all[i] < 0) shared += (size_t)-((int64_t)all[i] >> 4);
     ErlIOVec v = {n + 1, size, piece(env, (size_t)(n + 1) * sizeof(SysIOVec)), piece(env, (size_t)(n + 1) * sizeof(ErlDrvBinary *))};
     ErlDrvBinary *common = shared ? driver_alloc_binary(shared) : NULL;
     char *to = common ? common->orig_bytes : NULL;
     v.iov[0] = (SysIOVec){NULL, 0}, v.binv[0] = NULL;
     for (int i = 1; i <= n; i++) {
         int64_t k = (int64_t)all[i] >> 4;
-        if (k < 0) {
+        if (!is_size(all[i])) {
+            unsigned char *long_one;
+            size_t there;
+            bytes_of(env, beside(sizes, all[i]), &long_one, &there, true);
+            v.size += there;
+            v.iov[i] = (SysIOVec){long_one, there}, v.binv[i] = NULL;
+            if (d->driver->start_with) continue;
+            v.binv[i] = driver_alloc_binary(there);
+            v.iov[i].iov_base = memcpy(v.binv[i]->orig_bytes, long_one, there);
+        } else if (k < 0) {
             v.iov[i] = (SysIOVec){memcpy(to, at, (size_t)-k), (size_t)-k}, v.binv[i] = common;
             to -= k, at -= k;
         } else if (k == 0) v.iov[i] = (SysIOVec){NULL, 0}, v.binv[i] = NULL;

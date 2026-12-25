@@ -153,10 +153,9 @@ priv fn tell_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     let work = TOLD
     let data = message
     if command is .Some(t) { if cut(p.heap, t, d.can & TAKES_PIECES != 0) is .Some(output) {
-        let (bytes, sizes) = move output
-        work = note_command(mut core, to, bytes.len()) << 8 | TOLD_COMMAND
+        work = note_command(mut core, to, output.size) << 8 | TOLD_COMMAND
         let owner = p.heap.field(message, 0)
-        data = output_term(mut p.heap, move bytes, sizes, .Some(owner))
+        data = output_term(mut p.heap, move output, .Some(owner))
     } }
     let data = p.heap.export(data)
     p.heap.rewind(before)
@@ -174,31 +173,31 @@ priv fn note_command(mut core: Core, to: u64, n: u64) -> u64 {
     n
 }
 
-/// `{Bytes, Sizes}`, maybe with something in front.
-priv fn output_term(mut h: Heap, move bytes: Vec<u8>, sizes: Vec<i64>, first: Option<Term>) -> Term {
-    let all: Vec<Term> = []
-    for n in sizes { all.push(small(n)) }
-    let sizes = if all.is_empty() { NIL } else { h.tuple(all) }
+/// The bytes of a command. For a driver that takes them in pieces there is something for each: a number says how long the next one is that is
+/// among `bytes`, below 0 if it shares a binary with others of that kind. A long binary of this VM is there itself.
+priv struct Output { bytes: Vec<u8>, pieces: Vec<Term>, size: u64 }
+
+/// `{Bytes, Pieces, Size}`, maybe with something in front.
+priv fn output_term(mut h: Heap, move o: Output, first: Option<Term>) -> Term {
+    let Output { bytes, pieces, size } = move o
+    let pieces = if pieces.is_empty() { NIL } else { h.tuple(pieces) }
     let bytes = h.binary_of(move bytes)
-    if first is .Some(t) { h.tuple([t, bytes, sizes]) } else { h.tuple([bytes, sizes]) }
+    if first is .Some(t) { h.tuple([t, bytes, pieces, count(size)]) } else { h.tuple([bytes, pieces, count(size)]) }
 }
 
-/// The bytes of iodata, and for a driver that takes them in pieces how long each is: below 0 if it shares a binary with others of that
-/// kind. A binary that is too long for the heap of the BEAM is a piece of its own. If there are 16 pieces or more, only those of 256
-/// bytes are.
-priv fn cut(h: Heap, data: Term, in_pieces: bool) -> Option<(Vec<u8>, Vec<i64>)> {
-    let bytes: Vec<u8> = []
-    let sizes: Vec<i64> = []
-    if h.is_binary(data) { sizes.push(0) }
-    if !cut_from(h, data, 65, mut bytes, mut sizes) { return .None }
-    if !in_pieces { sizes.clear() } else if sizes.len() >= 16 {
-        bytes.clear()
-        sizes.clear()
-        if !cut_from(h, data, 256, mut bytes, mut sizes) { return .None }
+/// The bytes of iodata. A binary that is too long for the heap of the BEAM is a piece of its own. If there are 16 pieces or more, only those
+/// of 256 bytes are.
+priv fn cut(h: Heap, data: Term, in_pieces: bool) -> Option<Output> {
+    let o = Output { bytes: [], pieces: [], size: 0 }
+    if in_pieces && h.is_binary(data) { o.pieces.push(small(0)) }
+    if !cut_from(h, data, 65, in_pieces, mut o) { return .None }
+    if o.pieces.len() >= 16 {
+        o = Output { bytes: [], pieces: [], size: 0 }
+        if !cut_from(h, data, 256, in_pieces, mut o) { return .None }
     }
-    .Some((move bytes, move sizes))
+    .Some(move o)
 }
-priv fn cut_from(h: Heap, data: Term, least: u64, mut bytes: Vec<u8>, mut sizes: Vec<i64>) -> bool {
+priv fn cut_from(h: Heap, data: Term, least: u64, in_pieces: bool, mut o: Output) -> bool {
     let todo: Vec<Term> = [data]
     while todo.try_pop() is .Some(t) {
         if t.is_nil() { continue }
@@ -210,24 +209,36 @@ priv fn cut_from(h: Heap, data: Term, least: u64, mut bytes: Vec<u8>, mut sizes:
             let x = h.head(t)
             if !x.is_small() { todo.push(x) } else {
                 if x.word >> 4 > 255 { return false }
-                bytes.push((x.word >> 4).to_u8())
-                add_piece(mut sizes, 1, true)
+                o.bytes.push((x.word >> 4).to_u8())
+                o.size += 1
+                if in_pieces { add_piece(mut o.pieces, small(-1)) }
             }
             continue
         }
         let .Some(s) = h.as_span(t) else { return false }
         if s.bits % 8 != 0 { return false }
-        bytes.push_bytes(h.span_bytes(s))
-        add_piece(mut sizes, (s.bits / 8).to_i64(), s.bits / 8 < least || s.first % 8 != 0)
+        let n = s.bits / 8
+        o.size += n
+        let shared = n < least || s.first % 8 != 0
+        if in_pieces && !shared && n >= 256 && h.is_kind(t, KIND_BITS) && h.lies_outside(s) {
+            add_piece(mut o.pieces, t)
+            continue
+        }
+        o.bytes.push_bytes(h.span_bytes(s))
+        if in_pieces && n > 0 { add_piece(mut o.pieces, small(if shared { -n.to_i64() } else { n.to_i64() })) }
     }
     true
 }
-priv fn add_piece(mut sizes: Vec<i64>, n: i64, shared: bool) {
-    if n == 0 { return }
-    let i = sizes.len()
+priv fn add_piece(mut pieces: Vec<Term>, piece: Term) {
+    let i = pieces.len()
     // The first may only stand for a binary that turned out not to be empty.
-    if i == 1 && sizes[0] == 0 { sizes[0] = if shared { -n } else { n } } else if shared && i > 0 && sizes[i - 1] < 0 { sizes[i - 1] -= n } else { sizes.push(if shared { -n } else { n }) }
+    if i == 1 && pieces[0].word == small(0).word {
+        pieces[0] = piece
+        return
+    }
+    if i > 0 && is_shared(piece) && is_shared(pieces[i - 1]) { pieces[i - 1] = small(pieces[i - 1].small_value() + piece.small_value()) } else { pieces.push(piece) }
 }
+priv fn is_shared(piece: Term) -> bool { piece.is_small() && piece.small_value() < 0 }
 
 // ---- the port's own side
 
@@ -339,7 +350,7 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
     let t = p.heap.import(move data)
     match what {
         COMMAND => {
-            command_port(world, mut core, mut p, mut cx, from, p.heap.field(t, 0), p.heap.field(t, 1))
+            command_port(world, mut core, mut p, mut cx, from, t, 0)
             answer_from_port(mut core, mut p, mut cx, from, reference, truth(true))
         }
         CONTROL | CALL => {
@@ -365,7 +376,7 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             answer_from_port(mut core, mut p, mut cx, from, reference, if done { truth(true) } else { atom(BADARG) })
         }
         TOLD_COMMAND => {
-            if p.heap.as_address(p.heap.field(t, 0)) == .Some(p.parent) { command_port(world, mut core, mut p, mut cx, from, p.heap.field(t, 1), p.heap.field(t, 2)) } else {
+            if p.heap.as_address(p.heap.field(t, 0)) == .Some(p.parent) { command_port(world, mut core, mut p, mut cx, from, t, 1) } else {
                 taken(mut core, mut p, mut cx, number)
                 bad_signal(mut p, mut cx)
             }
@@ -526,14 +537,14 @@ priv fn start_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let _ = drive(world, mut core, mut p, mut cx, START_PORT, 8)
 }
 
-priv fn command_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, from: u64, bytes: Term, sizes: Term) needs { Gate } {
-    let n = p.heap.span(bytes).bits / 8
+priv fn command_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, from: u64, output: Term, first: u64) needs { Gate } {
+    let n = p.heap.field(output, first + 2).as_count() ?? 0
     let _ = core.doors.modify(p.me) { mut d => d.state.output += n }
     taken(mut core, mut p, mut cx, n)
     let caller = if from == 0 { NIL } else { p.heap.address(from) }
     core.talk[6] = caller.word
-    core.talk[7] = bytes.word
-    core.talk[8] = sizes.word
+    core.talk[7] = p.heap.field(output, first).word
+    core.talk[8] = p.heap.field(output, first + 1).word
     let _ = drive(world, mut core, mut p, mut cx, COMMAND, 3)
 }
 

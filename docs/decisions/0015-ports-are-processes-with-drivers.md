@@ -21,8 +21,9 @@ Until stage 3 this VM had one kind of port, for programs. The engine started the
 4. **What this VM brings itself is a driver, too**, made with the same header: programs of the operating system, files that are already open, and
    `ram_file`. There is no second way to be a port. The three are written anew. What they do was read from OTP's documentation and
    tried on OTP.
-5. **One thread waits for all files.** It uses `select`, because `poll` on macOS cannot watch terminals and other devices. Stage 0.4 brings sockets,
-   and with them `kqueue` and `epoll`.
+5. **One thread waits for all files.** On macOS it lets the kernel remember sockets, with `kqueue`, so that a thousand silent connections cost
+   nothing. For terminals, other devices and pipes it uses `select`, since `poll` on macOS cannot watch them. On Linux it is `poll` for all of
+   them, and `epoll` comes when Linux is measured.
 6. **A program has a thread that starts it and waits for its end.** So no program holds up the engine, and children that a library starts
    itself are left alone. OTP has a program of its own for this, `erl_child_setup`.
 7. **On macOS everything runs on the second thread of the program.** Windows exist only on the first one there. OTP lends it to a driver that
@@ -39,6 +40,10 @@ Until stage 3 this VM had one kind of port, for programs. The engine started the
 - **"Nobody can go on" was wrong** if the last one to say something was a program behind a port.
 - **Ending with open windows crashed now and then**, in 2 of 60 runs. `exit` cleans up after all libraries, on the thread of the engine, while the loop of the windows
   still ran on the first one. Now a program that has lent its first thread ends without that. 60 more runs had no crash.
+
+- **A told condition was not heard**, about once in some thousand waits. A native function that waits for a condition on the engine's thread
+  waits a millisecond at a time and answers other threads in between. Whoever was told just when the millisecond was over waited for ever. Now
+  the wait ends after each of them, which a condition may do at any time, and the caller looks for itself.
 
 ## How it was checked
 
