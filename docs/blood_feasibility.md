@@ -94,7 +94,7 @@ added safely while running), **L** traps contained only when the VM is a library
 | **G9** | Cryptography and TLS | `crypto` is OpenSSL behind a NIF. `ssl` and `public_key` are Erlang | `crypto` as OTP ships it | U, by way of G8 | 0.3, 0.4 |
 | **G10** | Phoenix, Ecto, Oban | Every application in it starts. `pg`, `global`, `sys`, `persistent_term`, `counters` | The last two | - | 0.6 |
 | **G11** | Speed, cores, memory | Its suite takes hours of computing on the BEAM with its JIT | One thread, no JIT | W, S, U | 0.5, 0.7 |
-| **G12** | The rest | The seven instructions that OTP 29 has more than 28. Introspection, tracing, calls whose target is only known when they run | None | - | 0.4, 0.6 |
+| **G12** | The rest | The seven instructions that OTP 29 has more than 28. Introspection, tracing, calls whose target is only known when they run | None | - | 0.6 |
 What the numbers changed:
 
 - **Instructions are the smaller half.** The larger one is hundreds of built-in functions, ETS, sockets and NIFs.

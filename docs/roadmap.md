@@ -13,9 +13,9 @@ Every stage has the same kind of test: **run the same `.beam` files on Erlang/OT
 | **0.1** Runtime and engine boundary | Actors, scheduler, two engines | prepares G1, G2 | Done |
 | **0.2** AtomVM parity | Sequential code, processes, timers, code loading | G1, most of G2 | **485 of 485** of AtomVM's own tests answer as on OTP (ADR [10](decisions/0010-atomvm-parity.md)). **Done** |
 | **0.3** OTP itself, and native code | Booting OTP. The functions its libraries need. The C interfaces `erl_nif` and `erl_driver` | rest of G2, G3, G4, G5, G8 | [Four stages](#done-03-otp-itself-and-native-code), OTP's `crypto` and `asn1` loaded unmodified among them. **Done, with one limit of its gate missed** |
-| **0.4** Ports, sockets, distribution | The world outside the VM, other nodes | G6, G7, G9, a part of G12 | Two nodes, one of them the BEAM, talk to each other. TLS works |
+| **0.4** Elixir, sockets, the application | Elixir's compiler and tools running here, `gen_tcp`, `gen_udp` and TLS, and with them the application of ADR 2, as far as one core carries it | G6, G9, a part of G5 | [Four stages](#now-04-elixir-sockets-and-the-application) |
 | **0.5** Several cores | One scheduler per core, processes that move between them, dirty schedulers | G11 | Every test so far passes on 1, 2 and all cores. Speed grows with the cores |
-| **0.6** The test ladder | Whatever its suites find missing | G3, G5, G10, G12 | [Four rungs](#the-test-ladder), the last of them the final test |
+| **0.6** The test ladder | Other nodes, tracing, and whatever else its suites find missing | G3, G5, G10, G12 | [Four rungs](#the-test-ladder), the last of them the final test. Two nodes, one of them the BEAM, talk to each other |
 | **0.7** Compiled code | A second tier that compiles hot modules ahead of time, from the types in their `.beam` files | G11 | The ladder passes again with it switched on. The gate shows what it brings |
 | **1.0** | | | All rungs, on all cores, with both tiers |
 
@@ -41,13 +41,57 @@ reason. What the ratios have to be is set for each gate before it is measured.
 | --- | --- | --- |
 | 0.2 | Spawning and messages at most 2 times the time of the BEAM without JIT. Sequential code: at most 4 times | Confirmed, for this milestone only |
 | 0.3 | No worse than 0.2, and [five limits](#the-gate-of-03) for what is new | Four of the five hold |
-| 0.4 | No worse than 0.3 | Proposed |
+| 0.4 | No worse than 0.3, and [six limits](#the-gate-of-04) for what is new | Set before anything of it was measured |
 | 0.5 | Messages and spawning on all cores: at least 0.7 of the BEAM's own gain from the same cores | Proposed |
 | 0.6 | Sequential code at most 2 times the BEAM without JIT, and a call into a native library, too: the limit that 0.3 missed | Proposed |
 | 0.7 | Hot modules, compiled: faster than on the BEAM with its JIT | The size of the lead is open |
 
 **A full replacement has to beat the BEAM with its JIT.** The limits of 0.2 only say that an interpreter is good enough to go on from.
 They are not what the project settles for, and no later gate may point to them.
+
+## Now: 0.4, Elixir, sockets and the application
+
+The final test comes early. It was meant for the end of the ladder, but nothing finds gaps as well as a large program that nobody here wrote.
+What 0.4 cannot reach is the whole of it: that needs several cores and more speed, and stays the last rung of the ladder. In exchange,
+other nodes moved from 0.4 to 0.6. The application runs on one node, and OTP's suites need two.
+
+**One rule for all four stages: each gap that is found becomes three things**, a fix, the smallest case that shows it, and a comparison
+of that case with OTP that runs in `vm/check.sh` from then on. A gap that stays is written down with its reason. No test is changed to pass.
+
+1. **Elixir runs here.** `elixir`, `elixirc`, `mix` and `ex_unit` as they are installed, started by their own scripts. The bar:
+   - Elixir's compiler, running here, compiles Elixir's own six applications. The `.beam` files are the same as those it writes on OTP.
+   - Elixir's own test suites give the same list of results as on OTP, test by test.
+   - The memory of a module goes back when it is purged. Compiling Elixir code makes and purges thousands, and until now each stays.
+2. **Sockets.** What is behind `gen_tcp`, `gen_udp`, `inet` and `socket`, for IPv4, IPv6 and local sockets, waited for with `kqueue`. The bar:
+   - 50,000 generated steps with sockets, right and wrong ones, answer as on OTP.
+   - OTP's `ssl` and `inets` run unmodified: TLS 1.2 and 1.3 between this VM and the BEAM, in both directions.
+   - OTP's own suites for `gen_tcp`, `gen_udp` and `inet` give the same list of results as on OTP, but for tests that need a second node.
+3. **The packages.** Phoenix, LiveView, Ecto with Postgrex, Oban, Bandit and what they stand on, with their native libraries. The bar:
+   - `mix` compiles all packages the application uses here, to the same `.beam` files as on OTP.
+   - The own test suites of ten of them, chosen by how much rests on them, give the same list of results as on OTP.
+4. **The application**, unmodified, from an empty build directory:
+   - It is compiled by the compilers running here, to the same `.beam` files as on OTP.
+   - It boots. The same processes are in its supervision tree, and its endpoint answers with the same pages as on OTP.
+   - Its own test suite runs. The list of results is compared with that of OTP on the same computer, test by test. Every test that passes there and
+     not here has its reason written down. How many are left at the end is the result of this milestone, whatever the number is.
+
+**Finished when** the first three hold, the fourth compiles, boots and has its list, and the gate is passed.
+
+### The gate of 0.4
+
+One core on both sides: the BEAM runs with one scheduler.
+
+| Measured | To pass |
+| --- | --- |
+| Processes, messages and sequential code, the 28 programs of 0.2 | At most 10% slower than in 0.3, each of the two means |
+| Compiling Elixir's own application `elixir` with Elixir | At most 2.5 times the BEAM without JIT |
+| The memory that takes at its highest point | At most 2 times the BEAM |
+| Making, calling and purging a module, 20,000 times | The last 1,000 take no more memory than the first 1,000 |
+| 100 bytes there and back through `gen_tcp` on one computer, and 1 GB in one direction | At most 1.5 times the BEAM without JIT, each |
+| A page of a Phoenix application over HTTP, without a database | At most 2 times the BEAM without JIT |
+
+**Would stop the project** if the memory that Elixir's compiler needs here did not fit where the BEAM's fits, or if one core turned out so slow that
+the application cannot be compiled within a day.
 
 ## Done: 0.3, OTP itself and native code
 
@@ -162,8 +206,8 @@ Each rung is climbed as soon as the stages under it allow. 0.6 is finished when 
 | --- | --- | --- |
 | 1 | AtomVM's: 485 | 0.2 |
 | 2 | OTP's own for the emulator: the 103 suites in `erts/emulator/test`, then those of `kernel` and `stdlib` | 0.3 for `common_test`, 0.4 for files and ports |
-| 3 | Elixir's, with `elixirc` running here | 0.3, 0.4. The compiler is itself the largest program so far |
-| 4 | Those of the application of ADR 2: the final test | All |
+| 3 | Elixir's, with `elixirc` running here | 0.4, stage 1 |
+| 4 | Those of the application of ADR 2: the final test | 0.4 as far as it gets, and then all |
 
 A suite that tests how the BEAM is built and not what it does, such as its allocators, is listed with that reason. Nobody drops a
 failing test in silence: the count is always of all.
@@ -178,21 +222,20 @@ failing test in silence: the count is always of all.
 | Applications as OTP starts them, and the full `kernel` and `stdlib` | "currently very limited", its documentation | G5 | 0.3, stage 1: done |
 | NIFs loaded while running | They "need to be linked with the VM", its documentation | G8 | 0.3, stage 3: done |
 | Most of ETS: ordered sets, traversal, matching, match specifications, table information, fixing | 32 functions absent. Its source says that `ordered_set` is not supported | G4 | 0.3, stage 2: done |
-| Files and sockets as OTP's libraries expect them | It has its own. 9 of its tests need a network and are not in 0.2 | G6 | Files: 0.3, stage 1: done. Sockets: 0.4 |
+| Files and sockets as OTP's libraries expect them | It has its own. 9 of its tests need a network and are not in 0.2 | G6 | Files: 0.3, stage 1: done. Sockets: 0.4, stage 2 |
 | Ports to external programs | Ports are drivers linked into it | G7 | 0.3, stage 4: done |
-| Cryptography and TLS | It has them through MbedTLS. 8 of its tests are not in 0.2, since here they wait for OTP's own library | G9 | `crypto` 0.3, stage 3: done. TLS 0.4 |
-| Distribution | Partial | G12 | 0.4 |
+| Cryptography and TLS | It has them through MbedTLS. 8 of its tests are not in 0.2, since here they wait for OTP's own library | G9 | `crypto` 0.3, stage 3: done. TLS 0.4, stage 2 |
+| Distribution | Partial | G12 | 0.6 |
 | Dirty schedulers | Its documentation | G8 | 0.5 |
-| Running the Erlang and Elixir compilers | Not tested by it | G5 | Erlang's: 0.3, stage 2: done. Elixir's: 0.6 |
+| Running the Erlang and Elixir compilers | Not tested by it | G5 | Erlang's: 0.3, stage 2: done. Elixir's: 0.4, stage 1 |
 | Tracing, native records of OTP 29 | Nothing there | G12 | 0.6, rung 2 |
 | Speed | "much slower than BEAM, even with JIT compiler enabled", its documentation | G11 | the gates, 0.5, 0.7 |
 
 ## Notes on the later stages
 
-- **0.4**: an address needs room for a node. Sockets belong to the host, as files and clocks do today (ADR
-  [13](decisions/0013-otp-boots-unchanged.md)).
 - **0.5** adds no new structures to processes, mailboxes and heaps. Those have to be right from 0.2 on (ADR
   [12](decisions/0012-one-scheduler-per-core.md)).
+- **0.6**: an address needs room for a node.
 - **0.7**: the compiler of OTP writes what it knows about types into the `Type` chunk of every module. `beam/` finds the chunk and
   does not read it yet. Compiled code gets in by `dlopen`, as a native library does (`experiments/jit_with_ffi` shows the rest of
   the way). The interpreter stays: it runs what nobody compiled.
