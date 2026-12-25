@@ -1,0 +1,8 @@
+// `caps: []` is load-bearing: the compiler refuses to provide a clock, random numbers, files or threads
+// anywhere in the runtime, so a run is a function of its inputs. It has holes, which
+// `scripts/purity.sh` covers. See ADR 0004.
+Package {
+    name: "actor"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,111 @@
+/// What the program outside the runtime may do. The host acts as actor 0, so most of this is the
+/// matching [[Context]] operation run between turns, followed by [[settle]].
+namespace actor
+
+/// Starts an actor. See [[Context.spawn]].
+pub fn Runtime.spawn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, move process: P) -> Result<Pid, SpawnError<P>> {
+    let r = rt.cx.spawn(move process)
+    settle(mut rt)
+    move r
+}
+
+/// Moves a message into an actor's mailbox. See [[Context.send]].
+pub fn Runtime.send<E, P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> { rt.cx.send(to, move message) }
+
+/// As [[Context.post]].
+pub fn Runtime.post<E, P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, to: Pid, move message: M) -> bool { rt.cx.post(to, move message) }
+
+/// The oldest event sent to the host: a message, or the `Down` of something the host monitors.
+pub fn Runtime.receive<E, P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>) -> Option<Event<M, F>> { rt.cx.receive() }
+
+/// As [[Context.monitor]], with the `Down` coming out of [[Runtime.receive]].
+pub fn Runtime.monitor<E, P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, pid: Pid) -> MonitorRef fails { OutOfMonitors } { rt.cx.monitor(pid)? }
+
+pub fn Runtime.demonitor<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, monitor: MonitorRef) -> bool { rt.cx.demonitor(monitor) }
+
+/// Ends an actor now. Its process, messages and edges are reclaimed before this returns.
+pub fn Runtime.kill<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, pid: Pid) -> bool {
+    let done = rt.cx.kill(pid)
+    settle(mut rt)
+    done
+}
+
+/// Sets the logical time [[Context.now]] answers. The runtime never reads a real clock, so time is
+/// one more input to a run. Time does not go backwards: an earlier value is ignored.
+pub fn Runtime.advance_clock<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, now: u64) {
+    if now <= rt.cx.clock { return }
+    rt.cx.clock = now
+    trace_add(mut rt.cx.trace, .Clock, 0, now)
+}
+
+/// Lets the engine do something between turns that needs a context, as the host. For work that belongs to no actor.
+pub fn Runtime.outside<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, work: (mut E, mut Context<P, M, F>) -> ()) {
+    work(mut rt.engine, mut rt.cx)
+    settle(mut rt)
+}
+
+/// Reads a process between turns, for tests and inspection.
+pub fn Runtime.peek<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pid: Pid) -> Option<view P> {
+    let slot = slot_of(rt.cx, pid)
+    if slot == NIL || slot == HOST { return .None }
+    .Some(rt.processes[rt.cx.slots[slot.to_u64()].at.to_u64()])
+}
+
+pub fn Runtime.is_alive<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pid: Pid) -> bool { rt.cx.is_alive(pid) }
+/// The host's own address, to hand to actors that report to it.
+pub fn Runtime.host<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> Pid { pid_at(rt.cx, HOST) }
+pub fn Runtime.live<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.live.to_u64() }
+pub fn Runtime.runnable<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.runnable.to_u64() }
+pub fn Runtime.queued_messages<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.messages.to_u64() }
+pub fn Runtime.active_monitors<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.live_edges.to_u64() }
+pub fn Runtime.counters<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> Counters { rt.cx.counters }
+pub fn Runtime.trace<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> view Trace { rt.cx.trace }
+
+/// Bytes of bookkeeping reserved so far, without what processes and messages own themselves. Tables
+/// keep their high-water capacity.
+pub fn Runtime.table_bytes<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 {
+    rt.cx.slots.cap() * std.mem.size_of<Slot>() + rt.cx.nodes.cap() * std.mem.size_of<Node<M, F>>()
+        + rt.cx.edges.cap() * std.mem.size_of<Edge>() + rt.processes.cap() * std.mem.size_of<P>() + rt.owners.cap() * 4
+}
+
+/// Ends every actor, then the runtime. A runtime whose messages or processes are `linear` cannot simply
+/// go out of scope: the checker requires this call.
+pub fn Runtime.shutdown<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(move rt: Runtime<E, P, M, F>) -> Counters {
+    // Killing an actor can end others through ownership, so look again from the end each time.
+    while rt.owners.len() > 0 {
+        let slot = rt.owners[rt.owners.len() - 1]
+        doom(mut rt.cx, slot, .Killed)
+        settle(mut rt)
+    }
+    while rt.receive() is .Some(event) {
+        if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 }
+    }
+    let totals = rt.cx.counters
+    let Runtime { engine, cx, processes, .. } = move rt
+    let Context { nodes, births, .. } = move cx
+    // Both are empty by now. The checker cannot know that, and asks what happens if not.
+    while births.try_pop() is .Some(b) {
+        let Birth { process, .. } = move b
+        Engine.terminate(mut engine, move process)
+    }
+    while processes.try_pop() is .Some(p) { Engine.terminate(mut engine, move p) }
+    drop_empty(move births)
+    drop_empty(move processes)
+    nodes.drain_with() { move n => node_dispose(move n) }
+    totals
+}
+
+priv fn drop_empty<T: ?Discard>(move v: Vec<T>) {
+    match move Vec.into_empty(move v) {
+        .Ok(_) => {}
+        .Err(rest) => drop_empty(move rest)
+    }
+}
+
+priv fn node_dispose<M: Message + ?Discard, F: std.Clone>(move n: Node<M, F>) {
+    let Node { event, .. } = move n
+    match move event {
+        .Some(e) => { let _ = event_reclaim(move e) }
+        .None => {}
+    }
+}

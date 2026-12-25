@@ -1,0 +1,303 @@
+/// Behaviour of single transitions. `docs/invariants.md` maps each invariant to these by name.
+namespace actor
+
+test "I7 messages from one sender arrive in order" {
+    let rt = stage(Config { budget: 3 })
+    let a = enter(mut rt)
+    for id in 0..20u64 { tell(mut rt, a, .Take(parcel(id, 0))) }
+    play(mut rt)
+    let want: Vec<u64> = []
+    for id in 0..20u64 { want.push(id) }
+    if rt.peek(a) is .Some(p) { assert p.state.taken == want } else { assert false }
+    let totals = Runtime.shutdown(move rt)
+    assert totals.sent == 20 && totals.delivered == 20 && totals.reclaimed == 0
+}
+
+test "I3 a stale pid does not reach the actor that reuses its slot" {
+    let rt = stage(Config {})
+    let old = enter(mut rt)
+    assert rt.kill(old)
+    let new = enter(mut rt)
+    assert old.raw() & 0xffff_ffff == new.raw() & 0xffff_ffff
+    assert old != new && !rt.is_alive(old) && rt.is_alive(new)
+    let back = refusal(rt.send(old, .Take(parcel(7, 4))))
+    assert back.0 == Why.NoActor && back.1 == 28
+    assert !rt.kill(old)
+    assert rt.peek(old) is .None
+    play(mut rt)
+    if rt.peek(new) is .Some(p) { assert p.state.taken.len() == 0 }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I3 a slot is retired rather than reuse its last generation" {
+    let rt = stage(Config { max_generation: 3 })
+    let seen: Vec<Pid> = []
+    for _ in 0..10u64 {
+        let pid = enter(mut rt)
+        for old in seen { assert old != pid && !rt.is_alive(old) }
+        seen.push(pid)
+        assert rt.kill(pid)
+        assert_sound(rt)
+    }
+    // Ten lives at three per slot need four slots, besides the host's.
+    assert rt.cx.slots.len() == 5
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I4 a refused send gives the message back, whatever the reason" {
+    let rt = stage(Config { mailbox_capacity: 2, max_messages: 3 })
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    tell(mut rt, a, .Take(parcel(1, 8)))
+    tell(mut rt, a, .Take(parcel(2, 8)))
+    let full = refusal(rt.send(a, .Take(parcel(3, 8))))
+    assert full.0 == Why.MailboxFull && full.1 == 24
+    tell(mut rt, b, .Take(parcel(4, 8)))
+    let out = refusal(rt.send(b, .Take(parcel(5, 8))))
+    assert out.0 == Why.OutOfMessages && out.1 == 40
+    assert rt.counters().refused == 2 && rt.queued_messages() == 3
+    play(mut rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I4 a moved payload is neither copied nor reallocated" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    // Warm the node pool so the measured round allocates nothing of its own.
+    tell(mut rt, a, .Forward { to: b, parcel: parcel(1, 0) })
+    play(mut rt)
+    let p = parcel(3, 100_000)
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    tell(mut rt, a, .Forward { to: b, parcel: move p })
+    let _ = rt.run(2)
+    let allocs_spent = std.perf.heap_allocs() - allocs
+    let copies_spent = std.perf.buffer_copies() - copies
+    assert allocs_spent == 0 && copies_spent == 0
+    play(mut rt)
+    if rt.peek(b) is .Some(q) { assert q.state.sum == 300_001 } else { assert false }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I8 a suspended actor takes no steps, and a message wakes it" {
+    let rt = stage(Config { trace: .Record { limit: 1000 } })
+    let a = enter(mut rt)
+    play(mut rt)
+    let before = rt.counters()
+    assert rt.run(1_000_000) == Outcome.Idle
+    assert rt.counters() == before
+    tell(mut rt, a, .Take(parcel(1, 0)))
+    play(mut rt)
+    assert rt.counters().reductions == before.reductions + 1
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 an actor that never stops working does not keep others waiting" {
+    let budget: u32 = 10
+    let rt = stage(Config { budget })
+    let hog = enter(mut rt)
+    let meek = enter(mut rt)
+    play(mut rt)
+    tell(mut rt, hog, .Work { n: 1_000_000 })
+    let _ = rt.run(55)
+    let before = rt.counters().reductions
+    tell(mut rt, meek, .Take(parcel(1, 0)))
+    let served = loop {
+        let _ = rt.run(1)
+        if rt.peek(meek) is .Some(p) && p.state.taken.len() == 1 { break rt.counters().reductions - before }
+    }
+    assert served <= budget.to_u64() + 1
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a charged step yields sooner" {
+    let rt = stage(Config { budget: 10 })
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    play(mut rt)
+    for _ in 0..4u64 { tell(mut rt, a, .Cost { reductions: 9 }) }
+    tell(mut rt, b, .Take(parcel(1, 0)))
+    let _ = rt.run(1)
+    let a_left = rt.queued_messages()
+    assert a_left == 4
+    play(mut rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I10 ending an actor reclaims its mailbox, state and edges" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    play(mut rt)
+    tell(mut rt, a, .Watch(b))
+    tell(mut rt, b, .Watch(a))
+    play(mut rt)
+    for id in 0..5u64 { tell(mut rt, a, .Take(parcel(id, 64))) }
+    assert rt.active_monitors() == 2 && rt.queued_messages() == 5
+    assert rt.kill(a)
+    assert_sound(rt)
+    assert rt.active_monitors() == 0 && rt.queued_messages() == 0 && rt.live() == 1
+    assert rt.counters().reclaimed == 5
+    play(mut rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I10 a failed step ends the actor with its typed fault and leaves the others alone" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    let _ = watch(mut rt, a)
+    tell(mut rt, b, .Take(parcel(9, 0)))
+    tell(mut rt, a, .Crash { code: 42 })
+    tell(mut rt, a, .Take(parcel(1, 16)))
+    play(mut rt)
+    assert !rt.is_alive(a) && rt.is_alive(b)
+    let r = hear(mut rt)
+    assert r.heard == Heard.Down && r.pid == .Some(a) && r.exit == .Some(.Raised { class: .Error, reason: .Told(42) })
+    if rt.peek(b) is .Some(p) { assert p.state.taken.len() == 1 } else { assert false }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I11 each monitor hears of an end exactly once" {
+    let rt = stage(Config {})
+    let target = enter(mut rt)
+    let watcher = enter(mut rt)
+    // Three monitors from one watcher, one of them cancelled, and one from the host.
+    for _ in 0..3u64 { tell(mut rt, watcher, .Watch(target)) }
+    play(mut rt)
+    let cancel = if rt.peek(watcher) is .Some(p) { p.state.monitors[1] } else { watch(mut rt, target) }
+    tell(mut rt, watcher, .Unwatch(cancel))
+    let _ = watch(mut rt, target)
+    play(mut rt)
+    tell(mut rt, target, .Quit)
+    play(mut rt)
+    if rt.peek(watcher) is .Some(p) {
+        assert p.state.downs.len() == 2
+        for d in p.state.downs { assert d.0 == target && d.1 == Exit<Oops>.Normal }
+    } else { assert false }
+    assert hear(mut rt).heard == Heard.Down
+    assert hear(mut rt).heard == Heard.Nothing
+    assert !rt.kill(target)
+    assert hear(mut rt).heard == Heard.Nothing
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I11 monitoring an actor that is gone reports it once, at once" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    assert rt.kill(a)
+    let m = watch(mut rt, a)
+    let r = hear(mut rt)
+    assert r.heard == Heard.Down && r.pid == .Some(a) && r.monitor == .Some(m) && r.exit == .Some(.NoActor)
+    assert hear(mut rt).heard == Heard.Nothing && !rt.demonitor(m)
+    assert_sound(rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I11 a full mailbox still accepts Down" {
+    let rt = stage(Config { mailbox_capacity: 1, max_messages: 1 })
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    play(mut rt)
+    tell(mut rt, a, .Watch(b))
+    play(mut rt)
+    tell(mut rt, a, .Take(parcel(1, 0)))
+    assert rt.kill(b)
+    play(mut rt)
+    if rt.peek(a) is .Some(p) { assert p.state.downs.len() == 1 && p.state.taken.len() == 1 } else { assert false }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I10 owned actors end with their owner, however deep the chain" {
+    let rt = stage(Config {})
+    let top = enter(mut rt)
+    let tip = top
+    // Each puppet begets the next. A recursive cascade this deep would overflow the native stack.
+    let depth: u64 = 50_000
+    for _ in 0..depth {
+        tell(mut rt, tip, .Beget { owned: true })
+        let _ = rt.run(4)
+        if rt.peek(tip) is .Some(p) { tip = p.state.kids[0] }
+    }
+    play(mut rt)
+    assert rt.live() == depth + 1
+    assert rt.kill(top)
+    assert rt.live() == 0 && !rt.is_alive(tip)
+    assert_sound(rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I2 an actor that kills itself never runs again" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    let _ = watch(mut rt, a)
+    tell(mut rt, a, .Kill(a))
+    tell(mut rt, a, .Take(parcel(1, 0)))
+    play(mut rt)
+    assert !rt.is_alive(a)
+    assert rt.counters().reductions == 2
+    assert hear(mut rt).exit == .Some(.Killed)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "limits refuse visibly" {
+    let rt = stage(Config { max_actors: 2, max_monitors: 1 })
+    let a = enter(mut rt)
+    let _ = enter(mut rt)
+    assert rt.spawn(puppet()) is .Err(_)
+    let _ = watch(mut rt, a)
+    assert (try rt.monitor(a)) is .Err(_)
+    assert_sound(rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "the host's mailbox receives what actors send to it" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    tell(mut rt, a, .Forward { to: rt.host(), parcel: parcel(5, 2) })
+    play(mut rt)
+    assert hear(mut rt).heard == Heard.Parcel { sum: 10 }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I2 an actor killed earlier in the same turn can no longer be sent to" {
+    let rt = stage(Config {})
+    let killer = enter(mut rt)
+    let victim = enter(mut rt)
+    play(mut rt)
+    // Both orders are obeyed in one turn, before the victim is reclaimed.
+    tell(mut rt, killer, .Kill(victim))
+    tell(mut rt, killer, .Forward { to: victim, parcel: parcel(1, 8) })
+    play(mut rt)
+    if rt.peek(killer) is .Some(p) { assert p.state.returned == 1 } else { assert false }
+    let totals = Runtime.shutdown(move rt)
+    assert totals.refused == 1 && totals.reclaimed == 0
+}
+
+test "I11 the reference of a finished monitor does not cancel its successor" {
+    let rt = stage(Config {})
+    let a = enter(mut rt)
+    let old = watch(mut rt, a)
+    assert rt.demonitor(old)
+    let new = watch(mut rt, a)
+    assert old.raw() & 0xffff_ffff == new.raw() & 0xffff_ffff && old != new
+    assert !rt.demonitor(old)
+    assert rt.kill(a)
+    assert hear(mut rt).monitor == .Some(new)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I11 an actor that is itself ending is told nothing" {
+    let rt = stage(Config {})
+    let killer = enter(mut rt)
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    tell(mut rt, b, .Watch(a))
+    play(mut rt)
+    tell(mut rt, killer, .Kill(a))
+    tell(mut rt, killer, .Kill(b))
+    play(mut rt)
+    assert rt.live() == 1
+    assert Runtime.shutdown(move rt).downs == 0
+}

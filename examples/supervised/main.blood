@@ -1,0 +1,77 @@
+/// A worker that crashes on every third task, and the supervisor that replaces it.
+///
+/// The runtime has no clock. This program sets the time, so the output, crashes included, is the same
+/// on every run and every machine.
+///
+///     scripts/blood run examples.supervised.main
+namespace examples.supervised
+
+priv enum Task { Divide { a: i64, b: i64 } }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Failure { DivisionByZero, Supervision(actor.SupervisorError) }
+
+/// Both kinds of actor of this program: `Native` runs one state type.
+priv struct Member { supervises: Option<actor.Supervisor<str>>, done: u64 }
+
+impl actor.Message for Task { fn reclaim(move m: Task) {} }
+
+priv fn worker(_: str) -> actor.Machine<Member> { actor.Machine.new(Member { supervises: .None, done: 0 }) }
+
+priv fn Member.on(mut me: Member, move input: actor.Step<Task, Failure>, mut cx: actor.Context<actor.Machine<Member>, Task, Failure>) -> actor.Next fails { Failure } {
+    // Taken out and put back: an enum's payload cannot be changed in place.
+    if std.mem.replace(mut me.supervises, .None) is .Some(supervisor) {
+        let s = supervisor
+        let outcome: Result<(), actor.SupervisorError> = match move input {
+            .Start => try actor.Supervisor.start(mut s, mut cx, worker)
+            .Got(.Down { pid, exit, .. }) => match try actor.Supervisor.on_down(mut s, pid, exit, mut cx, worker) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+            _ => .Ok(())
+        }
+        me.supervises = .Some(move s)
+        if outcome is .Err(e) { fail .Supervision(e) }
+        return .Receive
+    }
+    match move input {
+        .Got(.Message(.Divide { a, b })) => {
+            // Looked for, not trapped: a trap would end the whole program (docs/failure_model.md).
+            let quotient: Option<i64> = try a.checked_div(b)
+            if quotient is .None { fail .DivisionByZero }
+            me.done += 1
+        }
+        _ => {}
+    }
+    .Receive
+}
+
+impl actor.Behavior<Task, Failure> for Member {
+    fn step(mut me: Self, move input: actor.Step<Task, Failure>, mut cx: actor.Context<actor.Machine<Self>, Task, Failure>) -> Result<actor.Next, Failure> { try Member.on(mut me, move input, mut cx) }
+    fn finish(move me: Self) {}
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let rt = actor.Runtime.new<actor.Native<Member>, actor.Machine<Member>, Task, Failure>(actor.Native<Member> {}, actor.Config {})
+    let policy = actor.Supervisor.new<str>([actor.ChildSpec { start: "divider" }], actor.Intensity { max: 2, window: 10 })
+    let .Ok(boss) = rt.spawn(actor.Machine.new(Member { supervises: .Some(move policy), done: 0 })) else { return }
+    let _ = try rt.monitor(boss)
+    let _ = rt.run(1000)
+
+    for second in 0..30u64 {
+        rt.advance_clock(second)
+        let child: Option<actor.Pid> = if rt.peek(boss) is .Some(p) && p.state.supervises is .Some(s) { s.child(0) } else { .None }
+        let .Some(pid) = child else { break }
+        // Seldom at first, then faster than the supervisor puts up with.
+        let every: u64 = if second < 20 { 8 } else { 2 }
+        let b = if second % every == every - 1 { 0i64 } else { 7 }
+        let _ = rt.post(pid, .Divide { a: 42, b })
+        let _ = rt.run(1000)
+        if !rt.is_alive(pid) { say("second ${second}: ${pid} crashed") }
+    }
+    if rt.receive() is .Some(.Down { exit: .Raised { reason, .. }, .. }) { say("the supervisor gave up: ${reason}") }
+    say("actors left: ${rt.live()}")
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }

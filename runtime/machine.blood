@@ -1,0 +1,93 @@
+/// The deterministic state machine engine: actors written directly in Blood.
+///
+/// An actor is a state and a step function that handles one event and returns. One [[Machine]] type
+/// runs one `B`, so an application with several kinds of actor makes `B` an enum of their states.
+/// Useful for tests, for the runtime's own services and as the fastest engine there can be. It is not
+/// how a guest language runs: that needs one universal process type (`docs/execution_engines.md`).
+namespace actor
+
+/// What a step is handed. Exactly one per step.
+pub enum Step<M, F> {
+    /// First step of a new actor.
+    Start,
+    /// The actor answered [[Next.Continue]] last time.
+    Continue,
+    /// The oldest event in the mailbox, now owned by the step.
+    Got(Event<M, F>),
+}
+
+/// What an actor asks for when its step ends. Between steps an actor holds no stack.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// Take the next event from the mailbox.
+    Receive,
+    /// More of its own work to do: run again without receiving. Its mailbox waits.
+    Continue,
+    /// End normally.
+    Stop,
+}
+
+pub trait Behavior<M: ?Discard, F> {
+    /// Runs one bounded step. `me` is this actor's state and nobody else's. `cx` can address other
+    /// actors but cannot reach their states: they are not in it.
+    ///
+    /// The answer is a `Result` because a trait method cannot be generic over a `fails` row. Write
+    /// the body as an ordinary function with `fails { F }` and answer `try body(..)`.
+    fn step(mut me: Self, move input: Step<M, F>, mut cx: Context<Machine<Self>, M, F>) -> Result<Next, F>
+
+    /// Disposes of the state of an actor that has ended, however it ended.
+    fn finish(move me: Self)
+}
+
+pub struct Machine<B> {
+    pub state: B,
+    priv phase: Phase,
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Start, Continue, Receive }
+
+/// Wraps an actor's first state, ready to spawn.
+pub fn Machine.new<B: ?Discard>(move state: B) -> Machine<B> { Machine<B> { state: move state, phase: .Start } }
+
+/// Takes the state back out of a machine that was refused a place.
+pub fn Machine.into_state<B: ?Discard>(move m: Machine<B>) -> B {
+    let Machine { state, .. } = move m
+    move state
+}
+
+/// The engine for [[Machine]]s of `B`. Their code is compiled in, so there is nothing for it to hold.
+pub struct Native<B> {}
+
+impl<B: Behavior<M, F> + std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable> Engine<Machine<B>, M, F> for Native<B> {
+    fn execute(mut me: Self, mut process: Machine<B>, mut cx: Context<Machine<B>, M, F>) -> Execution<F> {
+        // The budget is checked before an event is taken: an event taken and not handled is lost, and
+        // for a `linear` message the checker refuses code that could do that.
+        while cx.spend(1) {
+            let input: Step<M, F> = match process.phase {
+                .Start => .Start
+                .Continue => .Continue
+                .Receive => match move cx.receive() {
+                    .Some(event) => .Got(move event)
+                    .None => { refund(mut cx, 1)
+                        return .Waiting }
+                }
+            }
+            let answer = Behavior.step(mut process.state, move input, mut cx)
+            match move answer {
+                .Ok(next) => match next {
+                    .Receive => process.phase = .Receive
+                    .Continue => process.phase = .Continue
+                    .Stop => return .Completed
+                }
+                .Err(reason) => return .Raised { class: .Error, reason: move reason }
+            }
+        }
+        if process.phase is .Receive { .Waiting } else { .Yielded }
+    }
+
+    fn terminate(mut me: Self, move process: Machine<B>) {
+        let Machine { state, .. } = move process
+        Behavior.finish(move state)
+    }
+}

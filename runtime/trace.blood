@@ -1,0 +1,112 @@
+/// Deterministic execution tracing.
+///
+/// Every transition appends one entry. The runtime has no source of time, randomness or threads, so
+/// two runs with the same inputs write the same trace, and comparing digests compares runs.
+namespace actor
+
+@derive(Copy, Eq)
+pub enum TraceMode {
+    Off,
+    /// Keeps a running 64-bit digest and a count, and no entries.
+    Digest,
+    /// Keeps the digest and the first `limit` entries.
+    Record { limit: u64 },
+}
+
+/// One transition. `docs/computational_model.md` names the same set.
+@derive(Copy, Eq, Show)
+pub enum Op { Spawn, Send, Refuse, Wake, Schedule, Receive, Yield, Suspend, Exit, Monitor, Demonitor, Down, Clock }
+
+/// `subject` is the actor the transition happens to. `detail` depends on `op`: see [[Trace.render]].
+@derive(Copy, Eq)
+pub struct TraceEntry { pub op: Op, pub subject: u64, pub detail: u64 }
+
+pub struct Trace {
+    priv mode: TraceMode,
+    priv entries: Vec<TraceEntry>,
+    priv count: u64,
+    priv digest: u64,
+}
+
+priv fn trace_new(mode: TraceMode) -> Trace {
+    Trace { mode, entries: [], count: 0, digest: 0x9e37_79b9_7f4a_7c15 }
+}
+
+@overflow(wrap)
+priv fn trace_mix(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0xff51_afd7_ed55_8ccd
+    v ^ (v >> 32)
+}
+
+@inline
+priv fn trace_add(mut t: Trace, op: Op, subject: u64, detail: u64) {
+    if t.mode is .Off { return }
+    trace_add_slow(mut t, op, subject, detail)
+}
+
+@inline(never)
+priv fn trace_add_slow(mut t: Trace, op: Op, subject: u64, detail: u64) {
+    t.count += 1
+    t.digest = trace_mix(trace_mix(trace_mix(t.digest, op_code(op)), subject), detail)
+    if t.mode is .Record(limit) && t.entries.len() < limit { t.entries.push(TraceEntry { op, subject, detail }) }
+}
+
+priv fn op_code(op: Op) -> u64 {
+    match op {
+        .Spawn => 1
+        .Send => 2
+        .Refuse => 3
+        .Wake => 4
+        .Schedule => 5
+        .Receive => 6
+        .Yield => 7
+        .Suspend => 8
+        .Exit => 9
+        .Monitor => 10
+        .Demonitor => 11
+        .Down => 12
+        .Clock => 13
+    }
+}
+
+pub fn Trace.entries(t: Trace) -> [TraceEntry] { t.entries.view_of() }
+pub fn Trace.count(t: Trace) -> u64 { t.count }
+pub fn Trace.digest(t: Trace) -> u64 { t.digest }
+
+/// One line per entry, for reading and for golden tests.
+pub fn Trace.render(t: Trace) -> str {
+    let out: str = ""
+    for e in t.entries {
+        let who = Pid { word: e.subject }
+        let other = Pid { word: e.detail }
+        match e.op {
+            .Spawn => out.push("spawn     $who by $other\n")
+            .Send => out.push("send      $who from $other\n")
+            .Refuse => out.push("refuse    $who from $other\n")
+            .Wake => out.push("wake      $who\n")
+            .Schedule => out.push("schedule  $who\n")
+            .Receive => out.push("receive   $who ${if e.detail == 0 { "message" } else { "down" }}\n")
+            .Yield => out.push("yield     $who after ${e.detail}\n")
+            .Suspend => out.push("suspend   $who after ${e.detail}\n")
+            .Exit => out.push("exit      $who ${exit_word(e.detail)}\n")
+            .Monitor => out.push("monitor   $who by $other\n")
+            .Demonitor => out.push("demonitor $who by $other\n")
+            .Down => out.push("down      $who to $other\n")
+            .Clock => out.push("clock     ${e.detail}\n")
+        }
+    }
+    out
+}
+
+/// The low three bits say which exit; a reason's hash fills the rest.
+priv fn exit_word(code: u64) -> str {
+    match code & 7 {
+        0 => "normal"
+        1 => "raised"
+        2 => "exited"
+        3 => "fault"
+        4 => "killed"
+        5 => "owner-exited"
+        _ => "no-actor"
+    }
+}

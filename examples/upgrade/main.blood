@@ -1,0 +1,63 @@
+/// Code replaced under a running process, and a guest crash that stays a value.
+///
+/// The process here is not a Blood type of its own. It is instructions, loaded while the program runs,
+/// interpreted by `guest.Vm`. Any number of behaviours share the one native `guest.Process`.
+///
+///     scripts/blood run examples.upgrade.main
+namespace examples.upgrade
+
+/// Answers r0 = {From, N} with `N * factor`, for ever. The loop is an external tail call, so each round
+/// starts in whatever version is current.
+fn multiplier(name: u32, go: u32, factor: i64) -> guest.Module {
+    let code: Vec<guest.Op> = [
+        .Receive { to: 0 },
+        .Element { to: 1, tuple: 0, i: 0 },
+        .Element { to: 2, tuple: 0, i: 1 },
+        .Int { to: 3, n: factor },
+        .Mul { to: 2, a: 2, b: 3 },
+        .Send { pid: 1, what: 2 },
+        .CallExternal { module: name, function: go, tail: true },
+    ]
+    guest.Module { name, code: move code, exports: [(go, 0)] }
+}
+
+/// {Host, what}
+fn request(host: actor.Pid, what: guest.Term) -> guest.Fragment {
+    let h = guest.Heap.new()
+    let from = h.pid(host)
+    let t = h.tuple([from, what])
+    h.export(t)
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let vm = guest.Vm.new(10_000)
+    let name = vm.atom("multiplier")
+    let go = vm.atom("loop")
+    let _ = try vm.registry.load(multiplier(name, go, 2))
+    let .Some(process) = vm.process(name, go, guest.Fragment.immediate(guest.Term.nil())) else { return }
+    let rt = actor.Runtime.new(move vm, actor.Config { budget: 2000 })
+    let .Ok(pid) = rt.spawn(move process) else { return }
+    let _ = try rt.monitor(pid)
+    let _ = rt.run(1000)
+    let host = rt.host()
+    let twenty_one = guest.Term.small(21).unwrap_or(guest.Term.nil())
+
+    let _ = try rt.engine.registry.load(multiplier(name, go, 10))
+    say("version 2 loaded; ${rt.engine.registry.old_users(name)} process still in version 1")
+    for _ in 0..2u64 {
+        let _ = rt.post(pid, request(host, twenty_one))
+        let _ = rt.run(1000)
+        if rt.receive() is .Some(.Message(m)) { say("21 -> ${m.root().as_small() ?? 0}") }
+    }
+    say("${rt.engine.registry.old_users(name)} processes in version 1; purged: ${rt.engine.registry.purge(name)}")
+
+    // An atom times a number.
+    let _ = rt.post(pid, request(host, guest.Term.atom(go)))
+    let _ = rt.run(1000)
+    if rt.receive() is .Some(.Down { exit: .Raised { reason, .. }, .. }) {
+        say("${pid} ended with ${rt.engine.atom_name(reason.root().as_atom() ?? 0)}; the runtime goes on")
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }

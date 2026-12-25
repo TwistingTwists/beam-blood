@@ -1,0 +1,177 @@
+/// The scheduler and the actor life cycle.
+///
+/// Single-threaded and deterministic. The scheduler gives one process at a time a turn and learns
+/// one [[Execution]] from it. It never looks at events, instructions or states, so it does not know
+/// what kind of engine it is driving (`docs/scheduler.md`).
+namespace actor
+
+/// A runtime and everything in it. Processes are beside the [[Context]], not inside it.
+pub struct Runtime<E, P, M, F> {
+    /// The host may use this between turns, to load code for instance.
+    pub engine: E,
+    priv cx: Context<P, M, F>,
+    /// Live processes, dense and in no particular order.
+    priv processes: Vec<P>,
+    /// The slot that owns each process.
+    priv owners: Vec<u32>,
+}
+
+/// Why [[Runtime.run]] returned.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// Every actor is suspended. Only the host can make anything happen now.
+    Idle,
+    /// The reductions ran out with actors still runnable.
+    Paused,
+}
+
+pub fn Runtime.new<E: Engine<P, M, F>, P: std.Storable + std.Portable + ?Discard, M: std.Storable + std.Portable + ?Discard, F: std.Clone + std.Storable>(move engine: E, config: Config) -> Runtime<E, P, M, F>
+requires config.budget > 0 && config.max_generation > 0 {
+    // Room from the start, because the allocator packs tables of a few bytes side by side, and with fewer
+    // than four actors that made two hot ones collide and every message take twice as long.
+    Runtime<E, P, M, F> { engine: move engine, cx: context_new<P, M, F>(config), processes: Vec.with_capacity(16), owners: Vec.with_capacity(16) }
+}
+
+/// Gives actors turns until all are suspended or `reductions` are spent. It stops between turns,
+/// never inside one, so it may overspend by less than one turn, and splitting a run into several
+/// calls changes nothing about the order of execution.
+pub fn Runtime.run<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, reductions: u64) -> Outcome {
+    rt.run_by(reductions) { mut engine, mut process, mut cx => Engine.execute(mut engine, mut process, mut cx) }
+}
+
+/// As [[Runtime.run]], with the caller's own way to give a process its turn. So an engine can be lent, for each turn, what only
+/// the caller may use, such as a service.
+pub fn Runtime.run_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, reductions: u64, execute: (mut E, mut P, mut Context<P, M, F>) -> Execution<F>) -> Outcome {
+    let left = reductions
+    while left > 0 {
+        let slot = rt.cx.run_head
+        if slot == NIL { return .Idle }
+        run_unlink(mut rt.cx, slot)
+        let at = begin_turn(mut rt, slot)
+        let outcome = execute(mut rt.engine, mut rt.processes[at], mut rt.cx)
+        let used = end_turn(mut rt, slot, move outcome)
+        // A turn always costs something, or an engine that spends nothing would run forever here.
+        left = if used >= left { 0 } else { left - std.num.max(used, 1) }
+    }
+    if rt.cx.run_head == NIL { .Idle } else { .Paused }
+}
+
+/// Begins a turn for one process. Answers where the process is.
+@inline
+priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32) -> u64 {
+    let i = slot.to_u64()
+    rt.cx.slots[i].status = .Running
+    rt.cx.current = slot
+    rt.cx.left = rt.cx.config.budget
+    rt.cx.over = 0
+    trace_add(mut rt.cx.trace, .Schedule, pid_at(rt.cx, slot).word, 0)
+    rt.cx.slots[i].at.to_u64()
+}
+
+/// Ends the turn. Answers the reductions it spent.
+@inline
+priv fn end_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, move outcome: Execution<F>) -> u64 {
+    let i = slot.to_u64()
+    let pid = pid_at(rt.cx, slot).word
+    let used = (rt.cx.config.budget - rt.cx.left).to_u64() + rt.cx.over.to_u64()
+    rt.cx.current = HOST
+    rt.cx.counters.turns += 1
+    rt.cx.counters.reductions += used
+    // A process that was ended during its own turn has no say in how it ends.
+    if !(rt.cx.slots[i].status is .Exiting) {
+        match move outcome {
+            .Yielded => requeue(mut rt.cx, slot, used)
+            .Waiting => if rt.cx.slots[i].head != NIL { requeue(mut rt.cx, slot, used) } else {
+                rt.cx.slots[i].status = .Idle
+                trace_add(mut rt.cx.trace, .Suspend, pid, used)
+            }
+            .Completed => doom(mut rt.cx, slot, .Normal)
+            .Raised { class, reason } => doom(mut rt.cx, slot, .Raised { class, reason: move reason })
+            .Exited(reason) => doom(mut rt.cx, slot, .Exited(move reason))
+            .Fault { code } => { rt.cx.counters.faults += 1
+                doom(mut rt.cx, slot, .Fault { code }) }
+        }
+    }
+    settle(mut rt)
+    used
+}
+
+@inline
+priv fn requeue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, used: u64) {
+    trace_add(mut cx.trace, .Yield, pid_at(cx, slot).word, used)
+    run_push(mut cx, slot)
+}
+
+/// Finishes what a turn started: processes born during it enter the process column, and actors that
+/// ended are reclaimed. Ending one actor can end others, so the dead are a worklist, not a
+/// recursion: a long chain of owners must not overflow the native stack.
+priv fn settle<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>) {
+    while rt.cx.births.try_pop() is .Some(b) {
+        let Birth { slot, process } = move b
+        rt.cx.slots[slot.to_u64()].at = rt.owners.len().to_u32()
+        rt.processes.push(move process)
+        rt.owners.push(slot)
+    }
+    let k: u64 = 0
+    while k < rt.cx.deaths.len() {
+        let Death { slot, exit } = rt.cx.deaths[k].clone()
+        reap(mut rt, slot, exit)
+        k += 1
+    }
+    rt.cx.deaths.clear()
+}
+
+/// Reclaims one ended actor completely: its edges, its mailbox, its process, its identity.
+priv fn reap<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, exit: Exit<F>) {
+    let i = slot.to_u64()
+    let pid = pid_at(rt.cx, slot)
+    if !(rt.cx.trace.mode is .Off) { trace_add(mut rt.cx.trace, .Exit, pid.word, exit_code(exit)) }
+    rt.cx.counters.exited += 1
+    // What it watched. Newest first, so owned actors end in the reverse of the order they started.
+    while rt.cx.slots[i].watching != NIL {
+        let edge = rt.cx.slots[i].watching
+        let e = rt.cx.edges[edge.to_u64()]
+        edge_remove(mut rt.cx, edge)
+        if e.owns && !(rt.cx.slots[e.target.to_u64()].status is .Exiting) { doom(mut rt.cx, e.target, .OwnerExited) }
+    }
+    // Who watched it. Removing the edge before reporting is what makes the report unrepeatable.
+    while rt.cx.slots[i].watched_by != NIL {
+        let edge = rt.cx.slots[i].watched_by
+        let e = rt.cx.edges[edge.to_u64()]
+        let monitor = edge_ref(rt.cx, edge)
+        edge_remove(mut rt.cx, edge)
+        if !(rt.cx.slots[e.watcher.to_u64()].status is .Exiting) { down_send(mut rt.cx, e.watcher, pid, monitor, exit.clone()) }
+    }
+    while mailbox_take(mut rt.cx, slot) is .Some(event) {
+        if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 }
+    }
+    let at = rt.cx.slots[i].at.to_u64()
+    let process = process_take(mut rt, at)
+    Engine.terminate(mut rt.engine, move process)
+    slot_release(mut rt.cx, slot)
+}
+
+/// Removes one process from the dense column by moving the last one into its place.
+priv fn process_take<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, at: u64) -> P {
+    let last = rt.owners.len() - 1
+    if at != last {
+        let moved = rt.owners[last]
+        rt.owners[at] = moved
+        rt.cx.slots[moved.to_u64()].at = at.to_u32()
+        rt.processes.swap(at, last)
+    }
+    rt.owners.truncate(last)
+    rt.processes.items.pop()
+}
+
+priv fn exit_code<F: std.Hash>(exit: Exit<F>) -> u64 {
+    match exit {
+        .Normal => 0
+        .Raised { class, reason } => 1 | (reason.hash() ^ class.hash()) << 3
+        .Exited(reason) => 2 | reason.hash() << 3
+        .Fault { code } => 3 | code.to_u64() << 3
+        .Killed => 4
+        .OwnerExited => 5
+        .NoActor => 6
+    }
+}

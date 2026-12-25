@@ -1,0 +1,186 @@
+/// The actor the tests drive. It does what its messages tell it to, so a test can put the runtime
+/// through any transition. Its messages are `linear`: a test that lost one would not compile.
+namespace actor
+
+/// A message payload that must be accounted for. `body` is heap memory, to show moves do not copy.
+priv linear struct Parcel { id: u64, body: Vec<u64> }
+
+priv enum Order {
+    /// Keep the parcel's id and stay receiving.
+    Take(Parcel),
+    /// Spend `n` more steps on internal work.
+    Work { n: u64 },
+    /// Pass a parcel on.
+    Forward { to: Pid, parcel: Parcel },
+    Watch(Pid),
+    Unwatch(MonitorRef),
+    Kill(Pid),
+    /// Start an actor, owned or not.
+    Beget { owned: bool },
+    Cost { reductions: u32 },
+    Quit,
+    Crash { code: u32 },
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Oops { Told(u32), NoRoom }
+
+priv struct Puppet {
+    /// Ids of the parcels taken, in order.
+    priv taken: Vec<u64>,
+    priv sum: u64,
+    priv work: u64,
+    priv worked: u64,
+    priv started: u64,
+    priv downs: Vec<(Pid, Exit<Oops>)>,
+    priv kids: Vec<Pid>,
+    priv monitors: Vec<MonitorRef>,
+    priv returned: u64,
+}
+
+priv fn parcel(id: u64, size: u64) -> Parcel { Parcel { id, body: std.Vec.filled(size, id) } }
+
+priv fn Parcel.open(move p: Parcel) -> u64 {
+    let Parcel { id, body } = move p
+    let sum: u64 = 0
+    for x in body { sum += x }
+    if body.len() == 0 { id } else { sum }
+}
+
+impl Message for Order {
+    fn reclaim(move m: Order) {
+        match move m {
+            .Take(p) => { let _ = Parcel.open(move p) }
+            .Forward { parcel, .. } => { let _ = Parcel.open(move parcel) }
+            .Work { .. } | .Watch(_) | .Unwatch(_) | .Kill(_) | .Beget { .. } | .Cost { .. } | .Quit | .Crash { .. } => {}
+        }
+    }
+}
+
+priv fn puppet() -> Machine<Puppet> {
+    Machine.new(Puppet { taken: [], sum: 0, work: 0, worked: 0, started: 0, downs: [], kids: [], monitors: [], returned: 0 })
+}
+
+priv fn Puppet.on(mut me: Puppet, move input: Step<Order, Oops>, mut cx: Context<Machine<Puppet>, Order, Oops>) -> Next fails { Oops } {
+    match move input {
+        .Start => { me.started += 1
+            .Receive }
+        .Continue => {
+            me.work -= 1
+            me.worked += 1
+            if me.work > 0 { .Continue } else { .Receive }
+        }
+        .Got(.Down { pid, exit, .. }) => { me.downs.push((pid, exit))
+            .Receive }
+        .Got(.Message(order)) => Puppet.obey(mut me, move order, mut cx)?
+    }
+}
+
+priv fn Puppet.obey(mut me: Puppet, move order: Order, mut cx: Context<Machine<Puppet>, Order, Oops>) -> Next fails { Oops } {
+    match move order {
+        .Take(p) => { me.taken.push(p.id)
+            me.sum += Parcel.open(move p) }
+        .Work { n } => { me.work = n
+            if n > 0 { return .Continue } }
+        .Forward { to, parcel } => match move cx.send(to, .Take(move parcel)) {
+            .Ok(_) => {}
+            .Err(e) => { me.returned += 1
+                Message.reclaim(SendError.into_message(move e)) }
+        }
+        .Watch(pid) => match try cx.monitor(pid) {
+            .Ok(m) => me.monitors.push(m)
+            .Err(_) => fail .NoRoom
+        }
+        .Unwatch(m) => { let _ = cx.demonitor(m) }
+        .Kill(pid) => { let _ = cx.kill(pid) }
+        .Beget { owned } => {
+            let r = if owned { cx.spawn_owned(puppet()) } else { cx.spawn(puppet()) }
+            match move r { .Ok(pid) => me.kids.push(pid), .Err(_) => fail .NoRoom }
+        }
+        .Cost { reductions } => cx.charge(reductions)
+        .Quit => return .Stop
+        .Crash { code } => fail .Told(code)
+    }
+    .Receive
+}
+
+impl Behavior<Order, Oops> for Puppet {
+    fn step(mut me: Self, move input: Step<Order, Oops>, mut cx: Context<Machine<Self>, Order, Oops>) -> Result<Next, Oops> { try Puppet.on(mut me, move input, mut cx) }
+    fn finish(move me: Self) {}
+}
+
+priv fn stage(config: Config) -> Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops> { Runtime.new<Native<Puppet>, Machine<Puppet>, Order, Oops>(Native<Puppet> {}, config) }
+
+/// Spawns a puppet that must fit.
+priv fn enter(mut rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>) -> Pid needs { std.test.Asserts } {
+    match move rt.spawn(puppet()) {
+        .Ok(pid) => pid
+        .Err(_) => { assert false
+            rt.host() }
+    }
+}
+
+/// Sends an order that must be accepted.
+priv fn tell(mut rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>, to: Pid, move order: Order) needs { std.test.Asserts } {
+    let sent = rt.post(to, move order)
+    assert sent
+}
+
+/// Runs until idle and audits everything.
+priv fn play(mut rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>) needs { std.test.Asserts } {
+    let outcome = rt.run(1_000_000)
+    assert outcome == Outcome.Idle
+    assert_sound(rt)
+}
+
+priv fn assert_sound(rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>) needs { std.test.Asserts } {
+    let bad = rt.audit()
+    std.test.assert_eq("audit", std.text.join(bad, "; "), "")
+}
+
+@derive(Copy, Eq, Show)
+priv enum Why { Sent, NoActor, MailboxFull, OutOfMessages }
+
+/// Why a send was refused, and what the returned parcel holds (0 when it was sent).
+priv fn refusal(move r: Result<(), SendError<Order>>) -> (Why, u64) {
+    match move r {
+        .Ok(_) => (.Sent, 0)
+        .Err(e) => match move e {
+            .NoActor(m) => (.NoActor, order_sum(move m))
+            .MailboxFull(m) => (.MailboxFull, order_sum(move m))
+            .OutOfMessages(m) => (.OutOfMessages, order_sum(move m))
+        }
+    }
+}
+
+/// Uses up an order and answers what its parcel held.
+priv fn order_sum(move order: Order) -> u64 {
+    match move order {
+        .Take(p) => Parcel.open(move p)
+        .Forward { parcel, .. } => Parcel.open(move parcel)
+        .Work { .. } | .Watch(_) | .Unwatch(_) | .Kill(_) | .Beget { .. } | .Cost { .. } | .Quit | .Crash { .. } => 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Heard { Nothing, Down, Parcel { sum: u64 } }
+
+priv struct Report { heard: Heard, pid: Option<Pid>, monitor: Option<MonitorRef>, exit: Option<Exit<Oops>> }
+
+/// Takes one event from the host's mailbox.
+priv fn hear(mut rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>) -> Report {
+    match move rt.receive() {
+        .None => Report { heard: .Nothing, pid: .None, monitor: .None, exit: .None }
+        .Some(.Down { pid, monitor, exit }) => Report { heard: .Down, pid: .Some(pid), monitor: .Some(monitor), exit: .Some(exit) }
+        .Some(.Message(order)) => Report { heard: .Parcel { sum: order_sum(move order) }, pid: .None, monitor: .None, exit: .None }
+    }
+}
+
+/// Monitors from the host, which must succeed.
+priv fn watch(mut rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>, pid: Pid) -> MonitorRef needs { std.test.Asserts } {
+    match try rt.monitor(pid) {
+        .Ok(m) => m
+        .Err(_) => { assert false
+            MonitorRef { word: 0 } }
+    }
+}

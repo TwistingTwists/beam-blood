@@ -1,0 +1,502 @@
+/// The part of the runtime a running process can reach: addresses, mailboxes, the run queue and edges
+/// between actors. The processes themselves are not here. They sit beside this value in [[Runtime]],
+/// so code holding a `mut Context` has no path to another process, and the checker says so.
+namespace actor
+
+/// "No slot", "no node" and "no edge" in the intrusive lists below.
+priv const NIL: u32 = 4_294_967_295
+
+/// The program outside the runtime is actor 0. It is never scheduled: [[Runtime.receive]] reads its
+/// mailbox. This is what lets the host monitor, own and be sent to with no further mechanism.
+priv const HOST: u32 = 0
+
+@derive(Copy, Eq)
+priv enum Status {
+    /// No actor. `at` links the free list.
+    Free,
+    /// No actor, and never again: every generation has been used.
+    Retired,
+    /// Suspended. Its mailbox is empty and it is in no queue.
+    Idle,
+    /// In the run queue, exactly once.
+    Queued,
+    /// Executing. At most one slot has this status.
+    Running,
+    /// Ended, waiting for [[Runtime.settle]]. No longer addressable.
+    Exiting,
+    Host,
+}
+
+@derive(Copy)
+priv struct Slot {
+    priv gen: u32,
+    priv status: Status,
+    /// Position in [[Runtime]]'s dense process column, or the next free slot.
+    priv at: u32,
+    /// Mailbox: a singly linked list through the shared node pool.
+    priv head: u32,
+    priv tail: u32,
+    /// Messages in the mailbox, without `Down` events.
+    priv messages: u32,
+    /// Run queue: doubly linked, so an actor killed while queued leaves in O(1).
+    priv run_prev: u32,
+    priv run_next: u32,
+    /// Edges on which this actor is the target, and on which it is the watcher.
+    priv watched_by: u32,
+    priv watching: u32,
+}
+
+/// One queued event. Nodes are pooled, so sending allocates nothing once the pool has grown.
+priv struct Node<M, F> {
+    priv event: Option<Event<M, F>>,
+    priv next: u32,
+}
+
+/// `watcher` hears when `target` ends. If `owns`, `target` also ends when `watcher` does.
+@derive(Copy)
+priv struct Edge {
+    priv gen: u32,
+    priv live: bool,
+    priv owns: bool,
+    priv watcher: u32,
+    priv target: u32,
+    /// Links in the target's `watched_by` list. `target_next` also links the free list.
+    priv target_prev: u32,
+    priv target_next: u32,
+    /// Links in the watcher's `watching` list.
+    priv watcher_prev: u32,
+    priv watcher_next: u32,
+}
+
+/// A process waiting for the current turn to end, when it can enter the process column.
+priv struct Birth<P> { priv slot: u32, priv process: P }
+
+priv struct Death<F> { priv slot: u32, priv exit: Exit<F> }
+
+/// Totals since the runtime was created. At any moment `sent` is `delivered + reclaimed` plus what is
+/// queued now, and `spawned` is `exited` plus what is alive now.
+@derive(Copy, Eq, Show)
+pub struct Counters {
+    pub spawned: u64 = 0,
+    pub exited: u64 = 0,
+    pub turns: u64 = 0,
+    pub reductions: u64 = 0,
+    pub faults: u64 = 0,
+    /// Messages that entered a mailbox.
+    pub sent: u64 = 0,
+    /// Sends and posts that did not.
+    pub refused: u64 = 0,
+    /// Messages taken out of a mailbox by its owner, the host included.
+    pub delivered: u64 = 0,
+    /// Messages disposed of in the mailbox of an actor that ended.
+    pub reclaimed: u64 = 0,
+    pub downs: u64 = 0,
+}
+
+/// What a process may do besides change itself.
+pub struct Context<P, M, F> {
+    priv config: Config,
+    priv slots: Vec<Slot>,
+    priv free_slot: u32,
+    priv live: u32,
+    priv nodes: Vec<Node<M, F>>,
+    priv free_node: u32,
+    priv messages: u32,
+    priv edges: Vec<Edge>,
+    priv free_edge: u32,
+    priv live_edges: u32,
+    priv run_head: u32,
+    priv run_tail: u32,
+    priv runnable: u32,
+    priv births: Vec<Birth<P>>,
+    priv deaths: Vec<Death<F>>,
+    /// The slot that is executing, or [[HOST]].
+    priv current: u32,
+    /// Reductions left in this turn, and spent beyond it.
+    priv left: u32,
+    priv over: u32,
+    priv clock: u64,
+    priv counters: Counters,
+    priv trace: Trace,
+}
+
+priv fn slot_new(gen: u32, status: Status) -> Slot {
+    Slot {
+        gen, status, at: NIL, head: NIL, tail: NIL, messages: 0,
+        run_prev: NIL, run_next: NIL, watched_by: NIL, watching: NIL,
+    }
+}
+
+priv fn context_new<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(config: Config) -> Context<P, M, F> {
+    Context<P, M, F> {
+        config, slots: [slot_new(1, .Host)], free_slot: NIL, live: 0,
+        nodes: [], free_node: NIL, messages: 0,
+        edges: [], free_edge: NIL, live_edges: 0,
+        run_head: NIL, run_tail: NIL, runnable: 0,
+        births: [], deaths: [],
+        current: HOST, left: 0, over: 0, clock: 0, counters: Counters {}, trace: trace_new(config.trace),
+    }
+}
+
+// ---- identity
+
+@inline
+priv fn pid_at<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, slot: u32) -> Pid {
+    Pid { word: cx.slots[slot.to_u64()].gen.to_u64() << 32 | slot.to_u64() }
+}
+
+/// The slot `pid` names if that same life is still addressable, else [[NIL]]. Every operation that
+/// takes a `Pid` starts here, and nothing else turns a `Pid` into a slot.
+@inline
+priv fn slot_of<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> u32 {
+    let i = pid.word & 0xffff_ffff
+    if i >= cx.slots.len() { return NIL }
+    let s = cx.slots[i]
+    if s.gen.to_u64() != pid.word >> 32 { return NIL }
+    match s.status {
+        .Idle | .Queued | .Running | .Host => i.to_u32()
+        .Free | .Retired | .Exiting => NIL
+    }
+}
+
+/// Opens a slot for a new life.
+priv fn slot_claim<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
+    let slot = cx.free_slot
+    if slot == NIL {
+        slot = cx.slots.len().to_u32()
+        cx.slots.push(slot_new(1, .Idle))
+    } else {
+        let i = slot.to_u64()
+        cx.free_slot = cx.slots[i].at
+        cx.slots[i] = slot_new(cx.slots[i].gen, .Idle)
+    }
+    cx.live += 1
+    slot
+}
+
+/// Ends a life. The generation moves on, so every `Pid` of the old life is stale from here. A slot
+/// that has used its last generation is retired, because reusing it would revive an old `Pid`.
+priv fn slot_release<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
+    let i = slot.to_u64()
+    let gen = cx.slots[i].gen
+    cx.live -= 1
+    if gen >= cx.config.max_generation {
+        cx.slots[i] = slot_new(gen, .Retired)
+        return
+    }
+    cx.slots[i] = slot_new(gen + 1, .Free)
+    cx.slots[i].at = cx.free_slot
+    cx.free_slot = slot
+}
+
+// ---- run queue
+
+@inline
+priv fn run_push<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
+    let i = slot.to_u64()
+    let tail = cx.run_tail
+    cx.slots[i].status = .Queued
+    cx.slots[i].run_prev = tail
+    cx.slots[i].run_next = NIL
+    if tail == NIL { cx.run_head = slot } else { cx.slots[tail.to_u64()].run_next = slot }
+    cx.run_tail = slot
+    cx.runnable += 1
+}
+
+/// Takes `slot` out of the run queue wherever it stands. The caller sets the next status.
+@inline
+priv fn run_unlink<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
+    let i = slot.to_u64()
+    let prev = cx.slots[i].run_prev
+    let next = cx.slots[i].run_next
+    if prev == NIL { cx.run_head = next } else { cx.slots[prev.to_u64()].run_next = next }
+    if next == NIL { cx.run_tail = prev } else { cx.slots[next.to_u64()].run_prev = prev }
+    cx.slots[i].run_prev = NIL
+    cx.slots[i].run_next = NIL
+    cx.runnable -= 1
+}
+
+// ---- mailboxes
+
+/// Appends `event` to a mailbox and wakes its owner if it was suspended. This is the only way an
+/// event enters a mailbox, and [[mailbox_take]] is the only way one leaves.
+priv fn mailbox_put<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, slot: u32, move event: Event<M, F>) {
+    let node = cx.free_node
+    if node == NIL {
+        node = cx.nodes.len().to_u32()
+        cx.nodes.push(Node<M, F> { event: .Some(move event), next: NIL })
+    } else {
+        let n = node.to_u64()
+        cx.free_node = cx.nodes[n].next
+        cx.nodes[n].next = NIL
+        // A free node is empty. The checker cannot know that, so it makes us say what happens if not.
+        match move std.mem.replace(mut cx.nodes[n].event, .Some(move event)) {
+            .None => {}
+            .Some(lost) => event_reclaim(move lost)
+        }
+    }
+    let i = slot.to_u64()
+    let tail = cx.slots[i].tail
+    if tail == NIL { cx.slots[i].head = node } else { cx.nodes[tail.to_u64()].next = node }
+    cx.slots[i].tail = node
+    if cx.slots[i].status is .Idle {
+        trace_add(mut cx.trace, .Wake, pid_at(cx, slot).word, 0)
+        run_push(mut cx, slot)
+    }
+}
+
+/// Takes the oldest event out of a mailbox.
+priv fn mailbox_take<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, slot: u32) -> Option<Event<M, F>> {
+    let i = slot.to_u64()
+    let node = cx.slots[i].head
+    if node == NIL { return .None }
+    let n = node.to_u64()
+    let next = cx.nodes[n].next
+    cx.slots[i].head = next
+    if next == NIL { cx.slots[i].tail = NIL }
+    cx.nodes[n].next = cx.free_node
+    cx.free_node = node
+    let event = std.mem.replace(mut cx.nodes[n].event, .None)
+    if event is .Some(.Message(_)) {
+        cx.slots[i].messages -= 1
+        cx.messages -= 1
+    }
+    move event
+}
+
+/// Disposes of an event no step will see. True if it held a message.
+priv fn event_reclaim<M: Message + ?Discard, F: std.Clone>(move event: Event<M, F>) -> bool {
+    match move event {
+        .Message(m) => { Message.reclaim<M>(move m)
+            true }
+        .Down { .. } => false
+    }
+}
+
+// ---- edges
+
+priv fn edge_add<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, watcher: u32, target: u32, owns: bool) -> u32 {
+    if cx.live_edges >= cx.config.max_monitors { return NIL }
+    let edge = cx.free_edge
+    let gen: u32 = 1
+    if edge == NIL {
+        edge = cx.edges.len().to_u32()
+        cx.edges.push(Edge { gen, live: false, owns: false, watcher: NIL, target: NIL, target_prev: NIL, target_next: NIL, watcher_prev: NIL, watcher_next: NIL })
+    } else {
+        gen = cx.edges[edge.to_u64()].gen
+        cx.free_edge = cx.edges[edge.to_u64()].target_next
+    }
+    let target_next = cx.slots[target.to_u64()].watched_by
+    let watcher_next = cx.slots[watcher.to_u64()].watching
+    cx.edges[edge.to_u64()] = Edge { gen, live: true, owns, watcher, target, target_prev: NIL, target_next, watcher_prev: NIL, watcher_next }
+    if target_next != NIL { cx.edges[target_next.to_u64()].target_prev = edge }
+    if watcher_next != NIL { cx.edges[watcher_next.to_u64()].watcher_prev = edge }
+    cx.slots[target.to_u64()].watched_by = edge
+    cx.slots[watcher.to_u64()].watching = edge
+    cx.live_edges += 1
+    edge
+}
+
+/// Unlinks an edge from both actors and frees it, so it can never notify anyone again. An edge that
+/// has used its last generation is not returned to the free list.
+priv fn edge_remove<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, edge: u32) {
+    let e = cx.edges[edge.to_u64()]
+    if e.target_prev == NIL { cx.slots[e.target.to_u64()].watched_by = e.target_next } else { cx.edges[e.target_prev.to_u64()].target_next = e.target_next }
+    if e.target_next != NIL { cx.edges[e.target_next.to_u64()].target_prev = e.target_prev }
+    if e.watcher_prev == NIL { cx.slots[e.watcher.to_u64()].watching = e.watcher_next } else { cx.edges[e.watcher_prev.to_u64()].watcher_next = e.watcher_next }
+    if e.watcher_next != NIL { cx.edges[e.watcher_next.to_u64()].watcher_prev = e.watcher_prev }
+    cx.live_edges -= 1
+    cx.edges[edge.to_u64()].live = false
+    if e.gen >= cx.config.max_generation { return }
+    cx.edges[edge.to_u64()].gen = e.gen + 1
+    cx.edges[edge.to_u64()].target_next = cx.free_edge
+    cx.free_edge = edge
+}
+
+@inline
+priv fn edge_ref<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, edge: u32) -> MonitorRef {
+    MonitorRef { word: cx.edges[edge.to_u64()].gen.to_u64() << 32 | edge.to_u64() }
+}
+
+/// Reports `pid`'s end to `watcher`. `Down` events are exempt from the mailbox limits: refusing one
+/// would break "exactly once". They stay bounded because each needs an edge, and edges are limited.
+priv fn down_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, watcher: u32, pid: Pid, monitor: MonitorRef, move exit: Exit<F>) {
+    trace_add(mut cx.trace, .Down, pid.word, pid_at(cx, watcher).word)
+    cx.counters.downs += 1
+    mailbox_put(mut cx, watcher, .Down { pid, monitor, exit: move exit })
+}
+
+/// Marks a live actor as ended. It stops being addressable now; [[Runtime.settle]] reclaims it.
+priv fn doom<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, slot: u32, move exit: Exit<F>) {
+    let i = slot.to_u64()
+    if cx.slots[i].status is .Queued { run_unlink(mut cx, slot) }
+    cx.slots[i].status = .Exiting
+    cx.deaths.push(Death<F> { slot, exit: move exit })
+}
+
+// ---- what a process may call
+
+/// The process that is executing, or the host's address outside any turn.
+pub fn Context.self_pid<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Pid { pid_at(cx, cx.current) }
+
+/// The host's address. What is sent there comes out of [[Runtime.receive]].
+pub fn Context.host<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Pid { pid_at(cx, HOST) }
+
+/// The logical time the host last set with [[Runtime.advance_clock]].
+pub fn Context.now<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { cx.clock }
+
+/// Whether `pid` still names a live actor. True can be out of date by the time a message arrives.
+pub fn Context.is_alive<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> bool { slot_of(cx, pid) != NIL }
+
+/// Every actor that has not ended, in no particular order.
+pub fn Context.living<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Vec<Pid> {
+    let all: Vec<Pid> = []
+    for i in 1..cx.slots.len() { if cx.slots[i].status is .Idle | .Queued | .Running { all.push(pid_at(cx, i.to_u32())) } }
+    all
+}
+
+/// Pays `n` reductions out of this turn's budget. False when it cannot: the process must stop, and
+/// should answer [[Execution.Yielded]]. An engine calls this before each unit of work.
+@inline
+pub fn Context.spend<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) -> bool {
+    if cx.left < n || cx.slots[cx.current.to_u64()].status is .Exiting { return false }
+    cx.left -= n
+    true
+}
+
+/// Pays for work already done, whatever it cost. The turn ends at the next [[Context.spend]] if this
+/// used the budget up. Overspending is recorded, not forgiven silently: see [[Counters]].
+pub fn Context.charge<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) {
+    if n <= cx.left { cx.left -= n } else {
+        let room = std.u32.MAX - cx.over
+        let extra = n - cx.left
+        cx.over += if extra > room { room } else { extra }
+        cx.left = 0
+    }
+}
+
+/// Takes back reductions paid for work that turned out not to be there.
+@inline
+priv fn refund<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) { cx.left += n }
+
+/// What the actor that runs has spent in this turn so far.
+pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { (cx.config.budget - cx.left).to_u64() + cx.over.to_u64() }
+
+/// Reductions left in this turn.
+pub fn Context.budget_left<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { cx.left }
+
+/// Takes the oldest event from the caller's own mailbox, which then no longer holds it. An engine
+/// that needs selective receive keeps what it skips in a queue of its own.
+pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>) -> Option<Event<M, F>> {
+    let slot = cx.current
+    let event = mailbox_take(mut cx, slot)
+    if event is .Some(e) {
+        let is_message = e is .Message(_)
+        if is_message { cx.counters.delivered += 1 }
+        trace_add(mut cx.trace, .Receive, pid_at(cx, slot).word, if is_message { 0 } else { 1 })
+    }
+    move event
+}
+
+/// Moves `message` to the end of `to`'s mailbox. On success the receiver owns it and no byte of what
+/// it points to was copied. On refusal nothing happened and the error holds the message.
+pub fn Context.send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> {
+    let slot = slot_of(cx, to)
+    if slot == NIL {
+        refuse(mut cx, to)
+        return .Err(.NoActor(move message))
+    }
+    if cx.slots[slot.to_u64()].messages >= cx.config.mailbox_capacity {
+        refuse(mut cx, to)
+        return .Err(.MailboxFull(move message))
+    }
+    if cx.messages >= cx.config.max_messages {
+        refuse(mut cx, to)
+        return .Err(.OutOfMessages(move message))
+    }
+    trace_add(mut cx.trace, .Send, to.word, pid_at(cx, cx.current).word)
+    cx.slots[slot.to_u64()].messages += 1
+    cx.messages += 1
+    cx.counters.sent += 1
+    mailbox_put(mut cx, slot, .Message(move message))
+    .Ok(())
+}
+
+@cold
+priv fn refuse<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, to: Pid) {
+    trace_add(mut cx.trace, .Refuse, to.word, pid_at(cx, cx.current).word)
+    cx.counters.refused += 1
+}
+
+/// [[Context.send]] for a sender with nothing to do about a refusal: reclaims the message and
+/// answers whether it was sent.
+pub fn Context.post<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M) -> bool {
+    match move cx.send(to, move message) {
+        .Ok(_) => true
+        .Err(e) => { Message.reclaim<M>(SendError.into_message(move e))
+            false }
+    }
+}
+
+/// Starts an actor. It can be sent to at once and first executes in its turn.
+pub fn Context.spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P) -> Result<Pid, SpawnError<P>> {
+    if cx.live >= cx.config.max_actors { return .Err(.Refused(move process)) }
+    let slot = slot_claim(mut cx)
+    .Ok(birth(mut cx, slot, move process))
+}
+
+/// Starts an actor that ends when the caller does, and whose end the caller hears of as `Down`.
+pub fn Context.spawn_owned<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P) -> Result<Pid, SpawnError<P>> {
+    if cx.live >= cx.config.max_actors || cx.live_edges >= cx.config.max_monitors { return .Err(.Refused(move process)) }
+    let slot = slot_claim(mut cx)
+    let _ = edge_add(mut cx, cx.current, slot, true)
+    .Ok(birth(mut cx, slot, move process))
+}
+
+priv fn birth<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, move process: P) -> Pid {
+    let pid = pid_at(cx, slot)
+    trace_add(mut cx.trace, .Spawn, pid.word, pid_at(cx, cx.current).word)
+    cx.counters.spawned += 1
+    run_push(mut cx, slot)
+    cx.births.push(Birth<P> { slot, process: move process })
+    pid
+}
+
+/// Asks for one `Down` event when `pid` ends. If it already has, the event is queued at once with
+/// [[Exit.NoActor]].
+pub fn Context.monitor<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, pid: Pid) -> MonitorRef fails { OutOfMonitors } {
+    let slot = slot_of(cx, pid)
+    let watcher = cx.current
+    // A dead target still uses up an edge for a moment: that is what makes the reference unique.
+    let edge = edge_add(mut cx, watcher, if slot == NIL { watcher } else { slot }, false)
+    if edge == NIL { fail OutOfMonitors {} }
+    let monitor = edge_ref(cx, edge)
+    trace_add(mut cx.trace, .Monitor, pid.word, pid_at(cx, watcher).word)
+    if slot == NIL {
+        edge_remove(mut cx, edge)
+        down_send(mut cx, watcher, pid, monitor, .NoActor)
+    }
+    monitor
+}
+
+/// Cancels one of the caller's own monitors. False if it is not active, which includes having fired:
+/// a `Down` already in the mailbox stays there. An ownership edge cannot be cancelled.
+pub fn Context.demonitor<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, monitor: MonitorRef) -> bool {
+    let i = monitor.word & 0xffff_ffff
+    if i >= cx.edges.len() { return false }
+    let e = cx.edges[i]
+    if !e.live || e.owns || e.gen.to_u64() != monitor.word >> 32 || e.watcher != cx.current { return false }
+    trace_add(mut cx.trace, .Demonitor, pid_at(cx, e.target).word, pid_at(cx, e.watcher).word)
+    edge_remove(mut cx, i.to_u32())
+    true
+}
+
+/// Ends another actor with [[Exit.Killed]]. It never runs again. False if it was already gone. An
+/// actor may kill itself: its budget is gone at once and its answer is ignored. The host cannot be
+/// killed.
+pub fn Context.kill<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, pid: Pid) -> bool {
+    let slot = slot_of(cx, pid)
+    if slot == NIL || slot == HOST { return false }
+    doom(mut cx, slot, .Killed)
+    true
+}

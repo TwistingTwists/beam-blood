@@ -1,0 +1,137 @@
+/// Checks the runtime's own bookkeeping by walking all of it.
+///
+/// Nothing in the runtime calls this. Tests run it after every operation, so a broken list or a
+/// wrong count is found at the transition that broke it, and it shares no code with the transitions
+/// it checks. The numbers refer to `docs/invariants.md`.
+namespace actor
+
+/// Every broken structural invariant, or nothing. Costs O(everything): for tests.
+pub fn Runtime.audit<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> Vec<str> {
+    let bad: Vec<str> = []
+    audit_slots(rt, mut bad)
+    audit_run_queue(rt, mut bad)
+    audit_mailboxes(rt, mut bad)
+    audit_edges(rt, mut bad)
+    bad
+}
+
+/// `what` is only put together when it is needed: a sound runtime is audited very often.
+@inline
+priv fn expect_that(mut bad: Vec<str>, ok: bool, what: || -> str) {
+    if !ok { bad.push(what()) }
+}
+
+/// I1, I2, I3, I4, I10: one process per live actor, dead slots hold nothing, and the totals balance.
+priv fn audit_slots<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut bad: Vec<str>) {
+    let live: u64 = 0
+    let running: u64 = 0
+    for i in 0..rt.cx.slots.len() {
+        let s = rt.cx.slots[i]
+        match s.status {
+            .Free | .Retired => {
+                expect_that(mut bad, s.head == NIL && s.tail == NIL && s.messages == 0) { "I10 dead slot $i holds events" }
+                expect_that(mut bad, s.watched_by == NIL && s.watching == NIL) { "I10 dead slot $i holds edges" }
+                expect_that(mut bad, s.run_prev == NIL && s.run_next == NIL) { "I2 dead slot $i is in the run queue" }
+            }
+            .Host => expect_that(mut bad, i == HOST.to_u64()) { "I1 slot $i claims to be the host" }
+            .Exiting => bad.push("I10 slot $i was never reclaimed")
+            .Idle | .Queued | .Running => {
+                live += 1
+                if s.status is .Running { running += 1 }
+                let at = s.at.to_u64()
+                expect_that(mut bad, at < rt.owners.len() && rt.owners[at].to_u64() == i) { "I1 slot $i does not own its process" }
+            }
+        }
+    }
+    expect_that(mut bad, running <= 1) { "I1 $running actors running" }
+    expect_that(mut bad, live == rt.cx.live.to_u64()) { "I10 live count ${rt.cx.live} but $live live slots" }
+    expect_that(mut bad, live == rt.owners.len() && live == rt.processes.len()) { "I10 $live live slots but ${rt.processes.len()} processes" }
+    expect_that(mut bad, rt.cx.births.len() == 0 && rt.cx.deaths.len() == 0) { "I10 unsettled births or deaths" }
+    let c = rt.cx.counters
+    expect_that(mut bad, c.spawned == c.exited + live) { "I10 spawned ${c.spawned}, exited ${c.exited}, live $live" }
+    expect_that(mut bad, c.sent == c.delivered + c.reclaimed + rt.cx.messages.to_u64()) { "I4 sent ${c.sent}, delivered ${c.delivered}, reclaimed ${c.reclaimed}, queued ${rt.cx.messages}" }
+}
+
+/// I2, I8: the queue holds exactly the runnable actors, each once.
+priv fn audit_run_queue<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut bad: Vec<str>) {
+    let n: u64 = 0
+    let prev = NIL
+    let at = rt.cx.run_head
+    while at != NIL && n <= rt.cx.slots.len() {
+        let s = rt.cx.slots[at.to_u64()]
+        expect_that(mut bad, s.status is .Queued) { "I2 slot $at is queued but not runnable" }
+        expect_that(mut bad, s.run_prev == prev) { "I2 run queue back link of slot $at" }
+        prev = at
+        at = s.run_next
+        n += 1
+    }
+    expect_that(mut bad, rt.cx.run_tail == prev) { "I2 run queue tail" }
+    expect_that(mut bad, n == rt.cx.runnable.to_u64()) { "I2 runnable count ${rt.cx.runnable} but $n in the queue" }
+    let queued: u64 = 0
+    for i in 0..rt.cx.slots.len() {
+        let s = rt.cx.slots[i]
+        if s.status is .Queued { queued += 1 }
+        if s.status is .Idle { expect_that(mut bad, s.head == NIL) { "I8 slot $i is suspended with mail" } }
+    }
+    expect_that(mut bad, queued == n) { "I2 $queued queued slots but $n in the queue" }
+}
+
+/// I4, I5, I6: every node is in one mailbox or the free list, and messages balance.
+priv fn audit_mailboxes<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut bad: Vec<str>) {
+    let seen: u64 = 0
+    let messages: u64 = 0
+    for i in 0..rt.cx.slots.len() {
+        let s = rt.cx.slots[i]
+        let at = s.head
+        let last = NIL
+        let mine: u64 = 0
+        while at != NIL && seen <= rt.cx.nodes.len() {
+            let n = rt.cx.nodes[at.to_u64()]
+            expect_that(mut bad, n.event is .Some(_)) { "I6 slot $i queues an empty node" }
+            if n.event is .Some(.Message(_)) { mine += 1 }
+            last = at
+            at = n.next
+            seen += 1
+        }
+        expect_that(mut bad, s.tail == last) { "I7 mailbox tail of slot $i" }
+        expect_that(mut bad, mine == s.messages.to_u64()) { "I4 slot $i counts ${s.messages} messages but holds $mine" }
+        expect_that(mut bad, i == HOST.to_u64() || s.messages <= rt.cx.config.mailbox_capacity) { "I4 mailbox of slot $i over capacity" }
+        messages += mine
+    }
+    let at = rt.cx.free_node
+    while at != NIL && seen <= rt.cx.nodes.len() {
+        let n = rt.cx.nodes[at.to_u64()]
+        expect_that(mut bad, n.event is .None) { "I5 free node $at still owns an event" }
+        at = n.next
+        seen += 1
+    }
+    expect_that(mut bad, seen == rt.cx.nodes.len()) { "I5 $seen of ${rt.cx.nodes.len()} nodes reachable" }
+    expect_that(mut bad, messages == rt.cx.messages.to_u64()) { "I5 message count ${rt.cx.messages} but $messages queued" }
+}
+
+/// I11: every live edge is on exactly the two lists it should be, and joins two live actors.
+priv fn audit_edges<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut bad: Vec<str>) {
+    let as_target: u64 = 0
+    let as_watcher: u64 = 0
+    let limit = rt.cx.edges.len() + 1
+    for i in 0..rt.cx.slots.len() {
+        let at = rt.cx.slots[i].watched_by
+        while at != NIL && as_target < limit {
+            let e = rt.cx.edges[at.to_u64()]
+            expect_that(mut bad, e.live && e.target.to_u64() == i) { "I11 edge $at on the wrong target list" }
+            as_target += 1
+            at = e.target_next
+        }
+        at = rt.cx.slots[i].watching
+        while at != NIL && as_watcher < limit {
+            let e = rt.cx.edges[at.to_u64()]
+            expect_that(mut bad, e.live && e.watcher.to_u64() == i) { "I11 edge $at on the wrong watcher list" }
+            as_watcher += 1
+            at = e.watcher_next
+        }
+    }
+    let live: u64 = 0
+    for e in rt.cx.edges { if e.live { live += 1 } }
+    expect_that(mut bad, live == rt.cx.live_edges.to_u64()) { "I11 edge count ${rt.cx.live_edges} but $live live" }
+    expect_that(mut bad, as_target == live && as_watcher == live) { "I11 $live live edges, $as_target on target lists, $as_watcher on watcher lists" }
+}

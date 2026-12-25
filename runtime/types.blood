@@ -1,0 +1,163 @@
+/// The vocabulary of the runtime: identities, events, outcomes and refusals.
+///
+/// `docs/computational_model.md` defines each of these; this file is its executable form.
+namespace actor
+
+/// Names one life of one actor. A slot is reused, a `Pid` never is: the generation in the high half
+/// changes with every life, so a stale `Pid` finds nothing.
+@derive(Copy, Eq, Hash)
+pub struct Pid {
+    /// Generation in the high 32 bits, slot in the low 32.
+    priv word: u64,
+}
+
+/// Names one monitor for as long as it is active.
+@derive(Copy, Eq, Hash)
+pub struct MonitorRef {
+    priv word: u64,
+}
+
+/// This address as one word, for an engine that keeps addresses in memory of its own.
+pub fn Pid.raw(p: Pid) -> u64 { p.word }
+
+/// The address [[Pid.raw]] came from. Any word is accepted: one that names no live actor behaves as a
+/// stale address does. A guest language can write down and read back addresses, so its engine needs
+/// this, and its programs can therefore guess one. Native actors should not call it, and then holding
+/// a `Pid` is the authority to send to it.
+pub fn Pid.from_raw(word: u64) -> Pid { Pid { word } }
+
+/// As [[Pid.raw]].
+pub fn MonitorRef.raw(m: MonitorRef) -> u64 { m.word }
+
+/// As [[Pid.from_raw]]. A made-up reference cancels nothing that is not the caller's own.
+pub fn MonitorRef.from_raw(word: u64) -> MonitorRef { MonitorRef { word } }
+
+/// Prints `<generation.slot>`.
+impl std.Show for Pid {
+    fn show(p: Self, mut s: str) {
+        s.push("<")
+        std.text.push_u64(mut s, p.word >> 32)
+        s.push(".")
+        std.text.push_u64(mut s, p.word & 0xffff_ffff)
+        s.push(">")
+    }
+}
+
+/// Erlang's three classes of exception. The class says how a guest program raised it.
+@derive(Copy, Eq, Hash, Show)
+pub enum Class { Error, Exit, Throw }
+
+/// Why an actor ended. `F` is the engine's reason type: a small enum for native actors, any term for
+/// a guest language. It is cloned once for each monitor that hears of it.
+@derive(Eq)
+pub enum Exit<F> {
+    /// The program finished.
+    Normal,
+    /// An exception nothing caught.
+    Raised { class: Class, reason: F },
+    /// The program asked to end, with a reason.
+    Exited(F),
+    /// The engine found itself unable to go on, see [[Execution.Fault]].
+    Fault { code: u32 },
+    /// [[Context.kill]] or [[Runtime.kill]].
+    Killed,
+    /// The actor that owned this one ended first.
+    OwnerExited,
+    /// Reported to a monitor placed on an actor that was already gone.
+    NoActor,
+}
+
+/// What comes out of a mailbox.
+pub enum Event<M, F> {
+    Message(M),
+    /// A monitored or owned actor ended.
+    Down { pid: Pid, monitor: MonitorRef, exit: Exit<F> },
+}
+
+/// How one turn on the scheduler ended. This is everything the scheduler learns from an engine.
+pub enum Execution<F> {
+    /// Out of budget with work left. Goes to the back of the run queue.
+    Yielded,
+    /// Nothing to do until the mailbox holds something. If it already does, this is `Yielded`, so an
+    /// engine cannot lose a wake-up by answering `Waiting` a moment too late.
+    Waiting,
+    /// Ran to its end.
+    Completed,
+    /// An exception of the program's own that it did not catch. Detected and described by the engine,
+    /// so it is an ordinary value here, never a native trap.
+    Raised { class: Class, reason: F },
+    /// The program ended itself with a reason.
+    Exited(F),
+    /// The engine detected a defect that is not the program's: malformed code, a broken invariant.
+    /// Only for defects found before they did damage. A native trap that was caught is not evidence
+    /// of that, see `docs/failure_model.md`.
+    Fault { code: u32 },
+}
+
+/// A send that did not happen. The message comes back to the sender in every case.
+pub enum SendError<M> {
+    /// The address names no live actor.
+    NoActor(M),
+    /// The receiver holds [[Config.mailbox_capacity]] messages.
+    MailboxFull(M),
+    /// The runtime holds [[Config.max_messages]] messages.
+    OutOfMessages(M),
+}
+
+/// Takes the message back out of a refused send.
+pub fn SendError.into_message<M: ?Discard>(move e: SendError<M>) -> M {
+    match move e {
+        .NoActor(m) => move m
+        .MailboxFull(m) => move m
+        .OutOfMessages(m) => move m
+    }
+}
+
+/// A spawn that did not happen because the runtime holds [[Config.max_actors]] actors, or no owner
+/// edge was left. The process comes back.
+pub enum SpawnError<P> { Refused(P) }
+
+/// The runtime holds [[Config.max_monitors]] monitors and ownership edges.
+@derive(Copy, Show)
+pub struct OutOfMonitors {}
+
+/// Anything that can be sent. `reclaim` is how the runtime disposes of a message no actor will ever
+/// see: one still queued when its receiver ends. A `linear` message type is allowed, and then the
+/// checker itself refuses any path through the runtime that would lose one.
+pub trait Message {
+    fn reclaim(move m: Self)
+}
+
+/// What gives processes their turns. This is the whole boundary between scheduling and execution.
+///
+/// An engine is a value the [[Runtime]] owns, and holds what all its processes share: a module
+/// registry, an atom table, nothing at all. A process of type `P` is plain data the engine knows how
+/// to advance. [[Native]] runs state machines written in Blood, `guest.Vm` interprets instructions,
+/// and a BEAM interpreter or native code generator would be a third. The scheduler cannot tell them
+/// apart.
+pub trait Engine<P: ?Discard, M: ?Discard, F> {
+    /// Advances `process` until the budget is spent or there is nothing to do. The budget is in `cx`:
+    /// pay with [[Context.spend]] before each unit of work, and stop when that answers false.
+    fn execute(mut me: Self, mut process: P, mut cx: Context<P, M, F>) -> Execution<F>
+
+    /// Disposes of a process that has ended, however it ended.
+    fn terminate(mut me: Self, move process: P)
+}
+
+/// Every limit is a refusal the caller can see, never a silent drop.
+@derive(Copy)
+pub struct Config {
+    /// Reductions a process may spend in one turn. What a reduction is belongs to the engine.
+    pub budget: u32 = 64,
+    /// Messages one mailbox holds. `Down` events do not count, see `docs/failure_model.md`.
+    pub mailbox_capacity: u32 = 1024,
+    /// Live actors.
+    pub max_actors: u32 = 4_000_000,
+    /// Messages queued in all mailboxes together.
+    pub max_messages: u32 = 16_000_000,
+    /// Active monitors and ownership edges together.
+    pub max_monitors: u32 = 16_000_000,
+    /// Lives a slot may have before it is retired for good. Lower it only to test retirement.
+    pub max_generation: u32 = 4_294_967_295,
+    pub trace: TraceMode = .Off,
+}

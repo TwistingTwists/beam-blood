@@ -1,0 +1,6 @@
+second 7: <1.2> crashed
+second 15: <2.2> crashed
+second 21: <3.2> crashed
+second 23: <4.2> crashed
+the supervisor gave up: Failure.Supervision { 0: SupervisorError.TooManyRestarts }
+actors left: 0

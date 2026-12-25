@@ -1,0 +1,101 @@
+/// Jobs that must be finished pass through three actors with mailboxes for two.
+///
+/// `Job` is `linear`. Forget one on any path, including the one where a send is refused, and this file
+/// does not compile. Try it: in `Stage.pass`, replace the body of `.Err(e)` with `{}`.
+///
+///     scripts/blood run examples.pipeline.main
+namespace examples.pipeline
+
+linear struct Job { id: u64, pages: Vec<u64>, stages: u64 }
+
+struct Stage {
+    to: actor.Pid,
+    /// A job the next stage had no room for.
+    held: Option<Job>,
+    refusals: u64,
+}
+
+/// The only way to be rid of a job.
+fn archive(move j: Job) -> (u64, u64) {
+    let Job { id, stages, .. } = move j
+    (id, stages)
+}
+
+impl actor.Message for Job { fn reclaim(move m: Job) { let _ = archive(move m) } }
+
+fn Stage.pass(mut me: Stage, move job: Job, mut cx: actor.Context<actor.Machine<Stage>, Job, str>) -> actor.Next {
+    match move cx.send(me.to, move job) {
+        .Ok(_) => .Receive
+        // Refused, and here the job is again. Holding it means not receiving, so this mailbox fills up
+        // too and the pressure travels back to where the jobs come from.
+        .Err(e) => {
+            me.refusals += 1
+            hold(mut me, actor.SendError.into_message(move e))
+            .Continue
+        }
+    }
+}
+
+fn hold(mut me: Stage, move job: Job) {
+    if std.mem.replace(mut me.held, .Some(move job)) is .Some(old) { let _ = archive(move old) }
+}
+
+impl actor.Behavior<Job, str> for Stage {
+    fn step(mut me: Self, move input: actor.Step<Job, str>, mut cx: actor.Context<actor.Machine<Self>, Job, str>) -> Result<actor.Next, str> {
+        match move input {
+            .Got(.Message(job)) => {
+                job.stages += 1
+                .Ok(Stage.pass(mut me, move job, mut cx))
+            }
+            .Continue => match move std.mem.replace(mut me.held, .None) {
+                .Some(job) => .Ok(Stage.pass(mut me, move job, mut cx))
+                .None => .Ok(.Receive)
+            }
+            .Start | .Got(.Down { .. }) => .Ok(.Receive)
+        }
+    }
+    fn finish(move me: Self) {
+        let Stage { held, .. } = move me
+        match move held {
+            .Some(job) => { let _ = archive(move job) }
+            .None => {}
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let rt = actor.Runtime.new<actor.Native<Stage>, actor.Machine<Stage>, Job, str>(actor.Native<Stage> {}, actor.Config { mailbox_capacity: 2, budget: 4 })
+    // Built from the end, since each stage needs the address of the next.
+    let to = rt.host()
+    for _ in 0..3u64 {
+        match move rt.spawn(actor.Machine.new(Stage { to, held: .None, refusals: 0 })) {
+            .Ok(pid) => to = pid
+            .Err(.Refused(back)) => actor.Behavior.finish(actor.Machine.into_state(move back))
+        }
+    }
+    let sent: u64 = 0
+    let finished: Vec<u64> = []
+    while finished.len() < 20 {
+        // As many as fit. The one that does not comes back and is made again next time.
+        while sent < 20 {
+            match move rt.send(to, Job { id: sent, pages: std.Vec.filled(1000, sent), stages: 0 }) {
+                .Ok(_) => sent += 1
+                .Err(e) => { let _ = archive(actor.SendError.into_message(move e))
+                    break }
+            }
+        }
+        let _ = rt.run(100)
+        while rt.receive() is .Some(event) {
+            match move event {
+                .Message(job) => { let done = archive(move job)
+                    if done.1 == 3 { finished.push(done.0) } }
+                .Down { .. } => {}
+            }
+        }
+    }
+    let totals = actor.Runtime.shutdown(move rt)
+    say("finished in order: ${finished}")
+    say("sent ${totals.sent}, delivered ${totals.delivered}, refused ${totals.refused}")
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }

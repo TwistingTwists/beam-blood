@@ -1,0 +1,109 @@
+/// One-for-one supervision, as a library.
+///
+/// The runtime core knows nothing about supervisors. A supervisor is an actor whose state holds a
+/// [[Supervisor]] and which passes it its start and every `Down`. It needs only two things the core
+/// offers every actor: [[Context.spawn_owned]] and `Down` events. What to do about a dead child is
+/// decided by [[Supervisor.decide]], a pure function of the supervisor's own state and a time.
+namespace actor
+
+/// When a child is started again, with OTP's meanings.
+@derive(Copy, Eq, Show)
+pub enum Restart {
+    /// Always.
+    Permanent,
+    /// Only if it did not end normally.
+    Transient,
+    /// Never.
+    Temporary,
+}
+
+/// `start` is whatever the application needs to build a fresh state, the way OTP keeps start
+/// arguments. A restarted child gets nothing from the state that failed.
+pub struct ChildSpec<A> { pub start: A, pub restart: Restart = .Permanent }
+
+/// At most `max` restarts within any `window` units of [[Context.now]], ends included.
+@derive(Copy)
+pub struct Intensity { pub max: u32 = 1, pub window: u64 = 5 }
+
+priv struct Child<A> { priv spec: ChildSpec<A>, priv pid: Option<Pid> }
+
+pub struct Supervisor<A> {
+    priv children: Vec<Child<A>>,
+    priv intensity: Intensity,
+    /// Times of the restarts still inside the window, oldest first. Never longer than `max`.
+    priv recent: std.VecDeque<u64>,
+    priv restarts: u64,
+}
+
+/// What [[Supervisor.decide]] says to do about one `Down`.
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    /// Not one of the children.
+    NotMine,
+    /// The child is gone and stays gone.
+    Leave { child: u64 },
+    Restart { child: u64 },
+    /// One restart too many. The supervisor should fail, which ends its other children.
+    GiveUp { child: u64 },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SupervisorError {
+    /// Restart intensity exceeded.
+    TooManyRestarts,
+    /// The runtime refused to start a child.
+    CannotStart,
+}
+
+pub fn Supervisor.new<A>(move specs: Vec<ChildSpec<A>>, intensity: Intensity) -> Supervisor<A> {
+    let children: Vec<Child<A>> = []
+    for spec in move specs { children.push(Child<A> { spec: move spec, pid: .None }) }
+    Supervisor<A> { children: move children, intensity, recent: std.VecDeque.new(), restarts: 0 }
+}
+
+pub fn Supervisor.child<A>(s: Supervisor<A>, i: u64) -> Option<Pid> { if i < s.children.len() { s.children[i].pid } else { .None } }
+pub fn Supervisor.restarts<A>(s: Supervisor<A>) -> u64 { s.restarts }
+
+/// Policy: which children a `Down` concerns and whether the intensity allows another restart. Spends
+/// one restart when it answers `Restart`. No effects, so tests drive it alone.
+pub fn Supervisor.decide<A>(mut s: Supervisor<A>, pid: Pid, failed: bool, now: u64) -> Decision {
+    let .Some(child) = s.children.find_index({ c => c.pid == .Some(pid) }) else { return .NotMine }
+    s.children[child].pid = .None
+    let again = match s.children[child].spec.restart {
+        .Permanent => true
+        .Transient => failed
+        .Temporary => false
+    }
+    if !again { return .Leave(child) }
+    // A restart exactly `window` ago still counts, as in OTP. The clock never goes back, so the expired
+    // ones are in front, and each is looked at once however many are inside the window.
+    while s.recent.front() is .Some(t) && now - t > s.intensity.window { let _ = s.recent.pop_front() }
+    if s.recent.len() >= s.intensity.max.to_u64() { return .GiveUp(child) }
+    s.recent.push_back(now)
+    s.restarts += 1
+    .Restart(child)
+}
+
+/// Mechanism: starts every child in order. Call it on `Start`.
+pub fn Supervisor.start<A, P: std.Storable, M: ?Discard, F>(mut s: Supervisor<A>, mut cx: Context<P, M, F>, build: A -> P) fails { SupervisorError } {
+    for i in 0..s.children.len() { start_child(mut s, i, mut cx, build)? }
+}
+
+/// Mechanism: carries out [[Supervisor.decide]]. Call it on `Down`. A failure here should become the
+/// supervisor's own fault, so that its supervisor hears of it.
+pub fn Supervisor.on_down<A, P: std.Storable, M: ?Discard, F>(mut s: Supervisor<A>, pid: Pid, exit: Exit<F>, mut cx: Context<P, M, F>, build: A -> P) -> Decision fails { SupervisorError } {
+    let decision = s.decide(pid, !(exit is .Normal), cx.now())
+    match decision {
+        .Restart(child) => start_child(mut s, child, mut cx, build)?
+        .GiveUp(_) => fail .TooManyRestarts
+        .NotMine | .Leave(_) => {}
+    }
+    decision
+}
+
+priv fn start_child<A, P: std.Storable, M: ?Discard, F>(mut s: Supervisor<A>, i: u64, mut cx: Context<P, M, F>, build: A -> P) fails { SupervisorError } {
+    match move cx.spawn_owned(build(s.children[i].spec.start)) {
+        .Ok(pid) => s.children[i].pid = .Some(pid)
+        .Err(_) => fail .CannotStart
+    }
+}

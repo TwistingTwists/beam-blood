@@ -1,0 +1,130 @@
+/// Supervision in the runtime. `models/` checks the restart arithmetic exhaustively.
+namespace actor
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Sick { Bug(u32), Gave(SupervisorError) }
+
+priv enum Ask { Count, Break(u32), Leave }
+
+/// Two kinds of actor in one type, which is what `Native` asks of an application. An enum would say it
+/// better, but Blood cannot change an enum's payload in place.
+priv struct Member { boss: bool, supervisor: Supervisor<u64>, from: u64, count: u64 }
+
+impl Message for Ask { fn reclaim(move m: Ask) {} }
+
+priv fn build(from: u64) -> Machine<Member> { Machine.new(Member { boss: false, supervisor: Supervisor.new([], Intensity {}), from, count: 0 }) }
+
+priv fn Member.on(mut me: Member, move input: Step<Ask, Sick>, mut cx: Context<Machine<Member>, Ask, Sick>) -> Next fails { Sick } {
+    match move input {
+        .Start => if me.boss && (try Supervisor.start(mut me.supervisor, mut cx, build)) is .Err(e) { fail .Gave(e) }
+        .Continue => {}
+        .Got(.Down { pid, exit, .. }) => if (try Supervisor.on_down(mut me.supervisor, pid, exit, mut cx, build)) is .Err(e) { fail .Gave(e) }
+        .Got(.Message(.Count)) => me.count += 1
+        .Got(.Message(.Break(code))) => fail .Bug(code)
+        .Got(.Message(.Leave)) => return .Stop
+    }
+    .Receive
+}
+
+impl Behavior<Ask, Sick> for Member {
+    fn step(mut me: Self, move input: Step<Ask, Sick>, mut cx: Context<Machine<Self>, Ask, Sick>) -> Result<Next, Sick> { try Member.on(mut me, move input, mut cx) }
+    fn finish(move me: Self) {}
+}
+
+/// A runtime with one supervisor of three workers: permanent, transient and temporary.
+priv fn family(intensity: Intensity, config: Config) -> (Runtime<Native<Member>, Machine<Member>, Ask, Sick>, Pid) {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, config)
+    let specs: Vec<ChildSpec<u64>> = [ChildSpec { start: 100 }, ChildSpec { start: 200, restart: .Transient }, ChildSpec { start: 300, restart: .Temporary }]
+    let boss = Machine.new(Member { boss: true, supervisor: Supervisor.new(move specs, intensity), from: 0, count: 0 })
+    let pid = rt.host()
+    if rt.spawn(move boss) is .Ok(p) { pid = p }
+    let _ = try rt.monitor(pid)
+    let _ = rt.run(10_000)
+    (move rt, pid)
+}
+
+priv fn child(rt: Runtime<Native<Member>, Machine<Member>, Ask, Sick>, boss: Pid, i: u64) -> Option<Pid> {
+    if rt.peek(boss) is .Some(p) { p.state.supervisor.child(i) } else { .None }
+}
+
+/// Sends to child `i` and lets everything settle.
+priv fn ask(mut rt: Runtime<Native<Member>, Machine<Member>, Ask, Sick>, boss: Pid, i: u64, move what: Ask) needs { std.test.Asserts } {
+    if child(rt, boss, i) is .Some(pid) { assert rt.post(pid, move what) } else { assert false }
+    assert rt.run(10_000) is .Idle
+    assert rt.audit().len() == 0
+}
+
+test "I12 a failed child is replaced by a fresh one under a new address" {
+    let (rt, boss) = family(Intensity { max: 3, window: 10 }, Config {})
+    assert rt.live() == 4
+    let old = child(rt, boss, 0)
+    ask(mut rt, boss, 0, .Count)
+    ask(mut rt, boss, 0, .Break(1))
+    let new = child(rt, boss, 0)
+    assert new.is_some() && new != old && rt.live() == 4
+    // Nothing of the failed state came along.
+    if new is .Some(pid) && rt.peek(pid) is .Some(p) { assert p.state.from == 100 && p.state.count == 0 } else { assert false }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I12 the kind of child decides whether an end is followed by a restart" {
+    let (rt, boss) = family(Intensity { max: 100, window: 10 }, Config {})
+    ask(mut rt, boss, 0, .Leave)
+    assert child(rt, boss, 0).is_some()
+    ask(mut rt, boss, 1, .Break(1))
+    assert child(rt, boss, 1).is_some()
+    ask(mut rt, boss, 1, .Leave)
+    assert child(rt, boss, 1) is .None
+    ask(mut rt, boss, 2, .Break(1))
+    assert child(rt, boss, 2) is .None && rt.live() == 2
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I12 one restart too many ends the supervisor and all its children" {
+    let (rt, boss) = family(Intensity { max: 2, window: 10 }, Config {})
+    ask(mut rt, boss, 0, .Break(1))
+    ask(mut rt, boss, 0, .Break(2))
+    assert rt.is_alive(boss) && rt.live() == 4
+    ask(mut rt, boss, 0, .Break(3))
+    assert !rt.is_alive(boss) && rt.live() == 0
+    if rt.receive() is .Some(.Down { exit, .. }) { assert exit == .Raised { class: .Error, reason: .Gave(.TooManyRestarts) } } else { assert false }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I12 restarts leave the window with time, and its last moment still counts" {
+    let (rt, boss) = family(Intensity { max: 1, window: 10 }, Config {})
+    rt.advance_clock(5)
+    ask(mut rt, boss, 0, .Break(1))
+    rt.advance_clock(16)
+    ask(mut rt, boss, 0, .Break(2))
+    assert rt.is_alive(boss)
+    rt.advance_clock(26)
+    ask(mut rt, boss, 0, .Break(3))
+    assert !rt.is_alive(boss)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "a supervisor that cannot start all its children fails and leaves none behind" {
+    let (rt, boss) = family(Intensity {}, Config { max_actors: 3 })
+    assert !rt.is_alive(boss) && rt.live() == 0
+    if rt.receive() is .Some(.Down { exit, .. }) { assert exit == .Raised { class: .Error, reason: .Gave(.CannotStart) } } else { assert false }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I13 the same inputs give the same trace, however the run is split" {
+    let digests: Vec<u64> = []
+    for piece in [1_000_000u64, 1, 7, 64] {
+        let (rt, boss) = family(Intensity { max: 5, window: 10 }, Config { budget: 3, trace: .Digest })
+        for i in 0..3u64 {
+            if child(rt, boss, i) is .Some(pid) {
+                for _ in 0..9u64 { let _ = rt.post(pid, .Count) }
+                let _ = rt.post(pid, if i == 1 { .Leave } else { .Break(7) })
+            }
+        }
+        while rt.run(piece) is .Paused {}
+        digests.push(rt.trace().digest())
+        assert rt.trace().count() > 50
+        let _ = Runtime.shutdown(move rt)
+    }
+    for d in digests { assert d == digests[0] }
+}
