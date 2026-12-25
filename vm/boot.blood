@@ -16,8 +16,11 @@ pub fn Vm.boots(mut vm: Vm) {
     for m in ["erl_tracer", "zlib"] { vm.host_module(m) }
 }
 
-/// The modules that are there before the first process. The host has loaded them just now.
-pub fn Vm.preloaded(mut vm: Vm) { for m in newest(vm.world) { vm.world.preloaded.push(vm.world.modules[m.to_u64()].name) } }
+/// The modules that are there before the first process, the last one first. The host has loaded them just now.
+pub fn Vm.preloaded(mut vm: Vm) {
+    for m in newest(vm.world) { vm.world.preloaded.push(vm.world.modules[m.to_u64()].name) }
+    vm.world.preloaded.reverse()
+}
 
 /// The first process. It has to become `<0.0.0>`. When it ends, all is over.
 pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {

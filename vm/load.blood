@@ -95,11 +95,11 @@ fn Vm.prepare(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> Prepared 
     answer?
 }
 
-/// The modules that are part of the BEAM itself.
-priv const PRELOADED: [str; 22] = [
-    "atomics", "counters", "erl_init", "erl_prim_loader", "erl_tracer", "erlang", "erts_code_purger", "erts_dirty_process_signal_handler", "erts_internal",
-    "erts_literal_area_collector", "erts_trace_cleaner", "init", "persistent_term", "prim_buffer", "prim_eval", "prim_file", "prim_inet", "prim_net", "prim_socket",
-    "prim_zip", "socket_registry", "zlib",
+/// The modules that are part of the BEAM itself, in the order in which it loads them. The numbers of their atoms follow from that.
+pub const PRELOADED: [str; 22] = [
+    "erts_code_purger", "erl_init", "init", "prim_buffer", "prim_eval", "prim_inet", "prim_file", "zlib", "socket_registry", "prim_socket", "prim_net",
+    "prim_zip", "erl_prim_loader", "erlang", "erts_internal", "erl_tracer", "erts_literal_area_collector", "erts_trace_cleaner",
+    "erts_dirty_process_signal_handler", "atomics", "counters", "persistent_term",
 ]
 
 priv fn is_preloaded(name: str) -> bool {

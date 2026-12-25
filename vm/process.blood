@@ -113,7 +113,8 @@ priv struct Failure {
     from: u32,
 }
 
-priv const NO_FAILURE: Failure = Failure { class: ERROR, reason: Term { word: 113 }, top: NIL, trace: .None, own: false, arguments: .None, about: .None, cause: .None, go: .None, from: 0 }
+/// `78` is [[BADARG]].
+priv const NO_FAILURE: Failure = Failure { class: ERROR, reason: Term { word: 78 << 4 | 1 }, top: NIL, trace: .None, own: false, arguments: .None, about: .None, cause: .None, go: .None, from: 0 }
 
 /// A process that starts at `pc`, in memory that an earlier one may have used.
 priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {

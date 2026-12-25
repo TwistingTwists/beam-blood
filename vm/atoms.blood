@@ -9,260 +9,369 @@ pub struct Atoms {
     priv creation: u64,
 }
 
-/// Atoms the engine itself uses, in the order of the numbers below. [[Atoms.new]] makes them first.
-priv const KNOWN: [str; 224] = [
-    "false", "true", "undefined", "ok", "error", "exit", "throw", "badarg", "badarith", "badmatch", "function_clause",
-    "case_clause", "if_clause", "try_clause", "badfun", "badarity", "undef", "badmap", "badkey", "badrecord",
-    "noproc", "noconnection", "system_limit", "normal", "kill", "killed", "nocatch", "timeout_value", "infinity",
-    "EXIT", "DOWN", "start", "module", "name", "arity", "type", "env", "local", "external", "new_index", "index",
-    "new_uniq", "uniq", "pid", "file", "line", "erlang", "apply", "halt", "fault", "big", "little", "signed",
-    "unsigned", "latin1", "unicode", "utf8", "utf16", "utf32", "second", "millisecond", "microsecond", "nanosecond",
-    "native", "machine", "version", "otp_release", "schedulers", "schedulers_online", "wordsize",
-    "system_architecture", "emu_flavor", "emu_type", "process_count", "atom_count", "smp_support", "threads",
-    "process_limit", "decimals", "scientific", "compact", "short", "safe", "used", "compressed", "minor_version",
-    "deterministic", "exports", "attributes", "compile", "md5", "native_addresses", "scope", "parts", "nomatch",
-    "incomplete", "all", "position", "dynamic", "error_info", "cause", "none", "low", "high", "max", "general",
-    "reference", "nif", "os_type", "unix", "darwin", "linux", "exact_reductions", "reductions", "heap_size",
-    "total_heap_size", "stack_size", "message_queue_len", "links", "monitors", "registered_name", "current_function",
-    "invalid_offset", "bad_offset", "persistent_term", "atom", "binary", "integer", "float", "boolean", "copy",
-    "erl_erts_errors", "erl_stdlib_errors", "erl_kernel_errors", "badopt",
-    "process", "port", "nonode@nohost", "net_kernel", "flush", "info", "tag", "alias", "explicit_unalias", "reply",
-    "demonitor", "reply_demonitor", "link", "monitor", "priority", "min_heap_size", "min_bin_vheap_size",
-    "max_heap_size", "fullsweep_after", "message_queue_data", "trap_exit", "error_handler", "save_calls", "sensitive",
-    "async_dist", "on_heap", "off_heap", "size", "include_shared_binaries", "error_logger", "timeout", "async",
-    "cancel_timer", "noconnect", "nosuspend", "time_offset", "clock_service", "io_request", "io_reply", "put_chars",
-    "requests", "getopts", "setopts", "enotsup", "request", "console", "echo", "set", "bag", "duplicate_bag",
-    "ordered_set", "public", "protected", "private", "named_table", "keypos", "heir", "badfile", "nofile",
-    "not_loaded", "running", "waiting", "runnable", "abs", "read_timer", "garbage_collect", "dictionary",
-    "positive", "monotonic", "on_load_failure", "suspended", "asynchronous", "unless_suspending", "spawn_reply", "reply_tag",
-    "system", "$$_", "$$$$", "_", "$$end_of_table", "trace", "match", "re_pattern", "badsig",
-    "seconds", "milli_seconds", "micro_seconds", "nano_seconds", "perf_counter",
+/// The atoms that are there from the start. Small maps keep atoms in the order of their numbers, so the first 1258 are those that OTP 29 has
+/// before it loads its first module, in its order: the last ones in the list of atoms that a crash dump ends with. OTP 28 has all but 13 of
+/// them, in the same order. The rest are more that the engine itself uses.
+priv const KNOWN: [str; 1284] = [
+    "false", "true", "_", "nonode@nohost", "$$end_of_table", "", "infinity", "timeout", "normal", "call", "return", "throw", "error", "exit",
+    "undefined", "nocatch", "undefined_function", "undefined_lambda", "nil", "no", "none", "DOWN", "UP", "EXIT", "abandoned", "abort", "abs_path",
+    "absoluteURI", "ac", "access", "active", "active_tasks", "active_tasks_all", "alias", "alive", "all", "all_but_first", "all_names", "alloc_info",
+    "alloc_sizes", "allocated", "allocated_areas", "allocator", "allocator_sizes", "alloc_util_allocators", "allow_passive_connect", "already_exists",
+    "already_loaded", "amd64", "anchored", "and", "andalso", "andthen", "any", "anycrlf", "apply", "args", "arg0", "arity", "asn1", "async",
+    "async_dist", "asynchronous", "atom", "atom_used", "attributes", "auto", "auto_connect", "await_exit",
+    "await_microstate_accounting_modifications", "await_port_send_result", "await_proc_exit", "await_result", "await_sched_wall_time_modifications",
+    "awaiting_load", "awaiting_unload", "backtrace", "backtrace_depth", "badarg", "badarith", "badarity", "badfield", "badfile", "badfun", "badkey",
+    "badmap", "badmatch", "badrecord", "badsig", "badopt", "badtype", "bad_map_iterator", "bag", "band", "big", "bif_handle_signals_return",
+    "bif_return_trap", "binary", "binary_copy_trap", "binary_find_trap", "binary_longest_prefix_trap", "binary_longest_suffix_trap",
+    "binary_to_list_continue", "binary_to_term_trap", "block", "block_normal", "blocked", "blocked_normal", "bm", "bnot", "bor", "bxor",
+    "break_ignored", "breakpoint", "bsl", "bsr", "bsr_anycrlf", "bsr_unicode", "build_flavor", "build_type", "busy", "busy_dist_port",
+    "busy_limits_port", "busy_limits_msgq", "busy_port", "call_count", "call_error_handler", "call_memory", "call_time", "call_trace_return",
+    "caller", "caller_line", "calls", "capture", "case_clause", "caseless", "catch", "catchlevel", "cause", "cd", "cdr", "cflags", "CHANGE",
+    "characters_to_binary_int", "characters_to_list_int", "check_gc", "clear", "clock_service", "close", "closed", "code", "command", "commandv",
+    "compact", "compat_rel", "compile", "complete", "compressed", "config_h", "convert_time_unit", "connect", "connected", "connection_closed",
+    "connection_id", "const", "context_switches", "continue_exit", "control", "copy", "copy_literals", "counters", "count", "cpu", "cpu_timestamp",
+    "cr", "crlf", "creation", "current_function", "current_location", "current_stacktrace", "data", "debug_flags", "debugger_event",
+    "decentralized_counters", "decimals", "default", "debug_hash_fixed_number_of_locks", "delay_trap", "demonitor", "deterministic", "dictionary",
+    "dirty_bif_exception", "dirty_bif_result", "dirty_bif_trap", "dirty_cpu", "dirty_cpu_schedulers_online", "dirty_execution", "dirty_io",
+    "dirty_nif_exception", "dirty_nif_finalizer", "disable_trace", "disabled", "discard", "dist", "dist_cmd", "dist_ctrl_put_data", "dist_ctrlr",
+    "dist_data", "dist_spawn_init", "/", "div", "dmonitor_node", "$$$$", "$$_", "dollar_endonly", "dotall", "driver", "driver_options",
+    "dsend_continue_trap", "duplicate_bag", "duplicated", "dupnames", "dynamic_node_name", "einval", "emu_flavor", "emu_type", "emulator",
+    "enable_trace", "enabled", "endian", "entry", "env", "ensure_at_least", "ensure_exactly", "eof", "eol", "=:=", "==", "erl_erts_errors",
+    "erl_init", "erl_kernel_errors", "erl_stdlib_errors", "erl_tracer", "erlang", "erl_signal_server", "error_handler", "error_info", "error_logger",
+    "error_only", "erts_code_purger", "erts_debug", "erts_dflags", "erts_internal", "ets", "ets_info_binary", "ETS-TRANSFER", "exact_reductions",
+    "exception_from", "exception_trace", "exclusive", "exit_status", "exited", "existing", "existing_processes", "existing_ports", "exiting",
+    "export", "exports", "extended", "external", "extra", "fcgi", "fd", "first", "firstline", "flags", "flush", "flush_monitor_messages",
+    "flush_timeout", "force", "format_bs_fail", "format_cpu_topology", "frame_size", "free", "fullsweep_after", "function", "function_counters",
+    "functions", "function_clause", "garbage_collect", "garbage_collecting", "garbage_collection", "garbage_collection_info", "gc_major_end",
+    "gc_major_start", "gc_max_heap_size", "gc_minor_end", "gc_minor_start", ">=", "generational", "get_all_trap", "get_internal_state_blocked",
+    "get_seq_token", "get_size", "get_tail", "get_tcw", "gather_gc_info_result", "gather_io_bytes", "gather_microstate_accounting_result",
+    "gather_sched_wall_time_result", "gather_system_check_result", "getting_linked", "getting_unlinked", "global", ">", "grun", "group_leader",
+    "handle", "have_dt_utag", "heap_block_size", "heap_size", "heap_sizes", "heap_type", "heart_port", "heir", "hidden", "hide", "high", "http",
+    "httph", "https", "http_response", "http_request", "http_header", "http_eoh", "http_error", "http_bin", "httph_bin", "id", "if_clause", "ignore",
+    "in", "in_exiting", "inactive", "include_shared_binaries", "incomplete", "inconsistent", "index", "info", "info_msg", "info_trap", "inherit",
+    "init", "initial_call", "inplace", "input", "integer", "internal", "internal_error", "instruction_counts", "invalid", "is_constant",
+    "is_seq_trace", "iterator", "io", "iolist_size_continue", "iolist_to_iovec_continue", "iodata", "iovec", "keypos", "kill", "killed", "kill_ports",
+    "known", "label", "large_heap", "last_calls", "latin1", "ldflags", "=<", "legacy", "lf", "line", "line_breakpoint", "line_counters",
+    "line_delimiter", "line_length", "linked_in_driver", "links", "list", "list_to_bitstring_continue", "little", "loaded", "load_cancelled",
+    "load_failure", "local", "logger", "long_gc", "long_message_queue", "long_schedule", "low", "<", "machine", "magic_ref", "major", "match",
+    "match_limit", "match_limit_recursion", "match_spec", "match_spec_result", "max", "maximum", "max_heap_size", "mbuf_size", "md5", "memory",
+    "memory_internal", "memory_types", "message", "message_queue_data", "message_queue_len", "messages", "merge_trap", "meta", "meta_match_spec",
+    "micro_seconds", "microsecond", "microstate_accounting", "milli_seconds", "millisecond", "min", "min_heap_size", "min_bin_vheap_size", "minor",
+    "minor_version", "-", "--", "module", "module_info", "monitored_by", "monitor", "monitor_nodes", "monitors", "monotonic", "monotonic_timestamp",
+    "more", "multi_scheduling", "multiline", "nano_seconds", "nanosecond", "name", "named_table", "namelist", "native", "native_addresses", "need_gc",
+    "=/=", "/=", "net_kernel", "net_kernel_terminated", "never_utf", "new", "new_index", "new_processes", "new_ports", "new_uniq", "newline", "nifs",
+    "nomatch", "no_auto_capture", "noconnect", "noconnection", "node", "node_type", "nodedown", "nodedown_reason", "nodeup", "noeol", "noproc",
+    "normal_exit", "nosuspend", "no_fail", "no_float", "no_integer", "no_network", "no_start_optimize", "not_suspended", "not", "not_a_list",
+    "not_loaded", "not_loaded_by_this_process", "not_pending", "not_owner", "not_purged", "notalive", "notbol", "noteol", "notempty",
+    "notempty_atstart", "notify", "notsup", "nouse_stdio", "novalue", "nul", "off_heap", "offset", "ok", "old_heap_block_size", "old_heap_size",
+    "on_heap", "on_load", "open", "open_error", "opt", "or", "ordered_set", "orelse", "os_pid", "os_type", "os_version", "out", "out_exited",
+    "out_exiting", "output", "outstanding_system_requests_limit", "overlapped_io", "owner", "packet", "packet_size", "parallelism", "parent", "+",
+    "++", "pause", "pending", "pending_driver", "pending_process", "pending_purge_lambda", "pending_reload", "permanent", "pid", "port", "ports",
+    "port_count", "port_limit", "port_op", "positive", "position", "prepare", "prepare_on_load", "print", "priority", "priority_messages", "private",
+    "private_append", "process", "processes", "processes_used", "process_count", "process_display", "$$process_label", "process_limit",
+    "process_dump", "procs", "proc_sig", "profile", "protected", "protection", "ptab_list_continue", "public", "put_common_trap", "queue_size", "raw",
+    "re", "re_exported_pattern", "re_pattern", "re_run_trap", "read_concurrency", "ready_error", "ready_input", "ready_output", "reason", "receive",
+    "recent_size", "reductions", "refc", "register", "registered_name", "reload", "rem", "reply", "reply_demonitor", "reply_tag", "report_errors",
+    "reset", "reset_seq_trace", "restart", "resume", "return_from", "return_to", "return_to_trace", "return_trace", "reuse", "run_process",
+    "run_queue", "run_queue_lengths", "run_queue_lengths_all", "runnable", "runnable_ports", "runnable_procs", "running", "running_ports",
+    "running_procs", "runtime", "safe", "save_calls", "sbct", "scheduler", "scheduler_id", "scheduler_wall_time", "scheduler_wall_time_all",
+    "schedulers_online", "scheme", "scientific", "scope", "second", "seconds", "send", "send_to_non_existing_process", "sensitive",
+    "sequential_tracer", "sequential_trace_token", "serial", "session", "set", "set_cpu_topology", "set_on_first_link", "set_on_first_spawn",
+    "set_on_link", "set_on_spawn", "set_seq_token", "set_tcw", "set_tcw_fake", "short", "shutdown", "sighup", "signed", "sigterm", "sigusr1",
+    "sigusr2", "sigill", "sigchld", "sigabrt", "sigalrm", "sigstop", "sigint", "sigsegv", "sigtstp", "sigcont", "sigquit", "sigwinch", "siginfo",
+    "silent", "size", "skip", "slots", "spawn_executable", "spawn_driver", "spawn_init", "spawn_reply", "spawn_request", "spawn_request_yield",
+    "spawn_service", "spawned", "ssl_tls", "stack_size", "start", "status", "stderr_to_stdout", "stop", "stream", "strict_monotonic",
+    "strict_monotonic_timestamp", "success_only", "sunrm", "suspend", "suspended", "suspending", "system", "system_flag_scheduler_wall_time",
+    "system_limit", "system_version", "system_architecture", "table", "table_type", "tag", "term_to_binary_trap", "this", "thread_pool_size",
+    "threads", "time_offset", "timeout_value", "*", "timestamp", "total", "total_active_tasks", "total_active_tasks_all", "total_heap_size",
+    "total_run_queue_lengths", "total_run_queue_lengths_all", "tpkt", "trace", "traced", "trace_control_word", "trace_info_finish", "trace_status",
+    "tracer", "trap_exit", "trim", "trim_all", "try_clause", "type", "ucompile", "ucp", "explicit_unalias", "undef", "ungreedy", "unicode",
+    "unregister", "urun", "use_stdio", "used", "utf8", "utf16", "utf32", "unblock", "unblock_normal", "uniq", "unit", "unless_suspending", "unloaded",
+    "unloaded_only", "unload_cancelled", "unsafe", "unsupported", "value", "vars", "version", "visible", "wait_release_literal_area_switch",
+    "waiting", "wall_clock", "warning", "warning_msg", "wordsize", "write_concurrency", "x", "xor", "x86", "y", "yes", "yield", "abs", "adler32",
+    "adler32_combine", "atom_to_list", "binary_to_list", "binary_to_term", "crc32", "crc32_combine", "date", "delete_module", "display",
+    "display_string", "element", "erase", "exit_signal", "external_size", "float", "float_to_list", "fun_info", "get", "get_keys", "halt", "phash",
+    "phash2", "hd", "integer_to_list", "length", "link", "list_to_atom", "list_to_binary", "list_to_float", "list_to_pid", "list_to_port",
+    "list_to_ref", "list_to_tuple", "localtime", "localtime_to_universaltime", "make_ref", "unique_integer", "md5_init", "md5_update", "md5_final",
+    "module_loaded", "function_exported", "monitor_node", "nodes", "now", "monotonic_time", "system_time", "open_port", "pid_to_list", "pre_loaded",
+    "process_flag", "process_info", "put", "registered", "round", "self", "setelement", "spawn", "spawn_link", "split_binary", "statistics",
+    "term_to_binary", "term_to_iovec", "time", "tl", "trunc", "tuple_to_list", "universaltime", "universaltime_to_localtime", "unlink", "whereis",
+    "spawn_opt", "setnode", "dist_get_stat", "dist_ctrl_input_handler", "dist_ctrl_get_data", "dist_ctrl_get_data_notification", "dist_ctrl_get_opt",
+    "dist_ctrl_set_opt", "port_info", "port_call", "port_command", "port_control", "port_close", "port_connect", "request_system_task",
+    "check_process_code", "map_to_tuple_keys", "term_type", "map_hashmap_children", "time_unit", "perf_counter_unit", "is_system_process",
+    "system_check", "dirty_process_handle_signals", "create_dist_channel", "ets_super_user", "dist_spawn_request", "no_aux_work_threads",
+    "spawn_request_abandon", "erts_literal_area_collector", "release_area_switch", "send_copy_request", "port_set_data", "port_get_data",
+    "trace_pattern", "trace_info", "trace_delivered", "seq_trace", "seq_trace_info", "seq_trace_print", "suspend_process", "resume_process",
+    "bump_reductions", "math", "cos", "cosh", "sin", "sinh", "tan", "tanh", "acos", "acosh", "asin", "asinh", "atan", "atanh", "erf", "erfc", "exp",
+    "log", "log2", "log10", "sqrt", "atan2", "pow", "start_timer", "send_after", "cancel_timer", "read_timer", "make_tuple", "append_element",
+    "system_flag", "system_info", "system_profile", "ref_to_list", "port_to_list", "fun_to_list", "is_process_alive", "raise", "is_builtin", "!",
+    "append", "subtract", "is_atom", "is_list", "is_tuple", "is_float", "is_integer", "is_number", "is_pid", "is_port", "is_reference", "is_binary",
+    "is_function", "is_record", "match_spec_test", "internal_request_all", "delete", "delete_object", "first_lookup", "is_compiled_ms", "lookup",
+    "lookup_element", "last", "last_lookup", "match_object", "member", "next", "next_lookup", "prev", "prev_lookup", "insert", "insert_new", "rename",
+    "safe_fixtable", "slot", "update_counter", "select", "select_count", "select_reverse", "select_replace", "match_spec_compile", "match_spec_run_r",
+    "os", "getenv", "putenv", "unsetenv", "getpid", "perf_counter", "erl_ddll", "try_load", "try_unload", "loaded_drivers", "format_error_int", "run",
+    "internal_run", "lists", "reverse", "keymember", "keysearch", "keyfind", "disassemble", "same", "flat_size", "get_internal_state",
+    "set_internal_state", "dist_ext_to_term", "instructions", "interpreter_size", "dirty", "lcnt_control", "lcnt_collect", "lcnt_clear", "hibernate",
+    "warning_map", "get_module_info", "is_boolean", "string", "make_fun", "iolist_size", "iolist_to_binary", "list_to_existing_atom", "is_bitstring",
+    "tuple_size", "byte_size", "bit_size", "list_to_bitstring", "bitstring_to_list", "update_element", "decode_packet", "characters_to_binary",
+    "characters_to_list", "bin_is_7bit", "atom_to_binary", "binary_to_atom", "binary_to_existing_atom", "dflag_unicode_io", "give_away", "setopts",
+    "load_nif", "call_on_load_function", "finish_after_on_load", "binary_part", "compile_pattern", "matches", "longest_common_prefix",
+    "longest_common_suffix", "at", "part", "list_to_bin", "referenced_byte_size", "encode_unsigned", "decode_unsigned", "nif_error", "prim_file",
+    "internal_name2native", "internal_native2name", "internal_normalize_utf8", "is_translatable", "file", "native_name_encoding", "check_old_code",
+    "universaltime_to_posixtime", "posixtime_to_universaltime", "dt_put_tag", "dt_get_tag", "dt_get_tag_data", "dt_spread_tag", "dt_restore_tag",
+    "dt_prepend_vm_tag_data", "dt_append_vm_tag_data", "finish_loading", "insert_element", "delete_element", "integer_to_binary", "float_to_binary",
+    "binary_to_float", "printable_range", "inspect", "is_map", "map_size", "maps", "find", "from_list", "is_key", "keys", "merge", "remove", "update",
+    "values", "cmp_term", "take", "fun_info_mfa", "map_info", "is_process_executing_dirty", "check_dirty_process_code", "purge_module", "split",
+    "size_shared", "copy_shared", "has_prepared_code_on_load", "floor", "ceil", "fmod", "set_signal", "iolist_to_iovec", "get_dflags",
+    "new_connection", "map_next", "gather_alloc_histograms", "gather_carrier_info", "map_get", "is_map_key", "internal_delete_all",
+    "internal_select_delete", "persistent_term", "erase_persistent_terms", "atomics_new", "atomics", "add", "add_get", "exchange", "compare_exchange",
+    "counters_new", "counters_get", "counters_add", "counters_put", "counters_info", "spawn_system_process", "ets_lookup_binary_info",
+    "ets_raw_first", "ets_raw_next", "abort_pending_connection", "get_creation", "prepare_loading", "beamfile_chunk", "beamfile_module_md5",
+    "unalias", "from_keys", "binary_to_integer", "list_to_integer", "term_to_string", "coverage_support", "get_coverage_mode", "get_coverage",
+    "reset_coverage", "set_coverage_mode", "trace_session_create", "trace_session_destroy", "erts_trace_cleaner", "check", "send_trace_clean_signal",
+    "system_monitor", "processes_next", "get_debug_info", "erl_debugger", "supported", "instrumentations", "toggle_instrumentations", "breakpoints",
+    "notify_breakpoint_hit", "stack_frames", "peek_stack_frame_slot", "xregs_count", "peek_xreg", "unaligned_bitstring", "import", "put_new",
+    "records", "get_module", "get_name", "get_field_names", "is_exported", "create", "get_definition", "erts_beamasm", "unix", "darwin",
+    "select_delete_trap", "count_trap", "replace_trap", "select_trap", "delete_trap", "spawn_forker", "inet", "unspec", "tcp", "udp", "inet_async",
+    "inet_reply", "tcp_passive", "tcp_closed", "tcp_error", "udp_passive", "udp_error", "empty_out_q", "tos", "tclass", "ttl", "sendfile", "tcp_inet",
+    "udp_inet", "ram_file_drv", "md5_trap", "characters_to_utf8_trap", "characters_to_list_trap_1", "characters_to_list_trap_2",
+    "characters_to_list_trap_3", "characters_to_list_trap_4", "process_max", "process_high", "process_normal", "process_low", "Cache-Control",
+    "Connection", "Date", "Pragma", "Transfer-Encoding", "Upgrade", "Via", "Accept", "Accept-Charset", "Accept-Encoding", "Accept-Language",
+    "Authorization", "From", "Host", "If-Modified-Since", "If-Match", "If-None-Match", "If-Range", "If-Unmodified-Since", "Max-Forwards",
+    "Proxy-Authorization", "Range", "Referer", "User-Agent", "Age", "Location", "Proxy-Authenticate", "Public", "Retry-After", "Server", "Vary",
+    "Warning", "Www-Authenticate", "Allow", "Content-Base", "Content-Encoding", "Content-Language", "Content-Length", "Content-Location",
+    "Content-Md5", "Content-Range", "Content-Type", "Etag", "Expires", "Last-Modified", "Accept-Ranges", "Set-Cookie", "Set-Cookie2",
+    "X-Forwarded-For", "Cookie", "Keep-Alive", "Proxy-Connection", "OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE", "prim_tty",
+    "prim_buffer", "zlib", "zstd", "prim_socket", "prim_net", "aux", "check_io", "gc", "other", "sleep",
+
+    "fault", "unsigned", "otp_release", "schedulers", "atom_count", "smp_support", "parts", "dynamic", "general", "reference", "nif", "linux",
+    "invalid_offset", "bad_offset", "boolean", "io_request", "io_reply", "put_chars", "requests", "getopts", "enotsup", "request", "console", "echo",
+    "nofile", "on_load_failure",
 ]
 priv const FALSE: u32 = 0
 priv const TRUE: u32 = 1
-priv const UNDEFINED: u32 = 2
-priv const OK: u32 = 3
-priv const ERROR: u32 = 4
-priv const EXIT: u32 = 5
-priv const THROW: u32 = 6
-priv const BADARG: u32 = 7
-priv const BADARITH: u32 = 8
-priv const BADMATCH: u32 = 9
-priv const FUNCTION_CLAUSE: u32 = 10
-priv const CASE_CLAUSE: u32 = 11
-priv const IF_CLAUSE: u32 = 12
-priv const TRY_CLAUSE: u32 = 13
-priv const BADFUN: u32 = 14
-priv const BADARITY: u32 = 15
-priv const UNDEF: u32 = 16
-priv const BADMAP: u32 = 17
-priv const BADKEY: u32 = 18
-priv const BADRECORD: u32 = 19
-priv const NOPROC: u32 = 20
-priv const NOCONNECTION: u32 = 21
-priv const SYSTEM_LIMIT: u32 = 22
-priv const NORMAL: u32 = 23
-priv const KILL: u32 = 24
-priv const KILLED: u32 = 25
-priv const NOCATCH: u32 = 26
-priv const TIMEOUT_VALUE: u32 = 27
-priv const INFINITY: u32 = 28
-priv const EXIT_SIGNAL: u32 = 29
-priv const DOWN: u32 = 30
-priv const START: u32 = 31
-priv const MODULE: u32 = 32
-priv const NAME: u32 = 33
-priv const ARITY: u32 = 34
-priv const TYPE: u32 = 35
-priv const ENV: u32 = 36
-priv const LOCAL: u32 = 37
-priv const EXTERNAL: u32 = 38
-priv const NEW_INDEX: u32 = 39
-priv const INDEX: u32 = 40
-priv const NEW_UNIQ: u32 = 41
-priv const UNIQ: u32 = 42
-priv const PID: u32 = 43
-priv const FILE: u32 = 44
-priv const LINE: u32 = 45
-priv const ERLANG: u32 = 46
-priv const APPLY: u32 = 47
-priv const HALT: u32 = 48
-priv const FAULT: u32 = 49
-priv const BIG: u32 = 50
-priv const LITTLE: u32 = 51
-priv const SIGNED: u32 = 52
-priv const UNSIGNED: u32 = 53
-priv const LATIN1: u32 = 54
-priv const UNICODE: u32 = 55
-priv const UTF8: u32 = 56
-priv const UTF16: u32 = 57
-priv const UTF32: u32 = 58
-priv const SECOND: u32 = 59
-priv const MILLISECOND: u32 = 60
-priv const MICROSECOND: u32 = 61
-priv const NANOSECOND: u32 = 62
-priv const NATIVE: u32 = 63
-priv const MACHINE: u32 = 64
-priv const VERSION: u32 = 65
-priv const OTP_RELEASE: u32 = 66
-priv const SCHEDULERS: u32 = 67
-priv const SCHEDULERS_ONLINE: u32 = 68
-priv const WORDSIZE: u32 = 69
-priv const SYSTEM_ARCHITECTURE: u32 = 70
-priv const EMU_FLAVOR: u32 = 71
-priv const EMU_TYPE: u32 = 72
-priv const PROCESS_COUNT: u32 = 73
-priv const ATOM_COUNT: u32 = 74
-priv const SMP_SUPPORT: u32 = 75
-priv const THREADS: u32 = 76
-priv const PROCESS_LIMIT: u32 = 77
-priv const DECIMALS: u32 = 78
-priv const SCIENTIFIC: u32 = 79
-priv const COMPACT: u32 = 80
-priv const SHORT: u32 = 81
-priv const SAFE: u32 = 82
-priv const USED: u32 = 83
-priv const COMPRESSED: u32 = 84
-priv const MINOR_VERSION: u32 = 85
-priv const DETERMINISTIC: u32 = 86
-priv const EXPORTS: u32 = 87
-priv const ATTRIBUTES: u32 = 88
-priv const COMPILE: u32 = 89
-priv const MD5: u32 = 90
-priv const NATIVE_ADDRESSES: u32 = 91
-priv const SCOPE: u32 = 92
-priv const PARTS: u32 = 93
-priv const NOMATCH: u32 = 94
-priv const INCOMPLETE: u32 = 95
-priv const ALL: u32 = 96
-priv const POSITION: u32 = 97
-priv const DYNAMIC: u32 = 98
-priv const ERROR_INFO: u32 = 99
-priv const CAUSE: u32 = 100
-priv const NONE: u32 = 101
-priv const LOW: u32 = 102
-priv const HIGH: u32 = 103
-priv const MAX: u32 = 104
-priv const GENERAL: u32 = 105
-priv const REFERENCE: u32 = 106
-priv const NIF: u32 = 107
-priv const OS_TYPE: u32 = 108
-priv const UNIX: u32 = 109
-priv const DARWIN: u32 = 110
-priv const LINUX: u32 = 111
-priv const EXACT_REDUCTIONS: u32 = 112
-priv const REDUCTIONS: u32 = 113
-priv const HEAP_SIZE: u32 = 114
-priv const TOTAL_HEAP_SIZE: u32 = 115
-priv const STACK_SIZE: u32 = 116
-priv const MESSAGE_QUEUE_LEN: u32 = 117
-priv const LINKS: u32 = 118
-priv const MONITORS: u32 = 119
-priv const REGISTERED_NAME: u32 = 120
-priv const CURRENT_FUNCTION: u32 = 121
-priv const INVALID_OFFSET: u32 = 122
-priv const BAD_OFFSET: u32 = 123
-priv const PERSISTENT_TERM: u32 = 124
-priv const ATOM: u32 = 125
-priv const BINARY: u32 = 126
-priv const INTEGER: u32 = 127
-priv const FLOAT: u32 = 128
-priv const BOOLEAN: u32 = 129
-priv const COPY: u32 = 130
-priv const ERL_ERTS_ERRORS: u32 = 131
-priv const ERL_STDLIB_ERRORS: u32 = 132
-priv const ERL_KERNEL_ERRORS: u32 = 133
-priv const BADOPT: u32 = 134
-priv const PROCESS: u32 = 135
-priv const PORT_TYPE: u32 = 136
-priv const NONODE: u32 = 137
-priv const NET_KERNEL: u32 = 138
-priv const FLUSH: u32 = 139
-priv const INFO: u32 = 140
-priv const TAG: u32 = 141
-priv const ALIAS: u32 = 142
-priv const EXPLICIT_UNALIAS: u32 = 143
-priv const REPLY: u32 = 144
-priv const DEMONITOR: u32 = 145
-priv const REPLY_DEMONITOR: u32 = 146
-priv const LINK: u32 = 147
-priv const MONITOR: u32 = 148
-priv const PRIORITY: u32 = 149
-priv const MIN_HEAP_SIZE: u32 = 150
-priv const MIN_BIN_VHEAP_SIZE: u32 = 151
-priv const MAX_HEAP_SIZE: u32 = 152
-priv const FULLSWEEP_AFTER: u32 = 153
-priv const MESSAGE_QUEUE_DATA: u32 = 154
-priv const TRAP_EXIT: u32 = 155
-priv const ERROR_HANDLER: u32 = 156
-priv const SAVE_CALLS: u32 = 157
-priv const SENSITIVE: u32 = 158
-priv const ASYNC_DIST: u32 = 159
-priv const ON_HEAP: u32 = 160
-priv const OFF_HEAP: u32 = 161
-priv const SIZE: u32 = 162
-priv const INCLUDE_SHARED_BINARIES: u32 = 163
-priv const ERROR_LOGGER: u32 = 164
-priv const TIMEOUT: u32 = 165
-priv const ASYNC: u32 = 166
-priv const CANCEL_TIMER: u32 = 167
-priv const NOCONNECT: u32 = 168
-priv const NOSUSPEND: u32 = 169
-priv const TIME_OFFSET: u32 = 170
-priv const CLOCK_SERVICE: u32 = 171
-priv const IO_REQUEST: u32 = 172
-priv const IO_REPLY: u32 = 173
-priv const PUT_CHARS: u32 = 174
-priv const REQUESTS: u32 = 175
-priv const GETOPTS: u32 = 176
-priv const SETOPTS: u32 = 177
-priv const ENOTSUP: u32 = 178
-priv const REQUEST: u32 = 179
-priv const CONSOLE: u32 = 180
-priv const ECHO: u32 = 181
-priv const SET_TYPE: u32 = 182
-priv const BAG: u32 = 183
-priv const DUPLICATE_BAG: u32 = 184
-priv const ORDERED_SET: u32 = 185
-priv const PUBLIC: u32 = 186
-priv const PROTECTED: u32 = 187
-priv const PRIVATE: u32 = 188
-priv const NAMED_TABLE: u32 = 189
-priv const KEYPOS: u32 = 190
-priv const HEIR: u32 = 191
-priv const BADFILE: u32 = 192
-priv const NOFILE: u32 = 193
-priv const NOT_LOADED: u32 = 194
-priv const RUNNING: u32 = 195
-priv const WAITING: u32 = 196
-priv const RUNNABLE: u32 = 197
-priv const ABS: u32 = 198
-priv const READ_TIMER: u32 = 199
-priv const GARBAGE_COLLECT: u32 = 200
-priv const DICTIONARY: u32 = 201
-priv const POSITIVE: u32 = 202
-priv const MONOTONIC: u32 = 203
-priv const ON_LOAD_FAILURE: u32 = 204
-priv const SUSPENDED: u32 = 205
-priv const ASYNCHRONOUS: u32 = 206
-priv const UNLESS_SUSPENDING: u32 = 207
-priv const SPAWN_REPLY: u32 = 208
-priv const REPLY_TAG: u32 = 209
-priv const SYSTEM: u32 = 210
-/// `'$_'`, `'$$'`, `'_'` and `'$end_of_table'`.
-priv const WHOLE_ROW: u32 = 211
+priv const UNDEFINED: u32 = 14
+priv const OK: u32 = 506
+priv const ERROR: u32 = 12
+priv const EXIT: u32 = 13
+priv const THROW: u32 = 11
+priv const BADARG: u32 = 78
+priv const BADARITH: u32 = 79
+priv const BADMATCH: u32 = 86
+priv const FUNCTION_CLAUSE: u32 = 288
+priv const CASE_CLAUSE: u32 = 134
+priv const IF_CLAUSE: u32 = 339
+priv const TRY_CLAUSE: u32 = 720
+priv const BADFUN: u32 = 83
+priv const BADARITY: u32 = 80
+priv const UNDEF: u32 = 725
+priv const BADMAP: u32 = 85
+priv const BADKEY: u32 = 84
+priv const BADRECORD: u32 = 87
+priv const NOPROC: u32 = 478
+priv const NOCONNECTION: u32 = 471
+priv const SYSTEM_LIMIT: u32 = 690
+priv const NORMAL: u32 = 8
+priv const KILL: u32 = 370
+priv const KILLED: u32 = 371
+priv const NOCATCH: u32 = 15
+priv const TIMEOUT_VALUE: u32 = 701
+priv const INFINITY: u32 = 6
+priv const EXIT_SIGNAL: u32 = 23
+priv const DOWN: u32 = 21
+priv const START: u32 = 676
+priv const MODULE: u32 = 437
+priv const NAME: u32 = 450
+priv const ARITY: u32 = 58
+priv const TYPE: u32 = 721
+priv const ENV: u32 = 231
+priv const LOCAL: u32 = 395
+priv const EXTERNAL: u32 = 269
+priv const NEW_INDEX: u32 = 462
+priv const INDEX: u32 = 347
+priv const NEW_UNIQ: u32 = 465
+priv const UNIQ: u32 = 737
+priv const PID: u32 = 540
+priv const FILE: u32 = 1034
+priv const LINE: u32 = 382
+priv const ERLANG: u32 = 243
+priv const APPLY: u32 = 55
+priv const HALT: u32 = 783
+priv const FAULT: u32 = 1258
+priv const BIG: u32 = 94
+priv const LITTLE: u32 = 391
+priv const SIGNED: u32 = 646
+priv const UNSIGNED: u32 = 1259
+priv const LATIN1: u32 = 377
+priv const UNICODE: u32 = 727
+priv const UTF8: u32 = 732
+priv const UTF16: u32 = 733
+priv const UTF32: u32 = 734
+priv const SECOND: u32 = 625
+priv const MILLISECOND: u32 = 429
+priv const MICROSECOND: u32 = 426
+priv const NANOSECOND: u32 = 449
+priv const NATIVE: u32 = 453
+priv const MACHINE: u32 = 402
+priv const VERSION: u32 = 747
+priv const OTP_RELEASE: u32 = 1260
+priv const SCHEDULERS: u32 = 1261
+priv const SCHEDULERS_ONLINE: u32 = 621
+priv const WORDSIZE: u32 = 754
+priv const SYSTEM_ARCHITECTURE: u32 = 692
+priv const EMU_FLAVOR: u32 = 224
+priv const EMU_TYPE: u32 = 225
+priv const PROCESS_COUNT: u32 = 558
+priv const ATOM_COUNT: u32 = 1262
+priv const SMP_SUPPORT: u32 = 1263
+priv const THREADS: u32 = 699
+priv const PROCESS_LIMIT: u32 = 561
+priv const DECIMALS: u32 = 184
+priv const SCIENTIFIC: u32 = 623
+priv const COMPACT: u32 = 153
+priv const SHORT: u32 = 643
+priv const SAFE: u32 = 614
+priv const USED: u32 = 731
+priv const COMPRESSED: u32 = 157
+priv const MINOR_VERSION: u32 = 434
+priv const DETERMINISTIC: u32 = 189
+priv const EXPORTS: u32 = 267
+priv const ATTRIBUTES: u32 = 65
+priv const COMPILE: u32 = 155
+priv const MD5: u32 = 414
+priv const NATIVE_ADDRESSES: u32 = 454
+priv const SCOPE: u32 = 624
+priv const PARTS: u32 = 1264
+priv const NOMATCH: u32 = 468
+priv const INCOMPLETE: u32 = 345
+priv const ALL: u32 = 35
+priv const POSITION: u32 = 547
+priv const DYNAMIC: u32 = 1265
+priv const ERROR_INFO: u32 = 246
+priv const CAUSE: u32 = 138
+priv const NONE: u32 = 20
+priv const LOW: u32 = 400
+priv const HIGH: u32 = 327
+priv const MAX: u32 = 410
+priv const GENERAL: u32 = 1266
+priv const REFERENCE: u32 = 1267
+priv const NIF: u32 = 1268
+priv const OS_TYPE: u32 = 518
+priv const UNIX: u32 = 1151
+priv const DARWIN: u32 = 1152
+priv const LINUX: u32 = 1269
+priv const EXACT_REDUCTIONS: u32 = 256
+priv const REDUCTIONS: u32 = 584
+priv const HEAP_SIZE: u32 = 320
+priv const TOTAL_HEAP_SIZE: u32 = 707
+priv const STACK_SIZE: u32 = 675
+priv const MESSAGE_QUEUE_LEN: u32 = 420
+priv const LINKS: u32 = 388
+priv const MONITORS: u32 = 442
+priv const REGISTERED_NAME: u32 = 587
+priv const CURRENT_FUNCTION: u32 = 177
+priv const INVALID_OFFSET: u32 = 1270
+priv const BAD_OFFSET: u32 = 1271
+priv const PERSISTENT_TERM: u32 = 1090
+priv const ATOM: u32 = 63
+priv const BINARY: u32 = 97
+priv const INTEGER: u32 = 356
+priv const FLOAT: u32 = 778
+priv const BOOLEAN: u32 = 1272
+priv const COPY: u32 = 168
+priv const ERL_ERTS_ERRORS: u32 = 238
+priv const ERL_STDLIB_ERRORS: u32 = 241
+priv const ERL_KERNEL_ERRORS: u32 = 240
+priv const BADOPT: u32 = 89
+priv const PROCESS: u32 = 555
+priv const PORT_TYPE: u32 = 541
+priv const NONODE: u32 = 3
+priv const NET_KERNEL: u32 = 458
+priv const FLUSH: u32 = 276
+priv const INFO: u32 = 348
+priv const TAG: u32 = 695
+priv const ALIAS: u32 = 33
+priv const EXPLICIT_UNALIAS: u32 = 724
+priv const REPLY: u32 = 590
+priv const DEMONITOR: u32 = 188
+priv const REPLY_DEMONITOR: u32 = 591
+priv const LINK: u32 = 789
+priv const MONITOR: u32 = 440
+priv const PRIORITY: u32 = 551
+priv const MIN_HEAP_SIZE: u32 = 431
+priv const MIN_BIN_VHEAP_SIZE: u32 = 432
+priv const MAX_HEAP_SIZE: u32 = 412
+priv const FULLSWEEP_AFTER: u32 = 284
+priv const MESSAGE_QUEUE_DATA: u32 = 419
+priv const TRAP_EXIT: u32 = 717
+priv const ERROR_HANDLER: u32 = 245
+priv const SAVE_CALLS: u32 = 615
+priv const SENSITIVE: u32 = 629
+priv const ASYNC_DIST: u32 = 61
+priv const ON_HEAP: u32 = 509
+priv const OFF_HEAP: u32 = 504
+priv const SIZE: u32 = 663
+priv const INCLUDE_SHARED_BINARIES: u32 = 344
+priv const ERROR_LOGGER: u32 = 247
+priv const TIMEOUT: u32 = 7
+priv const ASYNC: u32 = 60
+priv const CANCEL_TIMER: u32 = 902
+priv const NOCONNECT: u32 = 470
+priv const NOSUSPEND: u32 = 480
+priv const TIME_OFFSET: u32 = 700
+priv const CLOCK_SERVICE: u32 = 147
+priv const IO_REQUEST: u32 = 1273
+priv const IO_REPLY: u32 = 1274
+priv const PUT_CHARS: u32 = 1275
+priv const REQUESTS: u32 = 1276
+priv const GETOPTS: u32 = 1277
+priv const SETOPTS: u32 = 1013
+priv const ENOTSUP: u32 = 1278
+priv const REQUEST: u32 = 1279
+priv const CONSOLE: u32 = 1280
+priv const ECHO: u32 = 1281
+priv const SET_TYPE: u32 = 634
+priv const BAG: u32 = 92
+priv const DUPLICATE_BAG: u32 = 219
+priv const ORDERED_SET: u32 = 515
+priv const PUBLIC: u32 = 569
+priv const PROTECTED: u32 = 566
+priv const PRIVATE: u32 = 553
+priv const NAMED_TABLE: u32 = 451
+priv const KEYPOS: u32 = 369
+priv const HEIR: u32 = 324
+priv const BADFILE: u32 = 82
+priv const NOFILE: u32 = 1282
+priv const NOT_LOADED: u32 = 489
+priv const RUNNING: u32 = 610
+priv const WAITING: u32 = 750
+priv const RUNNABLE: u32 = 607
+priv const ABS: u32 = 762
+priv const READ_TIMER: u32 = 903
+priv const GARBAGE_COLLECT: u32 = 289
+priv const DICTIONARY: u32 = 190
+priv const POSITIVE: u32 = 546
+priv const MONOTONIC: u32 = 443
+priv const ON_LOAD_FAILURE: u32 = 1283
+priv const SUSPENDED: u32 = 686
+priv const ASYNCHRONOUS: u32 = 62
+priv const UNLESS_SUSPENDING: u32 = 739
+priv const SPAWN_REPLY: u32 = 669
+priv const REPLY_TAG: u32 = 592
+priv const SYSTEM: u32 = 688
+priv const WHOLE_ROW: u32 = 213
 priv const ALL_VARIABLES: u32 = 212
-priv const ANY: u32 = 213
-priv const END_OF_TABLE: u32 = 214
-priv const TRACE: u32 = 215
-priv const MATCH: u32 = 216
-priv const RE_PATTERN: u32 = 217
-priv const BADSIG: u32 = 218
-priv const SECONDS: u32 = 219
-priv const MILLI_SECONDS: u32 = 220
-priv const MICRO_SECONDS: u32 = 221
-priv const NANO_SECONDS: u32 = 222
-priv const PERF_COUNTER: u32 = 223
+priv const ANY: u32 = 2
+priv const END_OF_TABLE: u32 = 4
+priv const TRACE: u32 = 711
+priv const MATCH: u32 = 405
+priv const RE_PATTERN: u32 = 575
+priv const BADSIG: u32 = 88
+priv const SECONDS: u32 = 626
+priv const MILLI_SECONDS: u32 = 428
+priv const MICRO_SECONDS: u32 = 425
+priv const NANO_SECONDS: u32 = 448
+priv const PERF_COUNTER: u32 = 963
 
 pub fn Atoms.new() -> Atoms {
     let atoms = Atoms { names: [], index: Map.new(), node: NONODE, creation: 0 }

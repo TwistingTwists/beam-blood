@@ -93,8 +93,24 @@ terms() ->
     S2 = many(3000, S1, fun(S) ->
         {A, S3} = term(3, S), {B, S4} = term(3, S3),
         show(order, [S], fun() -> {A < B, A == B, A =:= B, A =:= binary_to_term(term_to_binary(A)), [erlang:phash2(X) || X <- lists:sort([A, B, a, [A]])]} end), S4 end),
-    many(60, S2, fun(S) -> large_maps(S) end),
+    S3 = many(60, S2, fun(S) -> large_maps(S) end),
+    New = [list_to_atom("made_" ++ [C | "_just_now"]) || C <- "qbxamcdzklvfnt"],
+    many(150, S3, fun(S) -> small_maps(New, S) end),
     ok.
+
+%% The keys of a small map have an order that programs see: atoms in that in which they were made, those that are there from the start first.
+small_maps(New, S) ->
+    Some = New ++ [value, type, ok, error, true, false, name, id, undefined, size, 'DOWN', '', data, 'Host', call, 'GET', message, {made_z_just_now, 1}, {made_a_just_now, 1}, [value], [id], 3, 2.0, 2, <<"b">>, "", self()],
+    Entry = fun(SI) -> {K, S1} = pick(Some, SI), {V, S2} = random(3, S1), {{K, V}, S2} end,
+    {A, S3} = lists:mapfoldl(fun(_, SI) -> Entry(SI) end, S, lists:seq(1, 12)), {B, S4} = lists:mapfoldl(fun(_, SI) -> Entry(SI) end, S3, lists:seq(1, 6)),
+    M = maps:from_list(A), N = maps:from_list(B), {K, _} = hd(B), Own = self(),
+    Plain = fun(L) -> [case E of {Own, V} -> {me, V}; Own -> me; _ -> E end || E <- L] end,
+    show({order, pairs}, [], fun() -> [Plain(maps:to_list(X)) || X <- [M, N, maps:merge(M, N), maps:put(K, 5, M), maps:remove(K, M), maps:without(maps:keys(N), M), maps:from_keys(maps:keys(N), 1), M#{value => 1, id => 2, type => 3}]] end),
+    show({order, keys}, [], fun() -> {Plain(maps:keys(M)), maps:values(M), Plain(tuple_to_list(erts_internal:map_to_tuple_keys(M))), Plain([X || X := _ <- N])} end),
+    Same = maps:map(fun(_, _) -> 1 end, M),
+    show({order, compared}, [], fun() -> {M < N, N < M, M =:= maps:merge(N, M), M == maps:map(fun(_, V) -> float(V) end, M), [M < M#{X := 1} || X <- maps:keys(M)], [Same#{X := 0} < Same#{Y := 0} || X <- maps:keys(M), Y <- maps:keys(M)]} end),
+    show({order, hashed}, [], fun() -> X = maps:remove(self(), M), {erlang:phash2(X), erlang:phash(X, 1 bsl 32), term_to_binary(X), term_to_binary(X, [deterministic]), Plain(maps:to_list(binary_to_term(term_to_binary(M))))} end),
+    S4.
 
 %% Two maps get and lose the same random keys. Each step is compared, and so is how both come out.
 large_maps(S) ->

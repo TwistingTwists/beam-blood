@@ -29,7 +29,7 @@ priv const LITERAL: u64 = 8
 // Kinds whose body is terms. Plain numbers in it are written as small integers, so that a collection
 // needs to know nothing about them.
 priv const KIND_TUPLE: u64 = 0
-/// The keys, a tuple in ascending order, and then the values.
+/// The keys, a tuple in the order of [[key_order]], and then the values.
 priv const KIND_MAP: u64 = 1
 /// Which lambda, and then what it captured.
 priv const KIND_FUN: u64 = 2

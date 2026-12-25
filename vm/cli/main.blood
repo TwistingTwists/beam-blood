@@ -216,9 +216,8 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     vm.nif.introduce(mut rt.engine, version, release)
     rt.engine.boots()
     let directory = "$root/lib/erts-$version/ebin"
-    for e in std.sys.Fs.list(directory)? {
-        if !e.name.ends_with(".beam") { continue }
-        let path = std.path.join(directory, e.name)
+    for name in vm.PRELOADED {
+        let path = std.path.join(directory, "$name.beam")
         let file = std.sys.Fs.read(path)?
         if (try rt.engine.load(file, path)) is .Err(e) {
             std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")

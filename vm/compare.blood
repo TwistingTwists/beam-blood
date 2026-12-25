@@ -282,14 +282,14 @@ priv fn compare_parts(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exa
     }
     let kind = h.kind(a)
     let from: u64 = 0
-    if kind == KIND_MAP { if h.is_tree(a) { return DEEP } } else if kind != KIND_TUPLE {
+    if kind == KIND_MAP { return DEEP }
+    if kind != KIND_TUPLE {
         let order = fun_order(world, atoms, h, a, b, exact)
         if order != DEEP { return order }
         from = 1
     }
-    // The keys of a map with few keys are its first field, and always compared exactly. Then the values.
     for i in from..h.size(a) {
-        let part = compare_part(world, atoms, h, h.field(a, i), h.field(b, i), exact || kind == KIND_MAP && i == 0, left)
+        let part = compare_part(world, atoms, h, h.field(a, i), h.field(b, i), exact, left)
         if part != SAME { return part }
     }
     SAME
@@ -339,10 +339,10 @@ priv fn compare_listed(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, ex
             }
         } else {
             let kind = h.kind(f.a)
-            if kind == KIND_MAP { if h.is_tree(f.a) {
-                compare_trees(world, atoms, h, f.a, f.b, f.exact, depth, mut todo)
+            if kind == KIND_MAP {
+                compare_maps(world, atoms, h, f.a, f.b, f.exact, depth, mut todo)
                 walk = false
-            } } else if kind != KIND_TUPLE && f.at == 0 {
+            } else if kind != KIND_TUPLE && f.at == 0 {
                 let order = fun_order(world, atoms, h, f.a, f.b, f.exact)
                 if order != DEEP {
                     if order != SAME { return as_order(order) }
@@ -356,12 +356,11 @@ priv fn compare_listed(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, ex
                 while i < n {
                     let s = h.field(f.a, i)
                     let t = h.field(f.b, i)
-                    let strict = f.exact || kind == KIND_MAP && i == 0
-                    let order = compare_quick(world, atoms, h, s, t, strict)
+                    let order = compare_quick(world, atoms, h, s, t, f.exact)
                     i += 1
                     if order == DEEP {
                         if i < n { todo.push(Frame { a: f.a, b: f.b, exact: f.exact, at: i }) }
-                        inner = Frame { a: s, b: t, exact: strict, at: 0 }
+                        inner = Frame { a: s, b: t, exact: f.exact, at: 0 }
                         into = true
                         break
                     }
@@ -378,11 +377,11 @@ priv fn compare_listed(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, ex
     }
 }
 
-/// Beyond this the keys of large maps that are in keys of large maps, and so on, are not sorted. They still have an order.
+/// Beyond this the keys of maps that are in keys of maps, and so on, are not sorted. They still have an order.
 priv const NESTED_KEYS: u64 = 40
 
-/// First all keys, from the smallest on, and then the values in the same order.
-priv fn compare_trees(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
+/// First all keys, from the smallest on and always exactly, and then the values in the same order.
+priv fn compare_maps(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
     if h.equal(a, b, true) { return }
     let x = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, a, depth + 1) } else { h.entries(a) }
     let y = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, b, depth + 1) } else { h.entries(b) }
