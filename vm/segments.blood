@@ -33,6 +33,7 @@ priv fn match_bits(world: World, mut core: Core, mut p: Process, context: Term, 
             .Integer { bits, how, to } => {
                 if bits > rest.bits { return false }
                 let t = p.heap.integer_from_bits(Span { bits, ..rest }, how)
+                if p.heap.too_large(t, bits) { return false }
                 set(world, mut core, mut p, to, t)
                 rest = dropped(rest, bits)
             }
@@ -89,7 +90,11 @@ priv fn match_field(world: World, mut core: Core, mut p: Process, context: Term,
     let s = Span { bits: wide, ..rest }
     if f.to != NO_SIZE {
         let t = match f.kind {
-            .Integer => p.heap.integer_from_bits(s, f.how)
+            .Integer => {
+                let x = p.heap.integer_from_bits(s, f.how)
+                if p.heap.too_large(x, wide) { return false }
+                x
+            }
             .Float => {
                 let .Some(x) = p.heap.float_from_bits(s, f.how.little) else { return false }
                 p.heap.float(x)

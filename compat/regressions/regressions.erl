@@ -4,7 +4,7 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), curves(), keys(), hashes(), iterators(), sizes(), costs(), ok.
+    segments(), characters(), update_element(), angles(), curves(), keys(), hashes(), iterators(), sizes(), costs(), limits(), asked(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
@@ -176,3 +176,39 @@ many(_, 0) -> ok;
 many(F, N) -> F(), many(F, N - 1).
 
 spent() -> element(2, process_info(self(), reductions)).
+
+%% ---- the largest integers
+
+%% How long the answer is, and what is left of it: nobody wants to see it.
+limits() ->
+    Most = 1 bsl 22 - 64,
+    X = hidden(1 bsl (Most - 1)), Y = hidden(1 bsl (Most div 2)), All = hidden(X bor (X - 1)),
+    Short = fun(Do) -> fun() -> case Do() of I when is_integer(I) -> {byte_size(binary:encode_unsigned(abs(I))), I < 0, I rem 1000003}; Other -> Other end end end,
+    %% Not `band` and `bxor` of negative ones: at the limit OTP answers some of these with [].
+    [say(limits, Name, Short(Do)) || {Name, Do} <- [
+        {shift, fun() -> hidden(1) bsl (Most - 1) end}, {shift_one_more, fun() -> hidden(1) bsl Most end}, {shift_far, fun() -> hidden(1) bsl (1 bsl 40) end}, {shift_down, fun() -> X bsr (Most - 1) end},
+        {plus, fun() -> All + 1 end}, {plus_none, fun() -> All + 0 end}, {minus, fun() -> -All - 1 end}, {twice, fun() -> X * 2 end}, {minus_twice, fun() -> X * -2 end}, {square, fun() -> Y * Y end}, {less, fun() -> Y * (Y bsr 1) end},
+        {bnot_all, fun() -> bnot All end}, {all_or, fun() -> All bor 1 end}]],
+    [say(limits, {segment, Bits}, fun() -> matched(Bits, hidden(<<255, 0:(1 bsl 23)>>)) end) || Bits <- [Most - 1, Most, Most + 1, Most + 64, 1 bsl 23]],
+    [say(limits, {zeros, Bits}, fun() -> matched(Bits, hidden(<<0:(1 bsl 23), 7>>)) end) || Bits <- [Most, Most + 64, 1 bsl 23]],
+    [say(limits, {external, N}, fun() -> case binary_to_term(<<131, 111, N:32, 0, 255:(N * 8)/little>>) of I -> I end end) || N <- [100, Most div 8, Most div 8 + 1, Most div 8 + 8]],
+    say(limits, max_integer, fun() -> try erlang:system_info(max_integer) of I -> {I =:= All, I + 0 =:= I} catch _:_ -> none end end).
+
+matched(Bits, B) -> case B of <<X:Bits, _/bits>> -> {X rem 1000003, X =:= 0}; _ -> no end.
+
+%% ---- what programs such as Elixir ask of the system when they begin
+
+asked() ->
+    [say(asked, What, fun() -> erlang:system_info(What) end) || What <- [endian, smp_support, threads, port_tasks, kernel_poll, eager_check_io, cpu_quota, debug_compiled,
+        ets_always_compress, lock_checking, lock_counting, io_thread, break_ignored, decentralized_counter_groups_map, multi_scheduling_blockers, unknown_to_all]],
+    %% These say how many there are, which each system may decide.
+    [say(asked, What, fun() -> is_integer(erlang:system_info(What)) end) || What <- [schedulers_active, schedulers_total, run_queues]],
+    say(asked, schedulers_state, fun() -> {A, B, C} = erlang:system_info(schedulers_state), A >= B andalso B >= C end),
+    [say(asked, What, fun() -> [{Kind, is_integer(A), is_integer(B)} || {Kind, A, B} <- erlang:system_info(What)] end) || What <- [scheduling_statistics, total_scheduling_statistics]],
+    [say(asked, {module, What}, fun() -> erlang:get_module_info(?MODULE, What) end) || What <- [module, native_addresses, nifs, nothing_like_that]],
+    %% Their order is not laid down.
+    say(asked, {module, exports}, fun() -> lists:sort(erlang:get_module_info(?MODULE, exports)) end),
+    [say(asked, {function, What}, fun() -> erlang:fun_info(fun lists:seq/2, What) end) || What <- [module, name, arity, env, type, refc, index, uniq, new_uniq, new_index, pid, nothing_like_that]],
+    {P, M} = spawn_monitor(fun() -> ok end), receive {'DOWN', M, _, _, _} -> ok end,
+    [say(asked, {is_system_process, Name}, fun() -> erts_internal:is_system_process(X) end) || {Name, X} <- [{ended, P}, {self, self()}, {atom, init}, {number, 1}]],
+    [say(asked, {is_process_executing_dirty, Name}, fun() -> erts_internal:is_process_executing_dirty(X) end) || {Name, X} <- [{ended, P}, {atom, init}]].

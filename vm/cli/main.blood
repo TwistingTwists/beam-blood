@@ -240,7 +240,7 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     match end? {
         .Halted(status) => status
         .Over(e) => {
-            std.sys.Stdio.eprintln("vm.cli: the first process has ended: ${(try std.text.from_utf8_slice(e.text)).ok() ?? "?"}")
+            std.sys.Stdio.eprintln("vm.cli: the first process has ended (${e.what}): ${(try std.text.from_utf8_slice(e.text)).ok() ?? "?"}")
             1
         }
         .Stuck => 1

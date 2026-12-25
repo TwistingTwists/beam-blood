@@ -73,6 +73,10 @@ priv fn arithmetic(mut h: Heap, op: Arithmetic, a: Term, b: Term) -> Result<Term
 
 priv fn whole(mut h: Heap, b: Big) -> Result<Term, Trouble> { if b.words.len() > MAX_BIG_WORDS { .Err(.SystemLimit) } else { .Ok(h.big(b)) } }
 
+/// A segment of a binary can be longer than an integer may be. It matches if what it says is not.
+@inline
+fn Heap.too_large(h: Heap, t: Term, bits: u64) -> bool { bits > MAX_BIG_WORDS * 64 && h.is_big(t) && h.size(t) > MAX_BIG_WORDS }
+
 /// Erlang has no infinities: a result out of range is an error.
 priv fn finite(mut h: Heap, x: f64) -> Result<Term, Trouble> { if x.is_finite() { .Ok(h.float(x)) } else { .Err(.Badarith) } }
 
@@ -129,7 +133,7 @@ priv fn bitwise(mut h: Heap, a: Term, b: Term, op: Bitwise) -> Result<Term, Trou
         return .Ok(small(match op { .And => x & y, .Or => x | y, .Xor => x ^ y }))
     }
     if !h.is_integer(a) || !h.is_integer(b) { return .Err(.Badarith) }
-    .Ok(h.big(h.big_value(a).bitwise(h.big_value(b), op)))
+    whole(mut h, h.big_value(a).bitwise(h.big_value(b), op))
 }
 
 /// `a bsl by`; a negative distance shifts right.

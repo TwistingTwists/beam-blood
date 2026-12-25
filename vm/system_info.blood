@@ -69,7 +69,13 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
     let full_sweep = core.flag(core.atoms.intern("fullsweep_after"), FULL_SWEEP)
     let max_heap = core.flag(core.atoms.intern("max_heap_size"), 0)
     .Some(match name {
-        "schedulers" | "schedulers_online" | "scheduler_id" => count(1)
+        "schedulers" | "schedulers_online" | "schedulers_active" | "schedulers_total" | "scheduler_id" | "run_queues" => count(1)
+        "schedulers_state" => p.heap.tuple([count(1), count(1), count(1)])
+        "scheduling_statistics" | "total_scheduling_statistics" => {
+            let all: Vec<Term> = []
+            for kind in ["process_max", "process_high", "process_normal", "process_low", "port"] { all.push(p.heap.tuple([atom(core.atoms.intern(kind)), count(0), count(0)])) }
+            p.heap.list(all, NIL)
+        }
         // All that takes long is done by the one scheduler.
         "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" | "dirty_io_schedulers" => count(0)
         // For drivers.
@@ -77,6 +83,8 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "logical_processors" | "logical_processors_available" | "logical_processors_online" => count(core.machine.processors)
         "update_cpu_info" => atom(core.atoms.intern("unchanged"))
         "wordsize" => count(8)
+        "endian" => atom(core.atoms.intern("little"))
+        "max_integer" => p.heap.big(largest())
         "avm_floatsize" if world.machine == "ATOM" => count(8)
         "os_type" => {
             // Nobody has tried this anywhere else.
@@ -86,8 +94,10 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "os_version" => p.heap.tuple([count(core.machine.version[0]), count(core.machine.version[1]), count(core.machine.version[2])])
         "emu_flavor" => atom(core.atoms.intern("emu"))
         "emu_type" | "build_type" => atom(core.atoms.intern("opt"))
-        "smp_support" | "threads" | "kernel_poll" | "eager_check_io" | "constant_pool_support" => truth(true)
-        "debug_compiled" | "port_parallelism" | "async_dist" | "dynamic_trace_probes" | "ets_realloc_moves" => truth(false)
+        "smp_support" | "threads" | "kernel_poll" | "eager_check_io" | "constant_pool_support" | "port_tasks" => truth(true)
+        "debug_compiled" | "port_parallelism" | "async_dist" | "dynamic_trace_probes" | "ets_realloc_moves" | "ets_always_compress" | "lock_checking" | "lock_counting" | "io_thread"
+        | "beam_jump_table" | "break_ignored" => truth(false)
+        "cpu_quota" => atom(core.atoms.intern("unknown"))
         "process_count" => count(core.processes)
         "process_limit" => count(PROCESSES_MOST)
         "port_count" => count(core.doors.len())
@@ -108,7 +118,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list([clock, time], NIL)
         }
         "multi_scheduling" => atom(core.atoms.intern("disabled"))
-        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "allocated_areas" | "alloc_util_allocators" | "compile_info" => NIL
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "decentralized_counter_groups_map" | "allocated_areas" | "alloc_util_allocators" | "compile_info" => NIL
         "allocator" => p.heap.tuple([atom(UNDEFINED), NIL, NIL, NIL])
         "taints" => {
             let all: Vec<Term> = []

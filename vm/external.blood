@@ -233,6 +233,7 @@ priv fn decode_atom_term(world: World, mut core: Core, mut r: std.bytes.Reader, 
 
 /// A sign and `n` bytes, the least significant first.
 priv fn decode_big(mut h: Heap, mut r: std.bytes.Reader, n: u64) -> Option<u64> {
+    if n > MAX_BIG_WORDS * 8 { return .None }
     let negative = r.u8()? != 0
     let digits = r.take(n)?
     let words: Vec<u64> = std.Vec.filled((n + 7) / 8, 0)

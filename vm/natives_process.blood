@@ -627,7 +627,8 @@ priv fn act_tell_alive(world: World, mut core: Core, mut p: Process, mut cx: act
 }
 priv fn act_is_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_PID) { return .None }
-    .Some(truth(flag_of(world, mut core, mut p, mut cx, p.heap.as_address(a.a)?, SYSTEM, .None)?.as_count()? == 1))
+    // One that has ended is none: `init` asks this of everyone while it kills them.
+    .Some(truth(flag_of(world, mut core, mut p, mut cx, p.heap.as_address(a.a)?, SYSTEM, .None)?.as_count() == .Some(1)))
 }
 /// Answers `badarg` instead of failing with it. The number of calls to remember is all that one process can set in another.
 priv fn act_flag_of(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {

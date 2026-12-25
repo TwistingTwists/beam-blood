@@ -173,7 +173,8 @@ priv fn module_item(world: World, mut core: Core, mut p: Process, module: u32, i
         COMPILE => .Some(world.modules[at].compile)
         MD5 => .Some(p.heap.binary(world.modules[at].md5))
         NATIVE => .Some(truth(false))
-        _ => .None
+        NATIVE_ADDRESSES => .Some(NIL)
+        _ => if core.atoms.name(what) == "nifs" { .Some(NIL) } else { .None }
     }
 }
 priv fn native_module_info_item(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { module_item(world, mut core, mut p, a.a.as_atom()?, a.b) }

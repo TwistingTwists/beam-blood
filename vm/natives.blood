@@ -589,7 +589,7 @@ priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Ar
             TYPE => atom(EXTERNAL)
             ENV => NIL
             PID | INDEX | NEW_INDEX | UNIQ | NEW_UNIQ => atom(UNDEFINED)
-            _ => return .None
+            _ => if core.atoms.name(what.as_atom()?) == "refc" { atom(UNDEFINED) } else { return .None }
         }
     } else {
         let l = identity(world, p.heap, f)

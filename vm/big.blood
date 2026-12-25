@@ -11,13 +11,19 @@ pub struct Big {
     priv words: Vec<u64>,
 }
 
-/// The largest integer, in words: 4 Mbit, as in OTP 28.
-priv const MAX_BIG_WORDS: u64 = 65_536
+/// The largest integer, in words: one word less than 4 Mbit, as in OTP 28.
+priv const MAX_BIG_WORDS: u64 = 65_535
 
 fn Big.of(negative: bool, move words: Vec<u64>) -> Big {
     let w = words
     while w.len() > 0 && w[w.len() - 1] == 0 { w.truncate(w.len() - 1) }
     Big { negative: negative && w.len() > 0, words: move w }
+}
+/// All ones.
+fn largest() -> Big {
+    let words: Vec<u64> = []
+    for _ in 0..MAX_BIG_WORDS { words.push(std.u64.MAX) }
+    Big.of(false, move words)
 }
 fn Big.from_u64(n: u64) -> Big { Big.of(false, [n]) }
 fn Big.from_i64(n: i64) -> Big { Big.of(n < 0, [n.unsigned_abs()]) }

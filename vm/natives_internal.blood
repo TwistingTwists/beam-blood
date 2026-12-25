@@ -10,7 +10,7 @@ priv fn install_internal(mut vm: Vm) {
     vm.native(i, "map_hashmap_children", 1, internal_map_hashmap_children)
     vm.native(i, "perf_counter_unit", 0, native_time_unit)
     vm.native(i, "no_aux_work_threads", 0, internal_one)
-    vm.native(i, "is_process_executing_dirty", 1, internal_never)
+    vm.native(i, "is_process_executing_dirty", 1, internal_never_a_process)
     vm.native(i, "check_dirty_process_code", 2, internal_never)
     vm.native(i, "gather_alloc_histograms", 1, internal_never)
     vm.native(i, "gather_carrier_info", 1, internal_never)
@@ -46,6 +46,7 @@ priv fn install_internal(mut vm: Vm) {
 }
 
 priv fn internal_never(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
+priv fn internal_never_a_process(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) { .Some(truth(false)) } else { .None } }
 priv fn internal_never_at_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
 priv fn internal_one(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(1)) }
 priv fn native_no_coverage(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .None }
