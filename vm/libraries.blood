@@ -39,8 +39,8 @@ pub shareable service Gate {
     /// How many files are in a state that cannot be, are waited for, belong to drivers and to libraries, and have something to read or
     /// write that nobody has dealt with yet; then the bytes that takes, and how many files there can be.
     fn files(mut to: [u64])
-    /// `atan2` of the C library.
-    fn angle(y: f64, x: f64) -> f64
+    /// A function of the C library, by the number of its [[Curve]].
+    fn curve(f: u32, x: f64, y: f64) -> f64
 }
 
 /// Not a function of a library: [[run]] wants to know what time it is, and goes on in the same turn.
@@ -78,8 +78,8 @@ priv enum Outside {
     Clock { how: Looks },
     /// Count the files that ports and libraries wait for, for `check_io` or for OTP's own tests.
     Files { for_tests: bool },
-    /// Ask the C library for `math:atan2/2`.
-    Angle { y: f64, x: f64 },
+    /// Ask the C library for a function of `math`.
+    Curve { f: u32, x: f64, y: f64 },
 }
 
 /// A library that a module has loaded.
@@ -687,8 +687,8 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
                 p.keep(0, t)
                 take_saved(mut vm.core, mut p)
             }
-            .Angle { y, x } => {
-                let t = p.heap.float(Gate.angle(y, x))
+            .Curve { f, x, y } => {
+                let t = p.heap.float(Gate.curve(f, x, y))
                 p.keep(0, t)
                 take_saved(mut vm.core, mut p)
             }

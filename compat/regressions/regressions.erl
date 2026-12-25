@@ -4,7 +4,7 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), keys(), hashes(), iterators(), sizes(), costs(), ok.
+    segments(), characters(), update_element(), angles(), curves(), keys(), hashes(), iterators(), sizes(), costs(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
@@ -83,6 +83,16 @@ angles() ->
     Pairs = [{Y, X} || Y <- lists:seq(1, 31), X <- lists:seq(-31, 31)] ++ [{Y, X} || Y <- Numbers, X <- Numbers]
         ++ [{math:sqrt(N) - 20, math:sqrt(N * 7) / 3 - 10} || N <- lists:seq(1, 1000)],
     [say(angle, {bits(Y), bits(X)}, fun() -> bits(math:atan2(Y, X)) end) || {Y, X} <- Pairs].
+
+%% ---- the rest of math, to the last bit as well, and what is no number or too large for one
+
+curves() ->
+    Numbers = [0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 2.0, 1.0e-300, 5.0e-324, 1.0e17, 1.0e300, -1.7976931348623157e308, 709.0, 710.0, -745.2, 7, -31, 1 bsl 70, 1 bsl 1100, -(1 bsl 1100), a]
+        ++ [math:sqrt(N) / 7 - 3 || N <- lists:seq(1, 1500, 3)] ++ [N / 1024 || N <- lists:seq(-1024, 1024, 32)],
+    [say(curve, {F, bits(X)}, fun() -> bits(math:F(X)) end)
+     || F <- [sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, exp, log, log2, log10, erf, erfc, sqrt, ceil, floor], X <- Numbers],
+    [say(curve, {F, bits(X), bits(Y)}, fun() -> bits(math:F(X, Y)) end)
+     || F <- [atan2, pow, fmod], X <- lists:sublist(Numbers, 40), Y <- lists:sublist(Numbers, 40)].
 
 bits(X) when is_float(X) -> <<X/float>>;
 bits(X) -> X.

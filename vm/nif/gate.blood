@@ -20,7 +20,7 @@ pub shareable extern service Library {
     fn rest(ns: i64, file: i32) -> u32 = "vm_nif_rest"
     fn about(@ptr erts: [u8], @ptr otp: [u8], minor: i32) = "vm_nif_about"
     fn files(mut to: [u64]) = "vm_nif_files"
-    fn angle(y: f64, x: f64) -> f64 = "vm_nif_angle"
+    fn curve(f: u32, x: f64, y: f64) -> f64 = "vm_nif_curve"
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
 }
 
@@ -41,7 +41,7 @@ pub layer Open: vm.Gate needs { Library } {
     fn last_words(library: u64) -> u64 { Library.last_words(library) }
     fn clock(mut to: [i64], n: u32) { Library.clock(mut to, n) }
     fn files(mut to: [u64]) { Library.files(mut to) }
-    fn angle(y: f64, x: f64) -> f64 { Library.angle(y, x) }
+    fn curve(f: u32, x: f64, y: f64) -> f64 { Library.curve(f, x, y) }
 }
 
 /// Tells libraries which runtime system it is, and the engine which drivers are already there.

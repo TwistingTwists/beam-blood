@@ -1,0 +1,161 @@
+/// The module `math`.
+///
+/// What the last bit of a sine is depends on the C library, for OTP as well, and its own rounding is not always the nearest. So only that
+/// library gives the same bits, and the host asks it. Without a host the functions here answer, which are right but for the last bits.
+/// Roots, remainders and whole numbers have one right answer and need nobody.
+namespace vm
+
+/// The functions the C library has. `vm_nif_curve` in `nif/threads.c` has them in the same order.
+@derive(Copy, Eq)
+priv enum Curve { Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Exp, Log, Log2, Log10, Erf, Erfc, Atan2, Pow }
+
+priv fn number_of(f: Curve) -> u32 {
+    match f {
+        .Sin => 0, .Cos => 1, .Tan => 2, .Asin => 3, .Acos => 4, .Atan => 5, .Sinh => 6, .Cosh => 7, .Tanh => 8, .Asinh => 9, .Acosh => 10
+        .Atanh => 11, .Exp => 12, .Log => 13, .Log2 => 14, .Log10 => 15, .Erf => 16, .Erfc => 17, .Atan2 => 18, .Pow => 19
+    }
+}
+
+priv fn install_maths(mut vm: Vm) {
+    let m = "math"
+    vm.native(m, "sqrt", 1, math_sqrt)
+    vm.native(m, "ceil", 1, math_ceil)
+    vm.native(m, "floor", 1, math_floor)
+    vm.native(m, "fmod", 2, math_fmod)
+    vm.act(m, "sin", 1, math_sin)
+    vm.act(m, "cos", 1, math_cos)
+    vm.act(m, "tan", 1, math_tan)
+    vm.act(m, "asin", 1, math_asin)
+    vm.act(m, "acos", 1, math_acos)
+    vm.act(m, "atan", 1, math_atan)
+    vm.act(m, "sinh", 1, math_sinh)
+    vm.act(m, "cosh", 1, math_cosh)
+    vm.act(m, "tanh", 1, math_tanh)
+    vm.act(m, "asinh", 1, math_asinh)
+    vm.act(m, "acosh", 1, math_acosh)
+    vm.act(m, "atanh", 1, math_atanh)
+    vm.act(m, "exp", 1, math_exp)
+    vm.act(m, "log", 1, math_log)
+    vm.act(m, "log2", 1, math_log2)
+    vm.act(m, "log10", 1, math_log10)
+    vm.act(m, "erf", 1, math_erf)
+    vm.act(m, "erfc", 1, math_erfc)
+    vm.act(m, "atan2", 2, math_atan2)
+    vm.act(m, "pow", 2, math_pow)
+}
+
+/// An argument as a double. An integer that is too large for one is another error than something that is no number.
+priv fn operand(mut core: Core, h: Heap, t: Term) -> Option<f64> {
+    let x = h.as_float(t)
+    if x.is_none() && h.is_big(t) { let _ = core.fail(atom(BADARITH)) }
+    x
+}
+
+/// A result: these functions know neither infinities nor "not a number".
+priv fn real(mut core: Core, mut p: Process, x: f64) -> Option<Term> { if x.is_finite() { .Some(p.heap.float(x)) } else { core.fail(atom(BADARITH)) } }
+
+priv fn math_sqrt(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, operand(mut core, p.heap, a.a)?.sqrt()) }
+priv fn math_ceil(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, operand(mut core, p.heap, a.a)?.ceil()) }
+priv fn math_floor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, operand(mut core, p.heap, a.a)?.floor()) }
+priv fn math_fmod(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let x = operand(mut core, p.heap, a.a)?
+    let y = operand(mut core, p.heap, a.b)?
+    real(mut core, mut p, x % y)
+}
+
+/// Asks the host for `f`, and takes its answer when the call comes again.
+priv fn curve(world: World, mut core: Core, mut p: Process, a: Args, f: Curve) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return if p.heap.float_value(t).is_finite() { .Some(t) } else { core.fail(atom(BADARITH)) } }
+    let x = operand(mut core, p.heap, a.a)?
+    let y = if f == .Atan2 || f == .Pow { operand(mut core, p.heap, a.b)? } else { 0.0 }
+    if !world.has_gate { return real(mut core, mut p, by_itself(f, x, y)) }
+    core.outside = .Curve { f: number_of(f), x, y }
+    p.pause = true
+    .None
+}
+priv fn math_sin(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Sin) }
+priv fn math_cos(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Cos) }
+priv fn math_tan(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Tan) }
+priv fn math_asin(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Asin) }
+priv fn math_acos(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Acos) }
+priv fn math_atan(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Atan) }
+priv fn math_sinh(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Sinh) }
+priv fn math_cosh(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Cosh) }
+priv fn math_tanh(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Tanh) }
+priv fn math_asinh(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Asinh) }
+priv fn math_acosh(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Acosh) }
+priv fn math_atanh(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Atanh) }
+priv fn math_exp(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Exp) }
+priv fn math_log(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Log) }
+priv fn math_log2(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Log2) }
+priv fn math_log10(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Log10) }
+priv fn math_erf(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Erf) }
+priv fn math_erfc(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Erfc) }
+priv fn math_atan2(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Atan2) }
+priv fn math_pow(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { curve(world, mut core, mut p, a, .Pow) }
+
+// ---- without a host
+
+priv fn by_itself(f: Curve, x: f64, y: f64) -> f64 {
+    match f {
+        .Sin => x.sin(), .Cos => x.cos(), .Tan => x.tan(), .Asin => x.asin(), .Acos => x.acos(), .Atan => x.atan()
+        .Sinh => x.sinh(), .Cosh => x.cosh(), .Tanh => x.tanh(), .Asinh => asinh(x), .Acosh => acosh(x), .Atanh => atanh(x)
+        .Exp => x.exp(), .Log => x.ln(), .Log2 => x.log2(), .Log10 => x.log10(), .Erf => erf(x), .Erfc => erfc(x)
+        .Atan2 => x.atan2(y), .Pow => x.pow(y)
+    }
+}
+
+/// The logarithm of `1 + x` without losing the digits of a small `x` in the sum.
+priv fn ln_1p(x: f64) -> f64 {
+    let u = 1.0 + x
+    if u == 1.0 { x } else { u.ln() * x / (u - 1.0) }
+}
+priv fn asinh(x: f64) -> f64 {
+    let y = x.abs()
+    // The usual formula, arranged for small arguments.
+    let r = if y > 268_435_456.0 { y.ln() + 0.693_147_180_559_945_3 } else { ln_1p(y + y * y / (1.0 + (y * y + 1.0).sqrt())) }
+    if is_below(x) { -r } else { r }
+}
+/// Not a number below 1, as the logarithm of what is below 0.
+priv fn acosh(x: f64) -> f64 {
+    if x < 1.0 { return (-1.0f64).ln() }
+    let t = x - 1.0
+    if x > 268_435_456.0 { x.ln() + 0.693_147_180_559_945_3 } else { ln_1p(t + (2.0 * t + t * t).sqrt()) }
+}
+/// Not a number from 1 on.
+priv fn atanh(x: f64) -> f64 {
+    let y = x.abs()
+    if y >= 1.0 { return (-1.0f64).ln() }
+    let r = 0.5 * ln_1p(2.0 * y / (1.0 - y))
+    if is_below(x) { -r } else { r }
+}
+
+/// A series for small arguments, a continued fraction for the rest.
+priv fn erf(x: f64) -> f64 {
+    let y = x.abs()
+    if y >= 2.0 { return if x < 0.0 { erfc(y) - 1.0 } else { 1.0 - erfc(y) } }
+    let term = y
+    let sum = y
+    let n: u64 = 0
+    while n < 100 {
+        n += 1
+        term = term * 2.0 * y * y / (2 * n + 1).to_f64()
+        let next = sum + term
+        if next == sum { break }
+        sum = next
+    }
+    let r = sum * (-(y * y)).exp() * 1.128_379_167_095_512_6
+    if x < 0.0 { -r } else { r }
+}
+priv fn erfc(x: f64) -> f64 {
+    if x < 2.0 { return 1.0 - erf(x) }
+    if x > 27.3 { return 0.0 }
+    // From the end of the fraction x + (1/2)/(x + 1/(x + (3/2)/(x + …))).
+    let f = x
+    let k: u64 = 120
+    while k > 0 {
+        f = x + k.to_f64() / 2.0 / f
+        k -= 1
+    }
+    (-(x * x)).exp() / f * 0.564_189_583_547_756_3
+}

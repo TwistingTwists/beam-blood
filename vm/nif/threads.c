@@ -314,8 +314,13 @@ void vm_nif_clock(int64_t *to, size_t n, uint32_t many)
     static const clockid_t all[] = {STEADY, CLOCK_REALTIME, CLOCK_PROCESS_CPUTIME_ID};
     for (uint32_t i = 0; i < many && i < n; i++) to[i] = clock_of(all[i]);
 }
-/* What OTP answers for math:atan2/2, to the last bit. */
-double vm_nif_angle(double y, double x) { return atan2(y, x); }
+/* What OTP answers for the functions of math, to the last bit. The order is that of Curve in maths.blood. */
+double vm_nif_curve(uint32_t f, double x, double y)
+{
+    static double (*const all[])(double) = {sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, exp, log, log2, log10, erf, erfc};
+    enum { SO_MANY = sizeof all / sizeof *all };
+    return f < SO_MANY ? all[f](x) : f == SO_MANY ? atan2(x, y) : pow(x, y);
+}
 int64_t steady_now(void) { return clock_of(STEADY); }
 EXPORT ErlNifTime enif_monotonic_time(int unit) { return in_unit(clock_of(STEADY), unit); }
 EXPORT ErlNifTime enif_time_offset(int unit) { return in_unit(clock_of(CLOCK_REALTIME) - clock_of(STEADY), unit); }

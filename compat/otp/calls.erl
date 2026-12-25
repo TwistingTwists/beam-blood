@@ -211,7 +211,7 @@ operator(float, A, B) ->
 
 first(binary, F) when F =/= encode_unsigned -> fun() -> binaries() end;
 first(maps, from_keys) -> fun() -> lists() end;
-first(math, _) -> fun() -> numbers() end;
+first(math, _) -> fun() -> [1 bsl 1100 | numbers()] end;
 first(erlang, F) when F =:= float_to_binary; F =:= float_to_list -> fun() -> floats() end;
 first(erlang, F) when F =:= integer_to_list; F =:= integer_to_binary; F =:= is_integer; F =:= convert_time_unit -> fun() -> numbers() end;
 first(erlang, F) when F =:= binary_part; F =:= binary_to_list; F =:= binary_to_term; F =:= binary_to_integer; F =:= split_binary; F =:= binary_to_atom -> fun() -> binaries() end;
@@ -236,7 +236,7 @@ second(unicode, _) -> fun() -> [latin1, utf8, unicode, utf16, {utf16, little}, u
 second(erlang, is_function) -> fun() -> [0, 1, 2, -1, a, 1 bsl 64] end;
 second(erlang, is_integer) -> fun() -> numbers() end;
 second(erlang, make_tuple) -> fun() -> values() end;
-second(math, _) -> fun() -> numbers() end;
+second(math, _) -> fun() -> [1 bsl 1100 | numbers()] end;
 second(maps, merge) -> fun() -> maps() ++ [a] end;
 second(maps, F) when F =:= find; F =:= get; F =:= is_key; F =:= remove; F =:= take -> fun() -> maps() ++ [a] end;
 second(_, _) -> fun() -> values() end.
@@ -296,7 +296,5 @@ plain(_, X) when is_pid(X); is_reference(X); is_function(X) -> opaque;
 plain(term, X) when is_list(X); is_map(X) -> unordered(X);
 plain(_, X) when is_map(X) -> {map, lists:sort(maps:to_list(X))};
 plain({erlang, system_time}, _) -> time;
-%% The last digits depend on the C library, on OTP as well.
-plain({math, F}, X) when is_float(X), F =/= sqrt, F =/= fmod, F =/= ceil, F =/= floor -> float_to_binary(X, [{scientific, 13}]);
 plain(_, X) when is_float(X) -> {X, <<X/float>>};
 plain(_, X) -> X.

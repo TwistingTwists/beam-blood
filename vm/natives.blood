@@ -29,6 +29,7 @@ priv fn install(mut vm: Vm) {
     install_expressions(mut vm)
     install_counters(mut vm)
     install_internal(mut vm)
+    install_maths(mut vm)
     install_packets(mut vm)
     install_looks(mut vm)
 }
@@ -70,17 +71,6 @@ priv fn install_operators(mut vm: Vm) {
     vm.native(m, "round", 1, native_round)
     vm.native(m, "ceil", 1, native_ceil)
     vm.native(m, "floor", 1, native_floor)
-    for f in ["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "log", "log2", "log10", "sqrt", "ceil", "floor"] {
-        vm.native("math", f, 1, match f {
-            "sin" => math_sin, "cos" => math_cos, "tan" => math_tan, "asin" => math_asin, "acos" => math_acos, "atan" => math_atan
-            "sinh" => math_sinh, "cosh" => math_cosh, "tanh" => math_tanh, "asinh" => math_asinh, "acosh" => math_acosh, "atanh" => math_atanh
-            "exp" => math_exp, "log" => math_log, "log2" => math_log2, "log10" => math_log10, "sqrt" => math_sqrt, "ceil" => math_ceil
-            _ => math_floor
-        })
-    }
-    vm.native("math", "pow", 2, math_pow)
-    vm.act("math", "atan2", 2, act_atan2)
-    vm.native("math", "fmod", 2, math_fmod)
 }
 
 // ---- arithmetic
@@ -135,63 +125,6 @@ priv fn native_trunc(world: World, mut core: Core, mut p: Process, move a: Args)
 priv fn native_round(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Nearest) }
 priv fn native_ceil(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Up) }
 priv fn native_floor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { to_whole(mut p, a.a, .Down) }
-
-/// A result of `math`, whose functions know neither infinities nor "not a number".
-priv fn real(mut core: Core, mut p: Process, x: f64) -> Option<Term> { if x.is_finite() { .Some(p.heap.float(x)) } else { core.fail(atom(BADARITH)) } }
-
-priv fn math_sin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.sin()) }
-priv fn math_cos(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.cos()) }
-priv fn math_tan(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.tan()) }
-priv fn math_asin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.asin()) }
-priv fn math_acos(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.acos()) }
-priv fn math_atan(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.atan()) }
-priv fn math_sinh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.sinh()) }
-priv fn math_cosh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.cosh()) }
-priv fn math_tanh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.tanh()) }
-/// The logarithm of `1 + x` without losing the digits of a small `x` in the sum.
-priv fn ln_1p(x: f64) -> f64 {
-    let u = 1.0 + x
-    if u == 1.0 { x } else { u.ln() * x / (u - 1.0) }
-}
-priv fn math_asinh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let x = p.heap.as_float(a.a)?
-    let y = x.abs()
-    // The usual formula, arranged for small arguments.
-    let r = if y > 268_435_456.0 { y.ln() + 0.693_147_180_559_945_3 } else { ln_1p(y + y * y / (1.0 + (y * y + 1.0).sqrt())) }
-    real(mut core, mut p, if is_below(x) { -r } else { r })
-}
-priv fn math_acosh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let x = p.heap.as_float(a.a)?
-    if x < 1.0 { return core.fail(atom(BADARITH)) }
-    let t = x - 1.0
-    real(mut core, mut p, if x > 268_435_456.0 { x.ln() + 0.693_147_180_559_945_3 } else { ln_1p(t + (2.0 * t + t * t).sqrt()) })
-}
-priv fn math_atanh(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let x = p.heap.as_float(a.a)?
-    if x.abs() >= 1.0 { return core.fail(atom(BADARITH)) }
-    let y = x.abs()
-    let r = 0.5 * ln_1p(2.0 * y / (1.0 - y))
-    real(mut core, mut p, if is_below(x) { -r } else { r })
-}
-priv fn math_exp(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.exp()) }
-priv fn math_log(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.ln()) }
-priv fn math_log2(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.log2()) }
-priv fn math_log10(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.log10()) }
-priv fn math_sqrt(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.sqrt()) }
-priv fn math_ceil(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.ceil()) }
-priv fn math_floor(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.floor()) }
-priv fn math_pow(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)?.pow(p.heap.as_float(a.b)?)) }
-/// The last bit is a matter of the C library, for OTP as well, so the host asks that one. Without a host it is Blood's own.
-priv fn act_atan2(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if p.forget(0) is .Some(t) { return .Some(t) }
-    let y = p.heap.as_float(a.a)?
-    let x = p.heap.as_float(a.b)?
-    if !world.has_gate { return real(mut core, mut p, y.atan2(x)) }
-    core.outside = .Angle { y, x }
-    p.pause = true
-    .None
-}
-priv fn math_fmod(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, p.heap.as_float(a.a)? % p.heap.as_float(a.b)?) }
 
 // ---- truth and order
 

@@ -68,7 +68,7 @@ One integer or `ok` per test is a coarse verdict, so more is checked:
 | Random steps of comparing and sorting terms and of working with maps, different from OTP | 0 of 8,000 | 0 of 8,000 |
 | Generated regular expressions with subjects and options, different from OTP | 0 of 100,000 | 0 of 100,000 |
 | Generated calls of native libraries, 120,000 of them of `crypto` and `asn1`, and of drivers, different from OTP | 0 of 235,003 | 0 of 235,003 |
-| Calls that once had another answer than OTP, most of them generated | 0 of 16,621 | 0 of 16,621 |
+| Calls that once had another answer than OTP, most of them generated | 0 of 33,736 | 0 of 33,736 |
 | Questions about processes, answers different from OTP | 0 of 527 | 0 of 527 |
 | Random groups of processes, whose members see something different | 0 of 60 | 0 of 60 |
 | Random work with binaries, answers different from OTP | 0 of 60 | 0 of 60 |
@@ -267,7 +267,6 @@ Known, and not hidden by the tests above:
   BEAM's.
 - **Native records**, new in OTP 29, do not exist. Asking whether a term is one works and says no, which `io_lib` relies on. A
   module that makes or reads one is refused. OTP and Elixir have none.
-- The last digit of `math:sin/1` and its like depends on the C library. The comparison looks at 13 decimals.
 - A compiled pattern of `binary:compile_pattern/1` is a tuple that shows its contents, and `term_to_binary` with `local` marks
   its result with a fixed number.
 - A damaged module that loads may stop the whole VM with a fault or a trap when run. The BEAM does not check modules

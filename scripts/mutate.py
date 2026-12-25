@@ -113,10 +113,12 @@ INSIDE = [
     ("vm", "exec.blood", "                    f = get(world, core, p, fun)\n                }\n                for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }\n                p.cp = pc + 1\n", "                }\n                for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }\n                p.cp = pc + 1\n", "a fun is called where it was before a collection"),
 ]
 
-# Calls for which the engine stops in the middle of a turn and asks the system. compat/regressions/run.py judges this, in half a minute, and
+# Calls for which the engine stops in the middle of a turn and asks the system. compat/regressions/run.py judges these, in a minute, and
 # only `scripts/mutate.py outside` does it.
 OUTSIDE = [
     ("vm", "libraries.blood", "        if !(vm.world.code[p.pc.to_u64()] is .Builtin { .. }) { cx.refund(1) }\n", "", "a call that asks the system is paid twice"),
+    ("vm", "maths.blood", "    if x.is_none() && h.is_big(t) { let _ = core.fail(atom(BADARITH)) }\n", "", "an integer that is too large for a float is no number"),
+    ("vm", "maths.blood", "return if p.heap.float_value(t).is_finite() { .Some(t) } else { core.fail(atom(BADARITH)) }", "return .Some(t)", "infinity is an answer"),
 ]
 
 

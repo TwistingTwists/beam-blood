@@ -28,8 +28,6 @@ priv fn install_internal(mut vm: Vm) {
     vm.native(m, "monitor_node", 2, native_monitor_node)
     vm.native(m, "monitor_node", 3, native_monitor_node)
     vm.native("binary", "referenced_byte_size", 1, native_referenced_byte_size)
-    vm.native("math", "erf", 1, math_erf)
-    vm.native("math", "erfc", 1, math_erfc)
     vm.native("error_logger", "warning_map", 0, native_warning_map)
     vm.native("code", "coverage_support", 0, internal_never_at_all)
     // Two processes of OTP that clean up after the BEAM call these.
@@ -169,37 +167,3 @@ priv fn native_monitor_node(world: World, mut core: Core, mut p: Process, move a
     }
     .Some(truth(true))
 }
-
-// ---- the error function
-
-/// `erf(x)`: a series for small arguments, a continued fraction for the rest.
-priv fn erf(x: f64) -> f64 {
-    let y = x.abs()
-    if y >= 2.0 { return if x < 0.0 { erfc(y) - 1.0 } else { 1.0 - erfc(y) } }
-    let term = y
-    let sum = y
-    let n: u64 = 0
-    while n < 100 {
-        n += 1
-        term = term * 2.0 * y * y / (2 * n + 1).to_f64()
-        let next = sum + term
-        if next == sum { break }
-        sum = next
-    }
-    let r = sum * (-(y * y)).exp() * 1.128_379_167_095_512_6
-    if x < 0.0 { -r } else { r }
-}
-priv fn erfc(x: f64) -> f64 {
-    if x < 2.0 { return 1.0 - erf(x) }
-    if x > 27.3 { return 0.0 }
-    // From the end of the fraction x + (1/2)/(x + 1/(x + (3/2)/(x + …))).
-    let f = x
-    let k: u64 = 120
-    while k > 0 {
-        f = x + k.to_f64() / 2.0 / f
-        k -= 1
-    }
-    (-(x * x)).exp() / f * 0.564_189_583_547_756_3
-}
-priv fn math_erf(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, erf(p.heap.as_float(a.a)?)) }
-priv fn math_erfc(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { real(mut core, mut p, erfc(p.heap.as_float(a.a)?)) }

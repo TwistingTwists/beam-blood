@@ -1,0 +1,32 @@
+namespace vm
+
+/// Equal but for the last digits.
+priv fn is_near(x: f64, y: f64) -> bool { (x - y).abs() <= y.abs() * 1.0e-13 }
+
+test "without a host the functions of math are right but for the last digits" {
+    assert is_near(by_itself(.Sin, 1.0, 0.0), 0.841_470_984_807_896_5)
+    assert is_near(by_itself(.Cos, 1.0, 0.0), 0.540_302_305_868_139_8)
+    assert is_near(by_itself(.Tan, 1.0, 0.0), 1.557_407_724_654_902)
+    assert is_near(by_itself(.Asin, 0.5, 0.0), 0.523_598_775_598_298_8)
+    assert is_near(by_itself(.Acos, 0.5, 0.0), 1.047_197_551_196_597_6)
+    assert is_near(by_itself(.Atan, 0.5, 0.0), 0.463_647_609_000_806_15)
+    assert is_near(by_itself(.Sinh, 1.0, 0.0), 1.175_201_193_643_801_4)
+    assert is_near(by_itself(.Cosh, 1.0, 0.0), 1.543_080_634_815_243_7)
+    assert is_near(by_itself(.Tanh, 1.0, 0.0), 0.761_594_155_955_764_9)
+    assert is_near(by_itself(.Asinh, -0.000_01, 0.0), -0.000_009_999_999_999_833_334)
+    assert is_near(by_itself(.Asinh, 1.0e9, 0.0), 21.416_413_017_506_354)
+    assert is_near(by_itself(.Acosh, 2.0, 0.0), 1.316_957_896_924_816_6)
+    assert is_near(by_itself(.Acosh, 1.0e9, 0.0), 21.416_413_017_506_354)
+    assert is_near(by_itself(.Atanh, -0.5, 0.0), -0.549_306_144_334_054_9)
+    assert is_near(by_itself(.Exp, 1.0, 0.0), 2.718_281_828_459_045)
+    assert is_near(by_itself(.Log, 10.0, 0.0), 2.302_585_092_994_046)
+    assert is_near(by_itself(.Log2, 10.0, 0.0), 3.321_928_094_887_362)
+    assert is_near(by_itself(.Log10, 2.0, 0.0), 0.301_029_995_663_981_2)
+    assert is_near(by_itself(.Erf, 0.5, 0.0), 0.520_499_877_813_046_5)
+    assert is_near(by_itself(.Erf, -3.0, 0.0), -0.999_977_909_503_001_5)
+    assert is_near(by_itself(.Erfc, 3.0, 0.0), 0.000_022_090_496_998_585_438)
+    assert is_near(by_itself(.Atan2, 3.0, -1.0), 1.892_546_881_191_539)
+    assert is_near(by_itself(.Pow, 2.0, 0.5), 1.414_213_562_373_095_1)
+    // Where there is no answer, none looks like one.
+    for x in [by_itself(.Acosh, 0.5, 0.0), by_itself(.Atanh, 1.0, 0.0), by_itself(.Atanh, -2.0, 0.0), by_itself(.Log, -1.0, 0.0), by_itself(.Exp, 710.0, 0.0)] { assert !x.is_finite() }
+}

@@ -14,7 +14,7 @@ scripts/verify.sh            # all of the above, the models, the experiments, th
 vm/check.sh                  # only what compares `vm/` with OTP, about five minutes
 scripts/mutate.py native     # faults in the native half, judged by the comparison with OTP; about six minutes, not in verify.sh
 scripts/mutate.py inside     # faults in the bookkeeping of the interpreter's fast loop; two minutes, not in verify.sh either
-scripts/mutate.py outside    # faults in what a call pays that has to ask the system; half a minute, not in verify.sh either
+scripts/mutate.py outside    # faults in calls that have to ask the system, such as math:sin/1; a minute, not in verify.sh either
 ```
 
 `scripts/blood` is the pinned compiler with a package cache inside the repository. Another version of
