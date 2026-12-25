@@ -1,0 +1,193 @@
+/// Instructions, modules, and the registry that lets a module be replaced while processes run it.
+///
+/// The instruction set exists to answer questions about Blood, not to run programs. Can actors of
+/// different behaviour share one native type? Can a guest's mistakes be values instead of traps? Can
+/// code change under a running process? It is not BEAM code and does not try to be.
+namespace guest
+
+/// Registers hold terms. `to` is written, the others are read.
+@derive(Copy)
+pub enum Op {
+    Int { to: u8, n: i64 },
+    Atom { to: u8, atom: u32 },
+    Nil { to: u8 },
+    Move { to: u8, from: u8 },
+    Push { from: u8 },
+    Pop { to: u8 },
+    Add { to: u8, a: u8, b: u8 },
+    Sub { to: u8, a: u8, b: u8 },
+    Mul { to: u8, a: u8, b: u8 },
+    Div { to: u8, a: u8, b: u8 },
+    /// `to` = {r[from], r[from + 1], ..} with `n` elements.
+    Tuple { to: u8, from: u8, n: u8 },
+    /// Element `i` of a tuple, from 0.
+    Element { to: u8, tuple: u8, i: u8 },
+    Cons { to: u8, head: u8, tail: u8 },
+    /// `[head | tail] = list`. Raises `badmatch` for anything else.
+    Uncons { head: u8, tail: u8, list: u8 },
+    Jump { ip: u32 },
+    IfEqual { a: u8, b: u8, ip: u32 },
+    /// Integers only.
+    IfLess { a: u8, b: u8, ip: u32 },
+    /// Within this version of this module.
+    Call { ip: u32 },
+    /// The version of `module` that is current when this runs. A tail call leaves nothing behind in the
+    /// caller's version, which is how a long-lived process moves to new code.
+    CallExternal { module: u32, function: u32, tail: bool },
+    Return,
+    /// Until the matching `EndTry`, an exception continues at `ip` with its class in r0, its reason in r1
+    /// and both stacks as they were here.
+    Try { ip: u32 },
+    EndTry,
+    Raise { class: actor.Class, reason: u8 },
+    /// Starts `module:function` with r0 = r[arg].
+    Spawn { to: u8, module: u32, function: u32, arg: u8 },
+    Me { to: u8 },
+    /// A copy goes to the receiver. Sending to an actor that has ended is not an error.
+    Send { pid: u8, what: u8 },
+    /// Waits for the oldest message.
+    Receive { to: u8 },
+    /// Asks for a message `{down, Pid, Reason}` when an actor ends.
+    Monitor { pid: u8 },
+    Halt,
+}
+
+pub struct Module {
+    pub name: u32,
+    pub code: Vec<Op>,
+    /// Function names and where each starts.
+    pub exports: Vec<(u32, u32)>,
+}
+
+/// Where a process is, or will return to. Names a loaded version, not a module: this is what keeps a
+/// process in old code until it makes an external call.
+@derive(Copy)
+priv struct Place { priv version: u32, priv ip: u32 }
+
+priv struct Version {
+    priv module: Module,
+    priv number: u32,
+    /// How many [[Place]]s in all processes name this version. It cannot be purged above zero.
+    priv users: u64,
+    priv current: bool,
+    /// False after a purge. The position is used again by the next load.
+    priv loaded: bool,
+}
+
+pub struct Registry { priv versions: Vec<Version> }
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    /// An old version is still loaded and some process would still run it. Erlang refuses here too.
+    OldInUse,
+    /// The instruction at `at` names a register, an address or an end that does not exist.
+    BadCode { at: u32 },
+}
+
+priv const REGISTERS: u8 = 8
+
+/// The first instruction that would make the interpreter read outside what exists, if any. Checking
+/// once here is why running code needs no such checks, and why bad code is an error at load and not a
+/// trap in the middle of a turn.
+priv fn verify(m: Module) -> Option<u32> {
+    let end = m.code.len().to_u32()
+    for i in 0..end {
+        let good = match m.code[i.to_u64()] {
+            .Int { to, .. } | .Atom { to, .. } | .Nil { to } | .Pop { to } | .Me { to } | .Receive { to } => to < REGISTERS
+            .Move { to: a, from: b } | .Element { to: a, tuple: b, .. } | .Spawn { to: a, arg: b, .. } | .Send { pid: a, what: b } => a < REGISTERS && b < REGISTERS
+            .Push { from: a } | .Raise { reason: a, .. } | .Monitor { pid: a } => a < REGISTERS
+            .Add { to, a, b } | .Sub { to, a, b } | .Mul { to, a, b } | .Div { to, a, b } => to < REGISTERS && a < REGISTERS && b < REGISTERS
+            .Cons { to, head: a, tail: b } | .Uncons { list: to, head: a, tail: b } => to < REGISTERS && a < REGISTERS && b < REGISTERS
+            .Tuple { to, from, n } => to < REGISTERS && n <= REGISTERS && from <= REGISTERS - n
+            .IfEqual { a, b, ip } | .IfLess { a, b, ip } => a < REGISTERS && b < REGISTERS && ip < end
+            .Jump { ip } | .Call { ip } | .Try { ip } => ip < end
+            .CallExternal { .. } | .Return | .EndTry | .Halt => true
+        }
+        if !good { return .Some(i) }
+    }
+    // Execution must not run off the end.
+    let ends = end > 0 && match m.code[(end - 1).to_u64()] {
+        .Jump { .. } | .Return | .Halt | .Raise { .. } | .CallExternal { tail: true, .. } => true
+        _ => false
+    }
+    if !ends { return .Some(end) }
+    for e in m.exports { if e.1 >= end { return .Some(e.1) } }
+    .None
+}
+
+/// Makes `module` the current version of its name and answers the version number, from 1. Processes in
+/// the version before stay there until an external call.
+pub fn Registry.load(mut g: Registry, move module: Module) -> u32 fails { LoadError } {
+    if verify(module) is .Some(at) { fail .BadCode { at } }
+    if !g.purge(module.name) { fail .OldInUse }
+    let number: u32 = 1
+    if current_of(g, module.name) is .Some(i) {
+        number = g.versions[i.to_u64()].number + 1
+        g.versions[i.to_u64()].current = false
+    }
+    let made = Version { module: move module, number, users: 0, current: true, loaded: true }
+    for i in 0..g.versions.len() {
+        if !g.versions[i].loaded {
+            g.versions[i] = move made
+            return number
+        }
+    }
+    g.versions.push(move made)
+    number
+}
+
+/// Frees the old version of a module, if there is one. False if a process would still run it: this
+/// never kills one to get its way.
+pub fn Registry.purge(mut g: Registry, name: u32) -> bool {
+    for i in 0..g.versions.len() {
+        let v = g.versions[i]
+        if v.loaded && !v.current && v.module.name == name {
+            if v.users > 0 { return false }
+            g.versions[i] = Version { module: Module { name: 0, code: [], exports: [] }, number: 0, users: 0, current: false, loaded: false }
+        }
+    }
+    true
+}
+
+/// Loaded versions of a module: 0, 1 or 2.
+pub fn Registry.loaded(g: Registry, name: u32) -> u64 {
+    let n: u64 = 0
+    for v in g.versions { if v.loaded && v.module.name == name { n += 1 } }
+    n
+}
+
+/// Places in processes that still name any version but the current one.
+pub fn Registry.old_users(g: Registry, name: u32) -> u64 {
+    let n: u64 = 0
+    for v in g.versions { if v.loaded && !v.current && v.module.name == name { n += v.users } }
+    n
+}
+
+/// Places in processes that name any version of anything. Zero when no process is left.
+pub fn Registry.users(g: Registry) -> u64 {
+    let n: u64 = 0
+    for v in g.versions { n += v.users }
+    n
+}
+
+priv fn current_of(g: Registry, name: u32) -> Option<u32> {
+    for i in 0..g.versions.len() {
+        if g.versions[i].current && g.versions[i].module.name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Where the current version of `module:function` starts. Looked up at every external call. A real
+/// loader would keep an export table that a load updates in place.
+priv fn resolve(g: Registry, module: u32, function: u32) -> Option<Place> {
+    let .Some(version) = current_of(g, module) else { return .None }
+    for e in g.versions[version.to_u64()].module.exports {
+        if e.0 == function { return .Some(Place { version, ip: e.1 }) }
+    }
+    .None
+}
+
+@inline
+priv fn place_keep(mut g: Registry, at: Place) { g.versions[at.version.to_u64()].users += 1 }
+@inline
+priv fn place_drop(mut g: Registry, at: Place) { g.versions[at.version.to_u64()].users -= 1 }

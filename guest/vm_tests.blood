@@ -1,0 +1,343 @@
+/// The runtime driven by an interpreter. What these show is the shape: one process type for all
+/// behaviour, guest errors as values, code replaced under running processes.
+namespace guest
+
+/// A runtime with one module `main` exporting `go` at 0.
+priv fn boot(move code: Vec<Op>, config: actor.Config) -> actor.Runtime<Vm, Process, Fragment, Fragment> {
+    let vm = Vm.new(100_000)
+    let main = vm.atom("main")
+    let go = vm.atom("go")
+    let loaded = try vm.registry.load(Module { name: main, code: move code, exports: [(go, 0)] })
+    assert loaded is .Ok(1)
+    actor.Runtime.new(move vm, config)
+}
+
+priv fn start(mut rt: actor.Runtime<Vm, Process, Fragment, Fragment>, module: str, move arg: Fragment) -> actor.Pid {
+    let m = rt.engine.atom(module)
+    let f = rt.engine.atom("go")
+    if rt.engine.process(m, f, move arg) is .Some(p) {
+        if rt.spawn(move p) is .Ok(pid) { return pid }
+    }
+    assert false
+    rt.host()
+}
+
+priv fn host_arg(rt: actor.Runtime<Vm, Process, Fragment, Fragment>) -> Fragment {
+    let h = Heap.new()
+    let t = h.pid(rt.host())
+    h.export(t)
+}
+
+priv fn int(n: i64) -> Term { Term.small(n).unwrap_or(Term.nil()) }
+
+/// Integers the host received, in order. `Down` events are left out.
+priv fn heard(mut rt: actor.Runtime<Vm, Process, Fragment, Fragment>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    while rt.receive() is .Some(event) {
+        if event is .Message(m) { out.push(m.root().as_small() ?? -999) }
+    }
+    out
+}
+
+/// Runs `go` alone and answers how it ended.
+priv fn ending(move code: Vec<Op>) -> actor.Exit<Fragment> {
+    let rt = boot(move code, actor.Config { budget: 5 })
+    let pid = start(mut rt, "main", Fragment.immediate(Term.atom(ERROR)))
+    let _ = try rt.monitor(pid)
+    assert rt.run(10_000) is .Idle
+    assert rt.audit().len() == 0
+    let result: actor.Exit<Fragment> = .Killed
+    if rt.receive() is .Some(.Down { exit, .. }) { result = exit.clone() }
+    assert rt.engine.registry.users() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+    result
+}
+
+priv fn raised(atom: u32) -> actor.Exit<Fragment> { .Raised { class: .Error, reason: Fragment.immediate(Term.atom(atom)) } }
+
+test "every guest mistake is a guest exception" {
+    // r0 is the atom `error` in all of these.
+    let min: i64 = -576_460_752_303_423_488
+    assert ending([.Int { to: 1, n: 1 }, .Int { to: 2, n: 0 }, .Div { to: 1, a: 1, b: 2 }, .Halt]) == raised(BADARITH)
+    assert ending([.Int { to: 1, n: 1 }, .Add { to: 1, a: 1, b: 0 }, .Halt]) == raised(BADARITH)
+    assert ending([.Int { to: 1, n: min }, .Sub { to: 1, a: 1, b: 0 }, .Halt]) == raised(BADARITH)
+    assert ending([.Int { to: 1, n: min }, .Mul { to: 1, a: 1, b: 1 }, .Halt]) == raised(SYSTEM_LIMIT)
+    assert ending([.Int { to: 1, n: min }, .Int { to: 2, n: -1 }, .Div { to: 1, a: 1, b: 2 }, .Halt]) == raised(SYSTEM_LIMIT)
+    assert ending([.Int { to: 1, n: min }, .Add { to: 1, a: 1, b: 1 }, .Halt]) == raised(SYSTEM_LIMIT)
+    assert ending([.Element { to: 1, tuple: 0, i: 0 }, .Halt]) == raised(BADARG)
+    assert ending([.Tuple { to: 1, from: 0, n: 2 }, .Element { to: 1, tuple: 1, i: 2 }, .Halt]) == raised(BADARG)
+    assert ending([.Uncons { head: 1, tail: 2, list: 0 }, .Halt]) == raised(BADMATCH)
+    assert ending([.Send { pid: 0, what: 0 }, .Halt]) == raised(BADARG)
+    assert ending([.Monitor { pid: 0 }, .Halt]) == raised(BADARG)
+    assert ending([.IfLess { a: 0, b: 0, ip: 0 }, .Halt]) == raised(BADARG)
+    assert ending([.CallExternal { module: 999, function: 0, tail: false }, .Halt]) == raised(UNDEF)
+    assert ending([.Spawn { to: 1, module: 999, function: 0, arg: 0 }, .Halt]) == raised(UNDEF)
+}
+
+test "the three classes end an actor differently" {
+    let why = Fragment.immediate(Term.atom(ERROR))
+    assert ending([.Halt]) == .Normal
+    assert ending([.Raise { class: .Error, reason: 0 }]) == .Raised { class: .Error, reason: why.clone() }
+    assert ending([.Raise { class: .Throw, reason: 0 }]) == .Raised { class: .Throw, reason: why.clone() }
+    assert ending([.Raise { class: .Exit, reason: 0 }]) == .Exited(why.clone())
+}
+
+test "a missing pop, return or end of try is a fault, not an exception" {
+    // A handler is in place and must not see it: the fault is the engine's, not the program's.
+    for bad in [Op.Pop { to: 1 }, .Return] {
+        assert ending([.Try { ip: 2 }, bad, .Halt]) == .Fault { code: FAULT_UNBALANCED }
+    }
+    assert ending([.EndTry, .Halt]) == .Fault { code: FAULT_UNBALANCED }
+}
+
+test "a handler continues with both stacks as they were" {
+    // go: push 5; try { call deep } catch -> pop must give 5 again, then send 5 + 1 to the host.
+    let code: Vec<Op> = [
+        .Move { to: 7, from: 0 },
+        .Int { to: 1, n: 5 },
+        .Push { from: 1 },
+        .Try { ip: 6 },
+        .Call { ip: 12 },
+        .Halt,
+        // 6: r0 = error, r1 = {boom}
+        .Pop { to: 2 },
+        .Int { to: 3, n: 1 },
+        .Add { to: 2, a: 2, b: 3 },
+        .Element { to: 4, tuple: 1, i: 0 },
+        .Send { pid: 7, what: 2 },
+        .Halt,
+        // 12: two frames down, with rubbish on the stack
+        .Push { from: 7 },
+        .Call { ip: 14 },
+        .Push { from: 7 },
+        .Tuple { to: 1, from: 1, n: 1 },
+        .Raise { class: .Error, reason: 1 },
+    ]
+    let rt = boot(move code, actor.Config { budget: 2 })
+    let host = host_arg(rt)
+    let _ = start(mut rt, "main", move host)
+    assert rt.run(1000) is .Idle
+    assert heard(mut rt) == [6]
+    assert rt.live() == 0 && rt.engine.registry.users() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+/// Spawns `n` workers that each count down from their number and report to the host.
+priv fn fan_out() -> Vec<Op> {
+    [
+        // go(Host): for i in 5..1 spawn worker({Host, i})
+        .Int { to: 1, n: 5 },
+        .Int { to: 2, n: 0 },
+        .Int { to: 3, n: 1 },
+        // 3:
+        .Tuple { to: 4, from: 0, n: 2 },
+        .Spawn { to: 5, module: 13, function: 15, arg: 4 },
+        .Sub { to: 1, a: 1, b: 3 },
+        .IfLess { a: 2, b: 1, ip: 3 },
+        .Halt,
+        // 8: worker({Host, N})
+        .Element { to: 1, tuple: 0, i: 0 },
+        .Element { to: 2, tuple: 0, i: 1 },
+        .Move { to: 3, from: 2 },
+        .Int { to: 4, n: 0 },
+        .Int { to: 5, n: 1 },
+        // 13:
+        .Sub { to: 3, a: 3, b: 5 },
+        .IfLess { a: 4, b: 3, ip: 13 },
+        .Send { pid: 1, what: 2 },
+        .Halt,
+    ]
+}
+
+test "what an actor computes does not depend on where its turns are cut" {
+    for budget in 1..40u32 {
+        let vm = Vm.new(100_000)
+        let main = vm.atom("main")
+        let go = vm.atom("go")
+        let worker = vm.atom("worker")
+        assert (main, go, worker) == (13, 14, 15)
+        assert (try vm.registry.load(Module { name: main, code: fan_out(), exports: [(go, 0), (worker, 8)] })) is .Ok(1)
+        let rt = actor.Runtime.new(move vm, actor.Config { budget })
+        let host = host_arg(rt)
+        let _ = start(mut rt, "main", move host)
+        assert rt.run(10_000) is .Idle
+        let got = heard(mut rt)
+        got.sort()
+        assert got == [1, 2, 3, 4, 5]
+        assert rt.live() == 0 && rt.engine.registry.users() == 0
+        let _ = actor.Runtime.shutdown(move rt)
+    }
+}
+
+test "an actor that never waits does not keep others from running" {
+    let vm = Vm.new(1000)
+    let greedy = vm.atom("greedy")
+    let polite = vm.atom("polite")
+    let go = vm.atom("go")
+    assert (try vm.registry.load(Module { name: greedy, code: [.Jump { ip: 0 }], exports: [(go, 0)] })) is .Ok(1)
+    assert (try vm.registry.load(Module { name: polite, code: [.Int { to: 1, n: 1 }, .Send { pid: 0, what: 1 }, .Halt], exports: [(go, 0)] })) is .Ok(1)
+    let rt = actor.Runtime.new(move vm, actor.Config { budget: 10 })
+    for _ in 0..3u64 { let _ = start(mut rt, "greedy", Fragment.immediate(Term.nil())) }
+    let host = host_arg(rt)
+    let _ = start(mut rt, "polite", move host)
+    // Three greedy turns, then the fourth in the queue has its turn.
+    assert rt.run(40) is .Paused
+    assert heard(mut rt) == [1]
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "garbage is collected and what is live survives" {
+    // Keep a list of 1000 numbers and make 100 000 tuples of garbage, then report the sum of the list.
+    let code: Vec<Op> = [
+        .Move { to: 7, from: 0 },
+        .Nil { to: 1 },
+        .Int { to: 2, n: 1000 },
+        .Int { to: 3, n: 1 },
+        .Int { to: 4, n: 0 },
+        // 5:
+        .Cons { to: 1, head: 2, tail: 1 },
+        .Sub { to: 2, a: 2, b: 3 },
+        .IfLess { a: 4, b: 2, ip: 5 },
+        // Only the stack holds the list while the garbage is made.
+        .Push { from: 1 },
+        .Nil { to: 1 },
+        .Int { to: 2, n: 100_000 },
+        // 11:
+        .Tuple { to: 5, from: 0, n: 5 },
+        .Sub { to: 2, a: 2, b: 3 },
+        .IfLess { a: 4, b: 2, ip: 11 },
+        .Pop { to: 1 },
+        .Nil { to: 6 },
+        .Int { to: 2, n: 0 },
+        // 17:
+        .Uncons { head: 5, tail: 1, list: 1 },
+        .Add { to: 2, a: 2, b: 5 },
+        .IfEqual { a: 1, b: 6, ip: 21 },
+        .Jump { ip: 17 },
+        .Send { pid: 7, what: 2 },
+        .Receive { to: 0 },
+        .Halt,
+    ]
+    let rt = boot(move code, actor.Config { budget: 2000 })
+    let host = host_arg(rt)
+    let pid = start(mut rt, "main", move host)
+    assert rt.run(10_000_000) is .Idle
+    assert heard(mut rt) == [500_500]
+    // 600 000 words were allocated.
+    if rt.peek(pid) is .Some(p) { assert p.heap_of().used() < 10_000 } else { assert false }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "a process that needs more than its heap limit ends alone" {
+    let hog: Vec<Op> = [.Nil { to: 1 }, .Cons { to: 1, head: 1, tail: 1 }, .Try { ip: 1 }, .Jump { ip: 1 }]
+    let rt = boot(move hog, actor.Config { budget: 2000 })
+    let pid = start(mut rt, "main", Fragment.immediate(Term.nil()))
+    let _ = try rt.monitor(pid)
+    assert rt.run(100_000_000) is .Idle
+    if rt.receive() is .Some(.Down { exit, .. }) { assert exit == raised(SYSTEM_LIMIT) } else { assert false }
+    assert rt.live() == 0 && rt.engine.registry.users() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "a guest hears how a monitored actor ended" {
+    let vm = Vm.new(1000)
+    let main = vm.atom("main")
+    let child = vm.atom("child")
+    let go = vm.atom("go")
+    let boss: Vec<Op> = [
+        .Move { to: 7, from: 0 },
+        .Spawn { to: 1, module: child, function: go, arg: 7 },
+        .Monitor { pid: 1 },
+        .Receive { to: 2 },
+        // {down, Pid, badarith}
+        .Element { to: 3, tuple: 2, i: 1 },
+        .Element { to: 4, tuple: 2, i: 2 },
+        .Atom { to: 5, atom: BADARITH },
+        .IfEqual { a: 1, b: 3, ip: 9 },
+        .Halt,
+        .IfEqual { a: 4, b: 5, ip: 11 },
+        .Halt,
+        .Int { to: 1, n: 77 },
+        .Send { pid: 7, what: 1 },
+        .Halt,
+    ]
+    assert (try vm.registry.load(Module { name: main, code: move boss, exports: [(go, 0)] })) is .Ok(1)
+    assert (try vm.registry.load(Module { name: child, code: [.Add { to: 0, a: 0, b: 0 }, .Halt], exports: [(go, 0)] })) is .Ok(1)
+    let rt = actor.Runtime.new(move vm, actor.Config {})
+    let host = host_arg(rt)
+    let _ = start(mut rt, "main", move host)
+    assert rt.run(1000) is .Idle
+    assert heard(mut rt) == [77]
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+/// A server that answers each `Pid` it is sent with `answer`, then loops by an external tail call, as
+/// Erlang's `?MODULE:loop()` does.
+priv fn server(main: u32, go: u32, answer: i64) -> Module {
+    Module { name: main, code: [.Receive { to: 0 }, .Int { to: 1, n: answer }, .Send { pid: 0, what: 1 }, .CallExternal { module: main, function: go, tail: true }], exports: [(go, 0)] }
+}
+
+test "a process moves to new code at an external call and not before" {
+    let vm = Vm.new(1000)
+    let main = vm.atom("main")
+    let go = vm.atom("go")
+    assert (try vm.registry.load(server(main, go, 1))) is .Ok(1)
+    let rt = actor.Runtime.new(move vm, actor.Config {})
+    let pid = start(mut rt, "main", Fragment.immediate(Term.nil()))
+    assert rt.run(100) is .Idle
+
+    // It waits inside version 1, so version 1 stays loaded beside version 2.
+    assert (try rt.engine.registry.load(server(main, go, 2))) is .Ok(2)
+    assert rt.engine.registry.loaded(main) == 2 && rt.engine.registry.old_users(main) == 1
+    // A third version has no place until the old one is unused.
+    assert (try rt.engine.registry.load(server(main, go, 3))) is .Err(.OldInUse)
+    assert !rt.engine.registry.purge(main)
+
+    // The request that wakes it is still answered by the code it waits in. The next one is not.
+    let ask = host_arg(rt)
+    assert rt.post(pid, ask.clone())
+    assert rt.run(100) is .Idle
+    assert rt.engine.registry.old_users(main) == 0
+    assert rt.post(pid, move ask)
+    assert rt.run(100) is .Idle
+    assert heard(mut rt) == [1, 2]
+
+    assert (try rt.engine.registry.load(server(main, go, 3))) is .Ok(3)
+    assert rt.engine.registry.loaded(main) == 2
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "ending a process releases the old code it was in" {
+    let vm = Vm.new(1000)
+    let main = vm.atom("main")
+    let go = vm.atom("go")
+    assert (try vm.registry.load(server(main, go, 1))) is .Ok(1)
+    let rt = actor.Runtime.new(move vm, actor.Config {})
+    let pid = start(mut rt, "main", Fragment.immediate(Term.nil()))
+    assert rt.run(100) is .Idle
+    assert (try rt.engine.registry.load(server(main, go, 2))) is .Ok(2)
+    assert rt.kill(pid)
+    assert rt.engine.registry.purge(main) && rt.engine.registry.loaded(main) == 1
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "code that could read outside itself is refused when loaded" {
+    let vm = Vm.new(1000)
+    let bad: Vec<(Op, u32)> = [
+        (.Jump { ip: 2 }, 0),
+        (.Try { ip: 9 }, 0),
+        (.Move { to: 8, from: 0 }, 0),
+        (.Move { to: 0, from: 255 }, 0),
+        (.Tuple { to: 0, from: 4, n: 5 }, 0),
+        (.Tuple { to: 0, from: 255, n: 8 }, 0),
+        (.Tuple { to: 0, from: 0, n: 200 }, 0),
+        (.Uncons { head: 0, tail: 0, list: 8 }, 0),
+    ]
+    for b in bad {
+        assert (try vm.registry.load(Module { name: 1, code: [b.0, .Halt], exports: [] })) == .Err(.BadCode { at: b.1 })
+    }
+    assert (try vm.registry.load(Module { name: 1, code: [], exports: [] })) == .Err(.BadCode { at: 0 })
+    assert (try vm.registry.load(Module { name: 1, code: [.Nil { to: 0 }], exports: [] })) == .Err(.BadCode { at: 1 })
+    assert (try vm.registry.load(Module { name: 1, code: [.Halt], exports: [(1, 1)] })) == .Err(.BadCode { at: 1 })
+    assert vm.registry.loaded(1) == 0
+}

@@ -1,0 +1,114 @@
+namespace guest
+
+/// A random term of bounded depth, built in `h`.
+priv fn any_term(mut t: std.Tape, mut h: Heap, depth: u64) -> Term {
+    match t.pick(if depth == 0 { 3 } else { 6 }) {
+        0 => match Term.small(t.draw<u64>().to_i64() >> 4) {
+            .Some(n) => n
+            .None => Term.nil()
+        }
+        1 => Term.atom(t.pick(1000).to_u32())
+        2 => Term.nil()
+        3 => h.pid(actor.Pid.from_raw(t.draw<u64>()))
+        4 => { let head = any_term(mut t, mut h, depth - 1)
+            let tail = any_term(mut t, mut h, depth - 1)
+            h.cons(head, tail) }
+        _ => { let items: Vec<Term> = []
+            for _ in 0..t.pick(5) { items.push(any_term(mut t, mut h, depth - 1)) }
+            h.tuple(items) }
+    }
+}
+
+test "small integers are exact up to 60 bits and refused beyond" {
+    let top: i64 = 576_460_752_303_423_487
+    for n in [top, 0, 1, -1, 42, -top - 1] {
+        if Term.small(n) is .Some(t) { assert t.as_small() == .Some(n) } else { assert false }
+    }
+    assert Term.small(top + 1) is .None
+    assert Term.small(-top - 2) is .None
+    assert Term.small(std.i64.MAX) is .None && Term.small(std.i64.MIN) is .None
+}
+
+test "each constructor is read back as itself and as nothing else" {
+    let h = Heap.new()
+    let one = Term.small(1).unwrap_or(Term.nil())
+    let pair = h.tuple([one, Term.atom(7)])
+    let cell = h.cons(pair, Term.nil())
+    let pid = h.pid(actor.Pid.from_raw(0xdead_beef_0000_0009))
+    assert h.kind(one) == .Small && h.kind(Term.atom(7)) == .Atom && h.kind(Term.nil()) == .Nil
+    assert h.kind(pair) == .Tuple && h.kind(cell) == .Cons && h.kind(pid) == .Pid
+    assert h.element(pair, 1) == .Some(Term.atom(7)) && h.element(pair, 2) is .None
+    assert h.element(cell, 0) is .None && h.uncons(pair) is .None && h.uncons(Term.nil()) is .None
+    if h.as_pid(pid) is .Some(p) { assert p.raw() == 0xdead_beef_0000_0009 } else { assert false }
+    assert h.as_pid(pair) is .None
+}
+
+test "a sent term arrives equal and shares nothing" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let from = Heap.new()
+        let term = any_term(mut t, mut from, 5)
+        let used = from.used()
+        let to = Heap.new()
+        // The receiver's heap is not empty, so offsets must move.
+        let own = any_term(mut t, mut to, 3)
+        let before = to.export(own)
+        let got = to.import(from.export(term))
+        let check = Heap.new()
+        let own_again = check.import(move before)
+        to.export(got) == from.export(term) && to.equal(got, from, term) && to.equal(own, check, own_again) && from.used() == used
+    }
+}
+
+test "a collection keeps what the roots reach and nothing else" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let h = Heap.new()
+        let a = any_term(mut t, mut h, 5)
+        let _ = any_term(mut t, mut h, 5)
+        let b = any_term(mut t, mut h, 4)
+        let copy = Heap.new()
+        let a_copy = copy.copy_in(h, a)
+        let b_copy = copy.copy_in(h, b)
+        let used = h.used()
+        let roots: [Term; 3] = [a, b, a]
+        h.collect(mut roots)
+        // Copying without sharing is what an exact collection keeps here, because nothing generated
+        // above is shared except the root listed twice.
+        let ok = h.equal(roots[0], copy, a_copy) && h.equal(roots[1], copy, b_copy) && roots[2] == roots[0]
+        ok && h.used() == copy.used() && h.used() <= used
+    }
+}
+
+test "a collection keeps sharing" {
+    let h = Heap.new()
+    let shared = h.cons(Term.atom(1), Term.nil())
+    let both = h.tuple([shared, shared])
+    let roots: [Term; 1] = [both]
+    h.collect(mut roots)
+    assert h.used() == 5
+    assert h.element(roots[0], 0) == h.element(roots[0], 1)
+}
+
+test "a list of a million cells is copied, compared and collected without recursion" {
+    let h = Heap.new()
+    let list = Term.nil()
+    for i in 0..1_000_000u64 { list = h.cons(Term.atom((i % 9).to_u32()), list) }
+    let other = Heap.new()
+    let copy = other.import(h.export(list))
+    assert h.equal(list, other, copy)
+    let roots: [Term; 1] = [list]
+    h.collect(mut roots)
+    assert h.used() == 2_000_000 && h.equal(roots[0], other, copy)
+}
+
+test "a word that points nowhere is Bad, not a trap" (seed: u64) {
+    verify.property(seed: seed, trials: 500) { mut t =>
+        let h = Heap.new()
+        let _ = any_term(mut t, mut h, 3)
+        let wild = Term { word: t.draw<u64>() }
+        let _ = h.kind(wild)
+        let _ = h.uncons(wild)
+        let _ = h.element(wild, t.draw<u64>())
+        let _ = h.as_pid(wild)
+        true
+    }
+}

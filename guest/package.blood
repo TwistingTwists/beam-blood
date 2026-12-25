@@ -1,0 +1,7 @@
+// A feasibility engine, not a language: see docs/execution_engines.md.
+Package {
+    name: "guest"
+    caps: []
+    deps: [Dep { name: "actor" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

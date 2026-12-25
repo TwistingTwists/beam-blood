@@ -1,0 +1,316 @@
+/// An interpreter as an engine: one [[Process]] type for every actor, whatever it does.
+///
+/// Guest errors are found by looking, before the native operation that would trap, and become guest
+/// exceptions. Nothing here relies on catching a trap.
+namespace guest
+
+/// A guest actor. It is plain data: suspending it is not running it, and there is no native stack to
+/// keep. All it owns is reachable from here, so dropping it frees everything.
+pub struct Process {
+    priv heap: Heap,
+    priv r: [Term; 8],
+    priv stack: Vec<Term>,
+    priv at: Place,
+    priv returns: Vec<Place>,
+    priv handlers: Vec<Handler>,
+    /// Collect garbage when the heap has grown past this many words.
+    priv collect_at: u64,
+}
+
+@derive(Copy)
+priv struct Handler { priv at: Place, priv returns: u64, priv stack: u64 }
+
+/// What all guest processes share.
+pub struct Vm {
+    pub registry: Registry,
+    priv atoms: Vec<str>,
+    /// Most words a process may keep after a collection.
+    priv heap_limit: u64,
+}
+
+
+/// `Return`, `Pop` or `EndTry` with nothing to match. The verifier does not follow the stack.
+pub const FAULT_UNBALANCED: u32 = 1
+
+// Atoms the engine itself uses, in the order [[Vm.new]] makes them.
+priv const BADARITH: u32 = 0
+priv const BADARG: u32 = 1
+priv const BADMATCH: u32 = 2
+priv const SYSTEM_LIMIT: u32 = 3
+priv const UNDEF: u32 = 4
+priv const ERROR: u32 = 5
+priv const EXIT: u32 = 6
+priv const THROW: u32 = 7
+priv const DOWN: u32 = 8
+priv const NORMAL: u32 = 9
+priv const KILLED: u32 = 10
+priv const NOPROC: u32 = 11
+priv const FAULT: u32 = 12
+
+/// Words copied or collected for one reduction.
+priv const WORDS_PER_REDUCTION: u64 = 8
+
+pub fn Vm.new(heap_limit: u64) -> Vm {
+    let vm = Vm { registry: Registry { versions: [] }, atoms: [], heap_limit }
+    for name in ["badarith", "badarg", "badmatch", "system_limit", "undef", "error", "exit", "throw", "down", "normal", "killed", "noproc", "fault"] { let _ = vm.atom(name) }
+    vm
+}
+
+/// The index of an atom, made if new. Searches them all: an experiment has few.
+pub fn Vm.atom(mut vm: Vm, name: str) -> u32 {
+    for i in 0..vm.atoms.len() { if vm.atoms[i] == name { return i.to_u32() } }
+    vm.atoms.push(name.clone())
+    (vm.atoms.len() - 1).to_u32()
+}
+
+pub fn Vm.atom_name(vm: Vm, atom: u32) -> str { if atom.to_u64() < vm.atoms.len() { vm.atoms[atom.to_u64()].clone() } else { "?" } }
+
+/// A process about to run `module:function` with `arg` in r0. `None` if there is no such function.
+pub fn Vm.process(mut vm: Vm, module: u32, function: u32, move arg: Fragment) -> Option<Process> {
+    let .Some(at) = resolve(vm.registry, module, function) else { return .None }
+    place_keep(mut vm.registry, at)
+    let p = Process { heap: Heap.new(), r: [Term.nil(); 8], stack: [], at, returns: [], handlers: [], collect_at: 256 }
+    p.r[0] = p.heap.import(move arg)
+    .Some(move p)
+}
+
+pub fn Process.register(p: Process, i: u64) -> Term { p.r[i] }
+pub fn Process.heap_of(p: Process) -> view Heap { p.heap }
+
+/// What one instruction asks the loop to do next.
+priv enum Flow {
+    Next,
+    Raise { class: actor.Class, reason: Term },
+    Wait,
+    End(actor.Execution<Fragment>),
+}
+
+impl actor.Engine<Process, Fragment, Fragment> for Vm {
+    fn execute(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Fragment, Fragment>) -> actor.Execution<Fragment> {
+        while cx.spend(1) {
+            let flow = step(mut me, mut process, mut cx)
+            match move flow {
+                .Next => {}
+                .Wait => return .Waiting
+                .End(turn) => return move turn
+                .Raise { class, reason } => if !unwind(mut me, mut process, class, reason) {
+                    let reason = process.heap.export(reason)
+                    // `exit(Reason)` that nothing caught is a request to end, not an error.
+                    return if class is .Exit { .Exited(move reason) } else { .Raised { class, reason: move reason } }
+                }
+            }
+        }
+        .Yielded
+    }
+
+    fn terminate(mut me: Vm, move process: Process) {
+        place_drop(mut me.registry, process.at)
+        for p in process.returns { place_drop(mut me.registry, p) }
+        for h in process.handlers { place_drop(mut me.registry, h.at) }
+    }
+}
+
+/// Continues at the innermost handler. False if there is none.
+priv fn unwind(mut vm: Vm, mut p: Process, class: actor.Class, reason: Term) -> bool {
+    let .Some(h) = p.handlers.try_pop() else { return false }
+    while p.returns.len() > h.returns { if p.returns.try_pop() is .Some(at) { place_drop(mut vm.registry, at) } }
+    p.stack.truncate(h.stack)
+    place_drop(mut vm.registry, p.at)
+    // The handler's own count passes to `at`.
+    p.at = h.at
+    p.r[0] = Term.atom(match class { .Error => ERROR, .Exit => EXIT, .Throw => THROW })
+    p.r[1] = reason
+    true
+}
+
+@inline
+priv fn error(atom: u32) -> Flow { .Raise { class: .Error, reason: Term.atom(atom) } }
+
+@inline
+priv fn set(mut p: Process, to: u8, t: Term) -> Flow {
+    p.r[to.to_u64()] = t
+    .Next
+}
+
+@inline
+priv fn go(mut p: Process, ip: u32) -> Flow {
+    p.at.ip = ip
+    .Next
+}
+
+/// Two small integers, or `None` for the caller to raise `badarith`.
+@inline
+priv fn ints(p: Process, a: u8, b: u8) -> Option<(i64, i64)> {
+    let .Some(x) = p.r[a.to_u64()].as_small() else { return .None }
+    let .Some(y) = p.r[b.to_u64()].as_small() else { return .None }
+    .Some((x, y))
+}
+
+/// Stores an arithmetic result. Where the BEAM would continue with a bignum this raises
+/// `system_limit`: a difference in what is supported, never a wrong number.
+@inline
+priv fn number(mut p: Process, to: u8, n: Option<i64>) -> Flow {
+    let .Some(n) = n else { return error(SYSTEM_LIMIT) }
+    let .Some(t) = Term.small(n) else { return error(SYSTEM_LIMIT) }
+    set(mut p, to, t)
+}
+
+/// Pays for copying or collecting `words`.
+priv fn pay(mut cx: actor.Context<Process, Fragment, Fragment>, words: u64) {
+    let n = words / WORDS_PER_REDUCTION
+    cx.charge(if n > 0xffff_ffff { std.u32.MAX } else { n.to_u32() })
+}
+
+/// Collects if the heap has grown enough. `Some` if the process still needs more than it may have.
+priv fn grown(vm: Vm, mut p: Process, mut cx: actor.Context<Process, Fragment, Fragment>) -> Flow {
+    if p.heap.used() <= p.collect_at { return .Next }
+    let roots: Vec<Term> = Vec.with_capacity(8 + p.stack.len())
+    for t in p.r { roots.push(t) }
+    for t in p.stack { roots.push(t) }
+    p.heap.collect(mut roots)
+    for i in 0..p.r.len() { p.r[i] = roots[i] }
+    for i in 0..p.stack.len() { p.stack[i] = roots[8 + i] }
+    let kept = p.heap.used()
+    pay(mut cx, kept)
+    p.collect_at = std.num.max(kept * 2, 256)
+    // Not catchable: a handler could not run in no memory. The BEAM's `max_heap_size` kills as well.
+    if kept > vm.heap_limit { .End(.Raised { class: .Error, reason: Fragment.immediate(Term.atom(SYSTEM_LIMIT)) }) } else { .Next }
+}
+
+/// Runs one instruction.
+priv fn step(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Fragment, Fragment>) -> Flow {
+    let at = p.at
+    let op = vm.registry.versions[at.version.to_u64()].module.code[at.ip.to_u64()]
+    p.at.ip = at.ip + 1
+    match op {
+        .Int { to, n } => number(mut p, to, .Some(n))
+        .Atom { to, atom } => set(mut p, to, Term.atom(atom))
+        .Nil { to } => set(mut p, to, Term.nil())
+        .Move { to, from } => set(mut p, to, p.r[from.to_u64()])
+        .Push { from } => { p.stack.push(p.r[from.to_u64()])
+            .Next }
+        .Pop { to } => match p.stack.try_pop() {
+            .Some(t) => set(mut p, to, t)
+            .None => .End(.Fault { code: FAULT_UNBALANCED })
+        }
+        .Add { to, a, b } => if ints(p, a, b) is .Some(n) { number(mut p, to, (try n.0.checked_add(n.1)).ok()) } else { error(BADARITH) }
+        .Sub { to, a, b } => if ints(p, a, b) is .Some(n) { number(mut p, to, (try n.0.checked_sub(n.1)).ok()) } else { error(BADARITH) }
+        .Mul { to, a, b } => if ints(p, a, b) is .Some(n) { number(mut p, to, (try n.0.checked_mul(n.1)).ok()) } else { error(BADARITH) }
+        .Div { to, a, b } => if ints(p, a, b) is .Some(n) && n.1 != 0 { number(mut p, to, .Some(n.0 / n.1)) } else { error(BADARITH) }
+        .Tuple { to, from, n } => {
+            let first = from.to_u64()
+            let t = p.heap.tuple(p.r[first..first + n.to_u64()])
+            p.r[to.to_u64()] = t
+            grown(vm, mut p, mut cx)
+        }
+        .Element { to, tuple, i } => match p.heap.element(p.r[tuple.to_u64()], i.to_u64()) {
+            .Some(t) => set(mut p, to, t)
+            .None => error(BADARG)
+        }
+        .Cons { to, head, tail } => {
+            let t = p.heap.cons(p.r[head.to_u64()], p.r[tail.to_u64()])
+            p.r[to.to_u64()] = t
+            grown(vm, mut p, mut cx)
+        }
+        .Uncons { head, tail, list } => match p.heap.uncons(p.r[list.to_u64()]) {
+            .Some(cell) => { p.r[head.to_u64()] = cell.0
+                set(mut p, tail, cell.1) }
+            .None => error(BADMATCH)
+        }
+        .Jump { ip } => go(mut p, ip)
+        .IfEqual { a, b, ip } => if p.heap.equal(p.r[a.to_u64()], p.heap, p.r[b.to_u64()]) { go(mut p, ip) } else { .Next }
+        .IfLess { a, b, ip } => match ints(p, a, b) {
+            .Some(n) => if n.0 < n.1 { go(mut p, ip) } else { .Next }
+            .None => error(BADARG)
+        }
+        .Call { ip } => {
+            place_keep(mut vm.registry, p.at)
+            p.returns.push(p.at)
+            go(mut p, ip)
+        }
+        .CallExternal { module, function, tail } => {
+            let .Some(to) = resolve(vm.registry, module, function) else { return error(UNDEF) }
+            // Counted before the old place is dropped: the two may be the same version.
+            place_keep(mut vm.registry, to)
+            if tail { place_drop(mut vm.registry, p.at) } else { p.returns.push(p.at) }
+            p.at = to
+            .Next
+        }
+        .Return => match p.returns.try_pop() {
+            .Some(to) => { place_drop(mut vm.registry, p.at)
+                p.at = to
+                .Next }
+            .None => .End(.Fault { code: FAULT_UNBALANCED })
+        }
+        .Try { ip } => {
+            let h = Place { version: at.version, ip }
+            place_keep(mut vm.registry, h)
+            p.handlers.push(Handler { at: h, returns: p.returns.len(), stack: p.stack.len() })
+            .Next
+        }
+        .EndTry => match p.handlers.try_pop() {
+            .Some(h) => { place_drop(mut vm.registry, h.at)
+                .Next }
+            .None => .End(.Fault { code: FAULT_UNBALANCED })
+        }
+        .Raise { class, reason } => .Raise { class, reason: p.r[reason.to_u64()] }
+        .Spawn { to, module, function, arg } => spawn(mut vm, mut p, mut cx, to, module, function, arg)
+        .Me { to } => { let t = p.heap.pid(cx.self_pid())
+            p.r[to.to_u64()] = t
+            grown(vm, mut p, mut cx) }
+        .Send { pid, what } => {
+            let .Some(to) = p.heap.as_pid(p.r[pid.to_u64()]) else { return error(BADARG) }
+            let copy = p.heap.export(p.r[what.to_u64()])
+            pay(mut cx, copy.size())
+            match move cx.send(to, move copy) {
+                .Ok(_) | .Err(.NoActor(_)) => .Next
+                // The BEAM has no such limit. Saying so beats losing the message.
+                .Err(_) => error(SYSTEM_LIMIT)
+            }
+        }
+        .Receive { to } => receive(mut vm, mut p, mut cx, to)
+        .Monitor { pid } => {
+            let .Some(target) = p.heap.as_pid(p.r[pid.to_u64()]) else { return error(BADARG) }
+            if (try cx.monitor(target)) is .Err(_) { error(SYSTEM_LIMIT) } else { .Next }
+        }
+        .Halt => .End(.Completed)
+    }
+}
+
+priv fn spawn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Fragment, Fragment>, to: u8, module: u32, function: u32, arg: u8) -> Flow {
+    let copy = p.heap.export(p.r[arg.to_u64()])
+    pay(mut cx, copy.size())
+    // The BEAM starts a process that then fails with `undef`. Here the caller hears of it.
+    let .Some(child) = vm.process(module, function, move copy) else { return error(UNDEF) }
+    match move cx.spawn(move child) {
+        .Ok(pid) => { let t = p.heap.pid(pid)
+            p.r[to.to_u64()] = t
+            grown(vm, mut p, mut cx) }
+        .Err(.Refused(back)) => { actor.Engine.terminate(mut vm, move back)
+            error(SYSTEM_LIMIT) }
+    }
+}
+
+priv fn receive(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Fragment, Fragment>, to: u8) -> Flow {
+    match move cx.receive() {
+        .None => { // The same instruction again when there is something.
+            p.at.ip -= 1
+            .Wait }
+        .Some(.Message(m)) => { pay(mut cx, m.size())
+            let t = p.heap.import(move m)
+            p.r[to.to_u64()] = t
+            grown(vm, mut p, mut cx) }
+        .Some(.Down { pid, exit, .. }) => { let who = p.heap.pid(pid)
+            let why = match move exit {
+                .Normal => Term.atom(NORMAL)
+                .Raised { reason, .. } => p.heap.import(move reason)
+                .Exited(reason) => p.heap.import(move reason)
+                .Fault { .. } => Term.atom(FAULT)
+                .Killed | .OwnerExited => Term.atom(KILLED)
+                .NoActor => Term.atom(NOPROC)
+            }
+            let t = p.heap.tuple([Term.atom(DOWN), who, why])
+            p.r[to.to_u64()] = t
+            grown(vm, mut p, mut cx) }
+    }
+}

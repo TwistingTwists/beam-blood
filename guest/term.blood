@@ -1,0 +1,241 @@
+/// One representation for every guest value.
+///
+/// A [[Term]] is a tagged 64-bit word, as on the BEAM: small integers, atoms and `[]` are in the
+/// word, everything else is an offset into a [[Heap]]. A process owns one heap, which is one
+/// allocation, so ending a process frees all its terms at once however many there are.
+///
+/// Pointers are offsets, not addresses. That costs a bounds check on each read, and buys three
+/// things: this file needs no `Unsafe`, a wrong word cannot reach memory outside the heap, and a heap
+/// can be moved or copied as plain words.
+namespace guest
+
+priv const TAG_SMALL: u64 = 0
+priv const TAG_ATOM: u64 = 1
+priv const TAG_NIL: u64 = 2
+/// Offset of two words: head, tail.
+priv const TAG_CONS: u64 = 3
+/// Offset of a header and its body.
+priv const TAG_BOXED: u64 = 4
+/// First word of a boxed object: kind in bits 4 to 7, body length in words above.
+priv const TAG_HEADER: u64 = 15
+/// Left behind by [[Heap.collect]] where an object used to be.
+priv const TAG_MOVED: u64 = 14
+
+/// The body is terms.
+priv const KIND_TUPLE: u64 = 0
+/// The body is one raw word, not a term.
+priv const KIND_PID: u64 = 1
+
+@derive(Copy, Eq, Hash)
+pub struct Term { priv word: u64 }
+
+pub struct Heap { priv words: Vec<u64> }
+
+/// What a term is, as far as one word can say.
+@derive(Copy, Eq, Show)
+pub enum Kind { Small, Atom, Nil, Cons, Tuple, Pid, Bad }
+
+pub fn Term.nil() -> Term { Term { word: TAG_NIL } }
+pub fn Term.atom(index: u32) -> Term { Term { word: index.to_u64() << 4 | TAG_ATOM } }
+
+/// `None` when `n` needs more than 60 bits, which is where the BEAM switches to a bignum too.
+pub fn Term.small(n: i64) -> Option<Term> {
+    let shifted = (n.to_u64() << 4).to_i64()
+    if shifted >> 4 == n { .Some(Term { word: shifted.to_u64() | TAG_SMALL }) } else { .None }
+}
+pub fn Term.as_small(t: Term) -> Option<i64> { if t.word & 15 == TAG_SMALL { .Some(t.word.to_i64() >> 4) } else { .None } }
+pub fn Term.as_atom(t: Term) -> Option<u32> { if t.word & 15 == TAG_ATOM { .Some((t.word >> 4).to_u32()) } else { .None } }
+
+pub fn Heap.new() -> Heap { Heap { words: [] } }
+pub fn Heap.used(h: Heap) -> u64 { h.words.len() }
+
+pub fn Heap.cons(mut h: Heap, head: Term, tail: Term) -> Term {
+    let at = h.words.len()
+    h.words.push(head.word)
+    h.words.push(tail.word)
+    Term { word: at << 4 | TAG_CONS }
+}
+
+pub fn Heap.tuple(mut h: Heap, items: [Term]) -> Term {
+    let at = h.words.len()
+    h.words.push(items.len() << 8 | KIND_TUPLE << 4 | TAG_HEADER)
+    for t in items { h.words.push(t.word) }
+    Term { word: at << 4 | TAG_BOXED }
+}
+
+pub fn Heap.pid(mut h: Heap, pid: actor.Pid) -> Term {
+    let at = h.words.len()
+    h.words.push(1 << 8 | KIND_PID << 4 | TAG_HEADER)
+    h.words.push(pid.raw())
+    Term { word: at << 4 | TAG_BOXED }
+}
+
+/// The word at `at`, or a word that is no valid term if there is none. A reader that finds one says
+/// `Bad` instead of trapping.
+@inline
+priv fn word_at(h: Heap, at: u64) -> u64 { if at < h.words.len() { h.words[at] } else { TAG_MOVED } }
+
+pub fn Heap.kind(h: Heap, t: Term) -> Kind {
+    match t.word & 15 {
+        0 => .Small
+        1 => .Atom
+        2 => .Nil
+        3 => if (t.word >> 4) + 1 < h.words.len() { .Cons } else { .Bad }
+        4 => match word_at(h, t.word >> 4) & 0xff {
+            0x0f => .Tuple
+            0x1f => .Pid
+            _ => .Bad
+        }
+        _ => .Bad
+    }
+}
+
+/// Head and tail of a list cell.
+pub fn Heap.uncons(h: Heap, t: Term) -> Option<(Term, Term)> {
+    if !(h.kind(t) is .Cons) { return .None }
+    let at = t.word >> 4
+    .Some((Term { word: h.words[at] }, Term { word: h.words[at + 1] }))
+}
+
+/// Element `i` of a tuple, from 0.
+pub fn Heap.element(h: Heap, t: Term, i: u64) -> Option<Term> {
+    if !(h.kind(t) is .Tuple) { return .None }
+    let at = t.word >> 4
+    if i >= h.words[at] >> 8 { return .None }
+    .Some(Term { word: word_at(h, at + 1 + i) })
+}
+
+pub fn Heap.as_pid(h: Heap, t: Term) -> Option<actor.Pid> {
+    if h.kind(t) is .Pid { .Some(actor.Pid.from_raw(word_at(h, (t.word >> 4) + 1))) } else { .None }
+}
+
+/// Words an object at `at` takes, given the term that points to it.
+@inline
+priv fn object_len(h: Heap, t: Term) -> u64 { if t.word & 15 == TAG_CONS { 2 } else { 1 + (word_at(h, t.word >> 4) >> 8) } }
+
+@inline
+priv fn is_pointer(word: u64) -> bool { word & 15 == TAG_CONS || word & 15 == TAG_BOXED }
+
+/// Copies the object `t` points to, not what it points to in turn.
+@inline
+priv fn copy_object(mut to: Heap, from: Heap, t: Term) -> Term {
+    let at = t.word >> 4
+    let n = object_len(from, t)
+    let new_at = to.words.len()
+    for i in 0..n { to.words.push(word_at(from, at + i)) }
+    Term { word: new_at << 4 | t.word & 15 }
+}
+
+/// Copies `t` and everything it reaches into `to`. A loop over the copied words, never a recursion:
+/// a long list must not overflow the native stack. Like a BEAM message, a subterm reached twice is
+/// copied twice.
+pub fn Heap.copy_in(mut to: Heap, from: Heap, t: Term) -> Term {
+    if !is_pointer(t.word) { return t }
+    let scan = to.words.len()
+    let root = copy_object(mut to, from, t)
+    while scan < to.words.len() {
+        let w = to.words[scan]
+        if w & 15 == TAG_HEADER && (w >> 4) & 15 == KIND_PID { scan += 1 + (w >> 8) } else {
+            if is_pointer(w) { to.words[scan] = copy_object(mut to, from, Term { word: w }).word }
+            scan += 1
+        }
+    }
+    root
+}
+
+/// Moves an object to `to` unless it already went, and answers where it is.
+priv fn evacuate(mut to: Heap, mut from: Heap, t: Term) -> Term {
+    if !is_pointer(t.word) { return t }
+    let at = t.word >> 4
+    let first = word_at(from, at)
+    if first & 15 == TAG_MOVED { return Term { word: first >> 4 << 4 | t.word & 15 } }
+    let new = copy_object(mut to, from, t)
+    if at < from.words.len() { from.words[at] = new.word >> 4 << 4 | TAG_MOVED }
+    new
+}
+
+/// Drops everything `roots` do not reach, by copying what they do into a fresh heap (Cheney). Only
+/// this process's heap is touched, so a collection never stops another process.
+pub fn Heap.collect(mut h: Heap, mut roots: [Term]) {
+    let old = std.mem.replace(mut h.words, Vec.with_capacity(h.words.len() / 2 + 8))
+    let from = Heap { words: move old }
+    for i in 0..roots.len() { roots[i] = evacuate(mut h, mut from, roots[i]) }
+    let scan: u64 = 0
+    while scan < h.words.len() {
+        let w = h.words[scan]
+        if w & 15 == TAG_HEADER && (w >> 4) & 15 == KIND_PID { scan += 1 + (w >> 8) } else {
+            if is_pointer(w) { h.words[scan] = evacuate(mut h, mut from, Term { word: w }).word }
+            scan += 1
+        }
+    }
+}
+
+/// Structural equality, across heaps.
+pub fn Heap.equal(a: Heap, x: Term, b: Heap, y: Term) -> bool {
+    let todo: Vec<(Term, Term)> = [(x, y)]
+    while todo.try_pop() is .Some(pair) {
+        let (s, t) = pair
+        if !is_pointer(s.word) || !is_pointer(t.word) {
+            if s.word != t.word { return false }
+        } else {
+            let kind = a.kind(s)
+            if kind != b.kind(t) || kind is .Bad || object_len(a, s) != object_len(b, t) { return false }
+            let i = s.word >> 4
+            let j = t.word >> 4
+            if kind is .Cons {
+                todo.push((Term { word: a.words[i + 1] }, Term { word: b.words[j + 1] }))
+                todo.push((Term { word: a.words[i] }, Term { word: b.words[j] }))
+            } else if kind is .Pid {
+                if word_at(a, i + 1) != word_at(b, j + 1) { return false }
+            } else {
+                for k in 1..object_len(a, s) { todo.push((Term { word: word_at(a, i + k) }, Term { word: word_at(b, j + k) })) }
+            }
+        }
+    }
+    true
+}
+
+/// A term outside any process: a message on its way, or a reason for ending. It owns its words, so a
+/// send copies once out of the sender's heap and from there on only moves.
+///
+/// The copy lays a term out in one way only, so equal words mean equal terms.
+@derive(Eq, Hash)
+pub struct Fragment { priv words: Vec<u64>, priv root: Term }
+
+pub fn Heap.export(h: Heap, t: Term) -> Fragment {
+    let to = Heap.new()
+    let root = to.copy_in(h, t)
+    Fragment { words: move to.words, root }
+}
+
+/// Copies a fragment's term into `h`. The words are laid out for a heap of their own, so each offset
+/// moves by what `h` already holds, in one pass.
+pub fn Heap.import(mut h: Heap, move f: Fragment) -> Term {
+    let base = h.words.len()
+    // Only for a message larger than the heap: reserving for each small one would copy the heap each time.
+    if f.words.len() > base { h.words.reserve(f.words.len()) }
+    let i: u64 = 0
+    while i < f.words.len() {
+        let w = f.words[i]
+        h.words.push(moved_by(w, base))
+        i += 1
+        if w & 15 == TAG_HEADER && (w >> 4) & 15 == KIND_PID {
+            h.words.push(f.words[i])
+            i += 1
+        }
+    }
+    Term { word: moved_by(f.root.word, base) }
+}
+
+@inline
+priv fn moved_by(word: u64, base: u64) -> u64 { if is_pointer(word) { word + (base << 4) } else { word } }
+
+/// A term that is one word and needs no heap.
+pub fn Fragment.immediate(t: Term) -> Fragment { Fragment { words: [], root: if is_pointer(t.word) { Term.nil() } else { t } } }
+pub fn Fragment.root(f: Fragment) -> Term { f.root }
+/// Words it carries, which is what a send copied.
+pub fn Fragment.size(f: Fragment) -> u64 { f.words.len() }
+
+impl actor.Message for Fragment {
+    fn reclaim(move m: Fragment) {}
+}
