@@ -609,7 +609,7 @@ priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Ar
             UNIQ => l.uniq
             NEW_UNIQ => p.heap.binary(l.digest)
             // Nobody remembers who made it. The BEAM names the first process.
-            PID => p.heap.address(0x1_0000_0001)
+            PID => p.heap.address(FIRST_PROCESS)
             _ => return .None
         }
     }
@@ -655,6 +655,7 @@ priv fn native_raise(world: World, mut core: Core, mut p: Process, move a: Args)
             full.push(e)
         }
     }
+    full.truncate(std.num.max(1, core.depth).to_u64())
     let trace = p.heap.list(full, NIL)
     core.failure.trace = .Some(trace)
     core.fail_with(class, a.b)

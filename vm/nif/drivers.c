@@ -530,10 +530,10 @@ EXPORT int remove_driver_entry(ErlDrvEntry *entry)
 }
 
 /* Those that are always there. */
-extern const struct OwnDriver own_ram_files, own_programs, own_files, own_streams, own_datagrams;
+extern const struct OwnDriver own_ram_files, own_programs, own_files, own_streams, own_datagrams, own_forker;
 Word vm_nif_own_driver(uint32_t which, Word can[1])
 {
-    const struct OwnDriver *const all[] = {&own_ram_files, &own_programs, &own_files, &own_streams, &own_datagrams};
+    const struct OwnDriver *const all[] = {&own_ram_files, &own_programs, &own_files, &own_streams, &own_datagrams, &own_forker};
     struct Driver *r = new_driver(NULL, all[which]->entry);
     r->start_with = all[which]->start;
     can[0] = abilities(r);

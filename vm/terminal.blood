@@ -26,6 +26,7 @@ priv fn install_terminal(mut vm: Vm) {
     vm.act(m, "read_nif", 3, act_tty_read)
     vm.native(m, "tty_window_size", 1, tty_window_size)
     vm.native(m, "sizeof_wchar", 0, tty_wide_size)
+    vm.act(m, "wcwidth", 1, act_tty_width)
     // What sort of terminal it is, by the old library and by the new one.
     vm.native(m, "tgetent_nif", 1, tty_no_description)
     vm.native(m, "setupterm_nif", 0, tty_no_description)
@@ -66,6 +67,16 @@ priv fn tty_init(world: World, mut core: Core, mut p: Process, move a: Args) -> 
 priv fn tty_locale(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = tty_file(p.heap, a.a)?
     .Some(truth(core.terminal.utf8))
+}
+/// How many columns a character takes.
+priv fn act_tty_width(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let c = a.a.as_small()?
+    if c > 0x7fff_ffff || c < -0x8000_0000 { return .None }
+    if !world.has_gate { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])) }
+    core.outside = .Width { character: (c & 0xffff_ffff).to_u32() }
+    p.pause = true
+    .None
 }
 priv fn tty_encoding(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = tty_file(p.heap, a.a)?

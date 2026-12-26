@@ -296,6 +296,14 @@ static void wait_there(int64_t ns)
 }
 #endif
 
+/* For a thread that has no question but news. */
+void wake_from_outside(void)
+{
+    pthread_mutex_lock(&queue_lock);
+    wake_engine();
+    pthread_mutex_unlock(&queue_lock);
+}
+
 bool on_seat(void) { return seat && seat->active; }
 
 static void enqueue(struct Question *q)
@@ -477,7 +485,7 @@ uint32_t vm_nif_rest(int64_t ns, int file)
         pthread_cond_signal(&file_wanted);
     }
     asleep = true;
-    if (ns && !queued && !readable) wait_there(ns);
+    if (ns && !queued && !readable && !signal_came()) wait_there(ns);
     asleep = false;
     bool ready = file >= 0 && readable;
     if (ready) readable = false;

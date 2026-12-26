@@ -1,0 +1,210 @@
+/// Where the code of modules is, and that the place of a purged one is used again.
+///
+/// The [[World]] has ten tables: instructions, and what they refer to by number. A module has a range of each, its [[Room]]. The rooms
+/// have the same order in all of them, and together they are the tables. A module is loaded into tables of its own, the [[Pages]], as if
+/// they lay in the room it will get. Which one that is has to be known before, because the numbers in the instructions say so. Only how
+/// many instructions there will be is known then. So a room that turns out to be too small in another table is a wrong guess, and the
+/// instructions are made a second time.
+///
+/// Constants that do not fit in a word are among the [[Literals]], and any term of any process may lead to them, also when the module is
+/// long gone. Nobody looks for those terms. But if the same constants come again, they get the same place: [[settle_literals]]. The same
+/// holds for the [[Lambda]]s, and there the BEAM does it too: a fun works again when the same version of its module is back.
+namespace vm
+
+/// The tables of one module while it is loaded.
+priv struct Pages {
+    code: Vec<Op>, matches: Vec<Match>, fields: Vec<Field>, segments: Vec<Segment>, lists: Vec<u32>, constants: Vec<u64>, strings: Vec<u8>,
+    functions: Vec<Function>, places: Vec<Place>, files: Vec<str>,
+}
+fn Pages.new() -> Pages { Pages { code: [], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [], functions: [], places: [], files: [] } }
+
+/// A place in each table, or how much of each.
+@derive(Copy, Eq)
+priv struct Corner { code: u32, matches: u32, fields: u32, segments: u32, lists: u32, constants: u32, strings: u32, functions: u32, places: u32, files: u32 }
+
+/// The unit of a room that is free, and of one with instructions that belong to no module.
+priv const NOBODY: u32 = 0xffff_ffff
+priv const NO_MODULE: u32 = 0xffff_fffe
+
+@derive(Copy)
+priv struct Room { from: Corner, to: Corner, unit: u32 }
+
+priv fn size_of_pages(p: Pages) -> Corner {
+    Corner {
+        code: p.code.len().to_u32(), matches: p.matches.len().to_u32(), fields: p.fields.len().to_u32(), segments: p.segments.len().to_u32(), lists: p.lists.len().to_u32(), constants: p.constants.len().to_u32(),
+        strings: p.strings.len().to_u32(), functions: p.functions.len().to_u32(), places: p.places.len().to_u32(), files: p.files.len().to_u32(),
+    }
+}
+/// Where the tables end.
+fn World.extent(w: World) -> Corner {
+    Corner {
+        code: w.code.len().to_u32(), matches: w.matches.len().to_u32(), fields: w.fields.len().to_u32(), segments: w.segments.len().to_u32(), lists: w.lists.len().to_u32(), constants: w.constants.len().to_u32(),
+        strings: w.strings.len().to_u32(), functions: w.functions.len().to_u32(), places: w.places.len().to_u32(), files: w.files.len().to_u32(),
+    }
+}
+fn Corner.plus(a: Corner, b: Corner) -> Corner {
+    Corner {
+        code: a.code + b.code, matches: a.matches + b.matches, fields: a.fields + b.fields, segments: a.segments + b.segments, lists: a.lists + b.lists, constants: a.constants + b.constants,
+        strings: a.strings + b.strings, functions: a.functions + b.functions, places: a.places + b.places, files: a.files + b.files,
+    }
+}
+/// Whether something that ends at `a` is within what ends at `b`, in every table.
+fn Corner.is_within(a: Corner, b: Corner) -> bool {
+    a.code <= b.code && a.matches <= b.matches && a.fields <= b.fields && a.segments <= b.segments && a.lists <= b.lists && a.constants <= b.constants
+        && a.strings <= b.strings && a.functions <= b.functions && a.places <= b.places && a.files <= b.files
+}
+
+/// Where a module with so much of each could go: the first free room that has as much, or behind everything.
+priv fn room_for(world: World, size: Corner) -> Corner {
+    if world.free_rooms > 0 { for r in world.rooms { if r.unit == NOBODY && r.from.plus(size).is_within(r.to) { return r.from } } }
+    world.extent()
+}
+
+/// Moves what is new to `at` in a table, which ends there or has room.
+priv fn move_in<T: std.Copy + std.Storable>(mut table: Vec<T>, at: u32, move new: Vec<T>) {
+    let at = at.to_u64()
+    if at == table.len() { return table.append_copy(new) }
+    table.items.copy_from_slice(at, new, 0, new.len())
+}
+
+/// Puts the tables of a module where [[room_for]] said.
+priv fn settle_pages(mut world: World, at: Corner, move new: Pages, unit: u32) -> Room {
+    let end = at.plus(size_of_pages(new))
+    let Pages { code, matches, fields, segments, lists, constants, strings, functions, places, files } = move new
+    let room = Room { from: at, to: end, unit }
+    // Behind everything, or into a free room, whose rest stays free.
+    let i = world.room_at(at.code)
+    if i == world.rooms.len() { world.rooms.push(room) } else {
+        let rest = Room { from: end, to: world.rooms[i].to, unit: NOBODY }
+        world.rooms[i] = room
+        if rest.from == rest.to { world.free_rooms -= 1 } else { let _ = try world.rooms.insert(i + 1, rest) }
+    }
+    move_in(mut world.code, at.code, move code)
+    move_in(mut world.matches, at.matches, move matches)
+    move_in(mut world.fields, at.fields, move fields)
+    move_in(mut world.segments, at.segments, move segments)
+    move_in(mut world.lists, at.lists, move lists)
+    move_in(mut world.constants, at.constants, move constants)
+    move_in(mut world.strings, at.strings, move strings)
+    move_in(mut world.functions, at.functions, move functions)
+    move_in(mut world.places, at.places, move places)
+    let k = at.files.to_u64()
+    for name in move files {
+        if k == world.files.len() { world.files.push(move name) } else { world.files[k] = move name }
+        k += 1
+    }
+    room
+}
+
+/// The number of the room that has this instruction, or how many there are.
+fn World.room_at(world: World, pc: u32) -> u64 {
+    let low: u64 = 0
+    let high = world.rooms.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if world.rooms[middle].to.code <= pc { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The room of the module that has this instruction.
+fn World.module_room(world: World, pc: u32) -> Option<Room> {
+    let i = world.room_at(pc)
+    if i == world.rooms.len() { return .None }
+    let r = world.rooms[i]
+    if pc < r.from.code || r.unit >= NO_MODULE { .None } else { .Some(r) }
+}
+
+/// The place for instructions of the engine's own, behind everything. They stay.
+priv fn note_blocks(mut world: World, from: Corner) { world.rooms.push(Room { from, to: world.extent(), unit: NO_MODULE }) }
+
+/// Nothing runs the code there any more, and nothing leads to it.
+priv fn leave_room(mut world: World, pc: u32) {
+    let i = world.room_at(pc)
+    if i == world.rooms.len() || world.rooms[i].unit == NOBODY { return }
+    world.rooms[i].unit = NOBODY
+    world.free_rooms += 1
+    for k in world.rooms[i].from.files..world.rooms[i].to.files { world.files[k.to_u64()] = "" }
+    // Free rooms side by side are one.
+    if i + 1 < world.rooms.len() { if world.rooms[i + 1].unit == NOBODY { join_rooms(mut world, i) } }
+    if i > 0 { if world.rooms[i - 1].unit == NOBODY {
+        i -= 1
+        join_rooms(mut world, i)
+    } }
+    if i + 1 < world.rooms.len() { return }
+    let end = world.rooms[i].from
+    let _ = world.rooms.try_pop()
+    world.free_rooms -= 1
+    world.code.truncate(end.code.to_u64())
+    world.matches.truncate(end.matches.to_u64())
+    world.fields.truncate(end.fields.to_u64())
+    world.segments.truncate(end.segments.to_u64())
+    world.lists.truncate(end.lists.to_u64())
+    world.constants.truncate(end.constants.to_u64())
+    world.strings.truncate(end.strings.to_u64())
+    world.functions.truncate(end.functions.to_u64())
+    world.places.truncate(end.places.to_u64())
+    world.files.truncate(end.files.to_u64())
+}
+priv fn join_rooms(mut world: World, i: u64) {
+    world.rooms[i].to = world.rooms[i + 1].to
+    let _ = world.rooms.try_remove(i + 1)
+    world.free_rooms -= 1
+}
+
+// ---- what is found again by what it contains
+
+/// A part of the [[Literals]]: words and bytes.
+@derive(Copy, Eq)
+priv struct Shelf { word: u64, words: u64, byte: u64, bytes: u64 }
+
+/// The words of a part as they would be if it were the only one.
+priv fn settled(l: Literals, s: Shelf) -> Vec<u64> {
+    let all = l.words.slice(s.word, s.word + s.words)
+    let i: u64 = 0
+    while i < all.len() {
+        let w = all[i]
+        if is_pointer(w) && w & LITERAL != 0 { if w >> 4 >= s.word { all[i] = w - (s.word << 4) } } else if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+            if w >> 4 & 15 == KIND_CHUNK { all[i + 1] -= s.byte }
+            i += w >> 8
+        }
+        i += 1
+    }
+    all
+}
+
+/// What a module has put among the literals gets the place of the same ones of a module that is gone, if there are any.
+priv fn settle_literals(mut l: Literals, mut spare: Map<u64, Vec<Shelf>>, new: Shelf) -> Shelf {
+    if new.words == 0 || spare.is_empty() { return new }
+    let words = settled(l, new)
+    let hash = shelf_hash(words, l.bytes[new.byte..new.byte + new.bytes])
+    let .Some(all) = spare.get_cloned(hash) else { return new }
+    for k in 0..all.len() {
+        let s = all[k]
+        if s.words != new.words || s.bytes != new.bytes || !std.slice.eq(l.bytes[s.byte..s.byte + s.bytes], l.bytes[new.byte..new.byte + new.bytes]) || !std.slice.eq(settled(l, s), words) { continue }
+        let _ = all.try_remove(k)
+        if all.is_empty() { let _ = spare.remove(hash) } else { let _ = spare.insert(hash, move all) }
+        l.words.truncate(new.word)
+        l.bytes.truncate(new.byte)
+        return s
+    }
+    new
+}
+/// The module is gone, and its literals wait for another one that has the same.
+priv fn leave_literals(l: Literals, mut spare: Map<u64, Vec<Shelf>>, s: Shelf) {
+    if s.words == 0 { return }
+    let hash = shelf_hash(settled(l, s), l.bytes[s.byte..s.byte + s.bytes])
+    let all = spare.get_cloned(hash) ?? []
+    all.push(s)
+    let _ = spare.insert(hash, move all)
+}
+@overflow(wrap)
+priv fn shelf_hash(words: [u64], bytes: [u8]) -> u64 {
+    let sum = words.len() * 0x9e37_79b9_7f4a_7c15 + bytes.len()
+    for w in words {
+        sum = (sum ^ w) * 0x0000_0100_0000_01b3
+        sum ^= sum >> 29
+    }
+    for b in bytes { sum = (sum ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+    sum
+}

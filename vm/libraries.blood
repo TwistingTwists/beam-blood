@@ -41,6 +41,12 @@ pub shareable service Gate {
     fn files(mut to: [u64])
     /// A function of the C library, by the number of its [[Curve]].
     fn curve(f: u32, x: f64, y: f64) -> f64
+    /// How many columns of a terminal a character takes in the language of the user, or -1 if it cannot be shown.
+    fn width(character: u32) -> i32
+    /// What this one of [[SIGNALS]] does from now on, by the number of its [[Reaction]], and those that have come since the last
+    /// time, one bit for each.
+    fn catch_signal(which: u32, how: u32)
+    fn signals() -> u32
 }
 
 /// Not a function of a library: [[run]] wants to know what time it is, and goes on in the same turn.
@@ -80,6 +86,10 @@ priv enum Outside {
     Files { for_tests: bool },
     /// Ask the C library for a function of `math`.
     Curve { f: u32, x: f64, y: f64 },
+    /// Ask the C library how wide a character is.
+    Width { character: u32 },
+    /// Say what a signal of the operating system does.
+    Signal { which: u32, how: Reaction },
 }
 
 /// A library that a module has loaded.
@@ -195,6 +205,8 @@ priv fn answer_aside(world: World, mut core: Core, mut h: Heap, code: u32, mut c
 /// Does what has to be done for libraries apart from any call: ending resources, telling them of processes that have ended,
 /// answering their threads. The host calls this now and then, and each turn does at its end.
 pub fn Vm.work_off(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    let signals = Gate.signals()
+    if signals != 0 { vm.core.tell_of_signals(mut cx, signals) }
     while vm.core.gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
     let h = Heap.new()
     std.mem.swap(mut vm.core.literals, mut h.literals)
@@ -698,6 +710,16 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
                 p.keep(0, t)
                 take_saved(mut vm.core, mut p)
             }
+            .Width { character } => {
+                let n = Gate.width(character)
+                p.keep(0, if n < 0 { p.heap.tuple([atom(ERROR), atom(vm.core.atoms.intern("not_printable"))]) } else { count(n.to_u64()) })
+                take_saved(mut vm.core, mut p)
+            }
+            .Signal { which, how } => {
+                Gate.catch_signal(which, reaction_number(how))
+                p.keep(0, atom(OK))
+                take_saved(mut vm.core, mut p)
+            }
             .Load => {
                 let t = load_library(vm.world, mut vm.core, mut p, mut cx)
                 p.keep(0, t)
@@ -832,18 +854,9 @@ priv fn drop_library(mut core: Core, unit: u32) {
         let _ = core.libraries.try_remove(i)
         break
     }
-    for i in 0..core.foreign.len() { if core.foreign[i].unit == unit { core.foreign[i].address = 0 } }
 }
 
 /// Which of [[World.modules]] the instruction at `pc` belongs to.
 priv fn World.unit_at(world: World, pc: u32) -> Option<u32> {
-    let pc = world.home(pc)
-    for i in 0..world.modules.len() {
-        let m = world.modules[i]
-        if m.functions == m.functions_end { continue }
-        let from = world.functions[m.functions].from
-        let to = if m.functions_end < world.functions.len() { world.functions[m.functions_end].from } else { world.code.len().to_u32() }
-        if pc >= from && pc < to { return .Some(i.to_u32()) }
-    }
-    .None
+    .Some(world.module_room(world.home(pc))?.unit)
 }

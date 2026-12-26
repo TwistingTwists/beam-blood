@@ -38,11 +38,17 @@ priv struct Loader {
     imports: Vec<u32>,
     /// Where each label is.
     labels: Vec<u32>,
-    /// First of the module's lambdas and strings.
+    /// The tables it fills, and where they will be. See [[Room]].
+    out: Pages,
+    base: Corner,
+    /// Its number in [[World.modules]], and that of its first lambda.
+    unit: u32,
     lambdas: u32,
-    strings: u64,
-    /// Where constants already are.
+    /// Where constants already are, and which of them lead to a literal.
     constants: Map<u64, u32>,
+    led: Vec<u32>,
+    /// The numbers in [[Core.foreign]] of its functions that a library may take over.
+    foreign: Vec<u32>,
     /// Lends the literals to [[Heap]]'s functions.
     heap: Heap,
     /// Operands of the current instruction, and how far they have been read.
@@ -51,7 +57,6 @@ priv struct Loader {
     opcode: u64,
     /// What `line` instructions refer to.
     positions: Vec<beam.Position>,
-    files: u32,
     /// The function that has to run before the module can be used: its number in [[World.functions]].
     on_load: Option<u64>,
 }
@@ -76,23 +81,30 @@ pub fn Vm.load_as(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> u32 f
 fn Vm.prepare(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> Prepared fails { LoadError } {
     let m = beam.Module.parse(file) catch { e => fail .Malformed(e) }
     let l = Loader {
-        atoms: [], module: 0, literals: [], imports: [], labels: std.Vec.filled(m.code.labels, 0), lambdas: vm.world.lambdas.len().to_u32(),
-        strings: vm.world.strings.len(), constants: Map.new(), heap: Heap { literals: std.mem.replace(mut vm.core.literals, Literals.new()), ..Heap.new() },
-        operands: [], next: 0, opcode: 0, positions: [], files: 0, on_load: .None,
+        atoms: [], module: 0, literals: [], imports: [], labels: std.Vec.filled(m.code.labels, 0), out: Pages.new(), base: vm.world.extent(),
+        unit: if vm.world.free_units.is_empty() { vm.world.modules.len().to_u32() } else { vm.world.free_units[vm.world.free_units.len() - 1] }, lambdas: 0,
+        constants: Map.new(), led: [], foreign: [], heap: Heap { literals: std.mem.replace(mut vm.core.literals, Literals.new()), ..Heap.new() },
+        operands: [], next: 0, opcode: 0, positions: [], on_load: .None,
     }
-    let code = vm.world.code.len()
-    let functions = vm.world.functions.len()
-    let places = vm.world.places.len()
-    let foreign = vm.core.foreign.len()
+    let words = l.heap.literals.words.len()
+    let bytes = l.heap.literals.bytes.len()
     let answer = try load_module(mut vm, mut l, m, file, path, name)
     if answer is .Err(_) {
-        vm.world.code.truncate(code)
-        vm.world.functions.truncate(functions)
-        vm.world.places.truncate(places)
-        vm.core.foreign.truncate(foreign)
+        l.heap.literals.words.truncate(words)
+        l.heap.literals.bytes.truncate(bytes)
+        leave_foreign(mut vm.core, mut l.foreign)
     }
     vm.core.literals = std.mem.replace(mut l.heap.literals, Literals.new())
     answer?
+}
+
+/// Libraries take nothing over there any more.
+priv fn leave_foreign(mut core: Core, mut all: Vec<u32>) {
+    for i in all {
+        core.foreign[i.to_u64()] = Foreign { function: 0, unit: NOBODY, arity: 0, address: 0, library: 0 }
+        core.free_foreign.push(i)
+    }
+    all.clear()
 }
 
 /// The modules that are part of the BEAM itself, in the order in which it loads them. The numbers of their atoms follow from that.
@@ -111,7 +123,11 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     for name in m.atoms.names { l.atoms.push(vm.core.atoms.intern(name)) }
     l.module = l.atoms[0]
     if wanted is .Some(w) && w != l.module { fail .WrongName }
-    vm.world.strings.push_bytes(m.strings.contents(file))
+    let digest = module_md5(m, file)
+    let funs: u64 = if m.lambdas is .Some(all) { all.len() } else { 0 }
+    let known = flock_at(vm.world, l.module, digest)
+    if known is .Some(k) { l.lambdas = vm.world.flocks[k].first } else { l.lambdas = vm.world.lambdas.len().to_u32() }
+    let shelf = Shelf { word: l.heap.literals.words.len(), words: 0, byte: l.heap.literals.bytes.len(), bytes: 0 }
     let literals = m.literal_bytes(file) catch { e => fail .Malformed(e) }
     for bytes in literals {
         let .Some(t) = read_literal(mut vm, mut l, bytes) else { fail .BadLiteral }
@@ -123,24 +139,44 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         l.imports.push(export)
     }
     let lines = m.positions(file) catch { e => fail .Malformed(e) }
-    l.files = vm.world.files.len().to_u32()
-    for name in lines.files { vm.world.files.push(if name.is_empty() { "${vm.core.atoms.name(l.module)}.erl" } else { name.clone() }) }
     // The BEAM has its own modules without lines, and a trace shows that.
     if !is_preloaded(vm.core.atoms.name(l.module)) { l.positions = lines.items }
 
-    let start = vm.world.code.len()
-    place_labels(mut l, m, file, start) catch { e => fail .Malformed(e) }
-    let functions = vm.world.functions.len()
+    // Where it goes depends on how large it will be, and what it will say depends on where it goes.
+    let files: Vec<str> = []
+    for name in lines.files { files.push(if name.is_empty() { "${vm.core.atoms.name(l.module)}.erl" } else { name.clone() }) }
+    let strings = m.strings.contents(file)
+    let size = place_labels(mut l, m, file) catch { e => fail .Malformed(e) }
+    let words = l.heap.literals.words.len()
+    let bytes = l.heap.literals.bytes.len()
+    l.out.strings.push_bytes(strings)
+    l.out.files = files.clone()
+    l.base = room_for(vm.world, Corner { code: size, ..size_of_pages(l.out) })
+    move_labels(mut l.labels, 1, l.base.code)
     translate(mut vm, mut l, m, file)?
+    let at = room_for(vm.world, size_of_pages(l.out))
+    if at != l.base {
+        // Too large for the room in another table.
+        move_labels(mut l.labels, l.base.code, at.code)
+        l.base = at
+        l.out = Pages.new()
+        l.out.strings.push_bytes(strings)
+        l.out.files = files.clone()
+        l.constants = Map.new()
+        l.led = []
+        l.heap.literals.words.truncate(words)
+        l.heap.literals.bytes.truncate(bytes)
+        leave_foreign(mut vm.core, mut l.foreign)
+        translate(mut vm, mut l, m, file)?
+    }
 
-    let uniq: u64 = 0
+    let lambdas: Vec<Lambda> = []
     if m.lambdas is .Some(all) {
         for f in all {
             if f.free > f.arity || f.arity > 255 { fail .BadArity }
-            uniq = f.old_uniq
-            vm.world.lambdas.push(Lambda {
-                module: l.module, function: l.atoms[f.function - 1], unit: vm.world.modules.len().to_u32(), arity: (f.arity - f.free).to_u32(), free: f.free.to_u32(),
-                index: f.index.to_u32(), uniq, code: l.labels[f.label],
+            lambdas.push(Lambda {
+                module: l.module, function: l.atoms[f.function - 1], unit: l.unit, flock: (known ?? vm.world.flocks.len()).to_u32(), arity: (f.arity - f.free).to_u32(), free: f.free.to_u32(),
+                index: f.index.to_u32(), uniq: f.old_uniq, code: l.labels[f.label],
             })
         }
     }
@@ -153,22 +189,49 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         let _ = exported.insert(export_key(l.module, l.atoms[e.function - 1], e.arity.to_u32()), true)
         targets.push((id, l.labels[e.label]))
     }
-    for i in functions..vm.world.functions.len() {
-        let f = vm.world.functions[i]
+    for i in 0..l.out.functions.len() {
+        let f = l.out.functions[i]
         let key = export_key(f.module, f.function, f.arity)
-        vm.world.functions[i].exported = exported.contains(key)
+        l.out.functions[i].exported = exported.contains(key)
         // OTP's runtime starts these when it boots.
-        if !vm.world.booted && l.on_load is .None && f.function == loads && f.arity == 0 && vm.world.hosted.contains(l.module) { l.on_load = .Some(i) }
+        if !vm.world.booted && l.on_load is .None && f.function == loads && f.arity == 0 && vm.world.hosted.contains(l.module) { l.on_load = .Some(l.base.functions.to_u64() + i) }
         // Calls from within the module reach what this engine has itself, too.
-        if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { vm.world.code[f.from.to_u64() + 1] = .Builtin { export } } }
+        if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { l.out.code[(f.from - l.base.code).to_u64() + 1] = .Builtin { export } } }
     }
-    if vm.world.ahead > 0 { refine(mut vm.world.code, vm.world.constants, start) }
+    if vm.world.ahead > 0 { refine(mut l.out.code, l.out.constants, l.base.constants) }
     let attributes = chunk_term(mut vm, mut l, m, file, b"Attr")
     let compile = chunk_term(mut vm, mut l, m, file, b"CInf")
-    let unit = vm.world.modules.len().to_u32()
-    vm.world.modules.push(Loaded { name: l.module, functions, functions_end: vm.world.functions.len(), attributes, compile, md5: module_md5(m, file), path: path.clone() })
-    Prepared { number: 0, module: l.module, unit, targets: move targets, on_load: l.on_load }
+
+    // Nothing can go wrong from here on.
+    shelf.words = l.heap.literals.words.len() - shelf.word
+    shelf.bytes = l.heap.literals.bytes.len() - shelf.byte
+    let there = settle_literals(mut l.heap.literals, mut vm.core.spare_literals, shelf)
+    if there != shelf {
+        let by = shelf.word - there.word << 4
+        for i in l.led { l.out.constants[i.to_u64()] -= by }
+        if is_pointer(attributes.word) { attributes = Term { word: attributes.word - by } }
+        if is_pointer(compile.word) { compile = Term { word: compile.word - by } }
+    }
+    if known is .Some(k) { for i in 0..funs { vm.world.lambdas[l.lambdas.to_u64() + i] = lambdas[i] } } else if funs > 0 {
+        vm.world.lambdas.append_copy(lambdas)
+        note_flock(mut vm.world, Flock { module: l.module, digest: digest.clone(), first: l.lambdas, n: funs.to_u32() })
+    }
+    let room = settle_pages(mut vm.world, l.base, std.mem.replace(mut l.out, Pages.new()), l.unit)
+    let exports: Vec<u32> = []
+    for t in targets { exports.push(t.0) }
+    let new = Loaded {
+        name: l.module, code: room.from.code, code_end: room.to.code, functions: room.from.functions.to_u64(), functions_end: room.to.functions.to_u64(), attributes, compile, md5: move digest, path: path.clone(),
+        exports: move exports, foreign: std.mem.replace(mut l.foreign, []), lambdas: l.lambdas, lambdas_end: l.lambdas + funs.to_u32(), literals: there,
+    }
+    if l.unit.to_u64() == vm.world.modules.len() { vm.world.modules.push(move new) } else {
+        vm.world.modules[l.unit.to_u64()] = move new
+        let _ = vm.world.free_units.try_pop()
+    }
+    Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, on_load: l.on_load }
 }
+
+/// After [[place_labels]], or for another room. 0 is no place.
+priv fn move_labels(mut labels: Vec<u32>, from: u32, to: u32) { for i in 0..labels.len() { if labels[i] != 0 { labels[i] = labels[i] - from + to } } }
 
 /// The checksum of a module over everything that makes a difference when it runs, as `beam_lib:md5/1`.
 priv fn module_md5(m: beam.Module, file: [u8]) -> Vec<u8> {
@@ -236,9 +299,10 @@ priv fn is_second_label(opcode: u64, mut labels: u64) -> bool {
 }
 
 /// The first pass: every instruction becomes exactly one, except the silent ones and those for [[is_second_label]].
-priv fn place_labels(mut l: Loader, m: beam.Module, file: [u8], start: u64) fails { beam.Malformed } {
+/// Answers how many there will be. They are counted from 1 for now.
+priv fn place_labels(mut l: Loader, m: beam.Module, file: [u8]) -> u32 fails { beam.Malformed } {
     let w = m.walk(file)
-    let pc = start
+    let pc: u64 = 1
     let operands: Vec<beam.Operand> = []
     let labels: u64 = 0
     while w.next(mut operands)? is .Some(op) {
@@ -246,6 +310,7 @@ priv fn place_labels(mut l: Loader, m: beam.Module, file: [u8], start: u64) fail
         if op == 1 { if operands[0] is .Unsigned(n) { l.labels[n] = pc.to_u32() } }
         if !is_silent(op) { pc += 1 }
     }
+    (pc - 1).to_u32()
 }
 
 /// The second pass. Now that every label has a place, each instruction can be written in full.
@@ -257,31 +322,34 @@ priv fn translate(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8]) fails {
         let .Some(opcode) = op else { return }
         l.next = 0
         l.opcode = opcode
-        if is_second_label(opcode, mut labels) { vm.world.code.push(.Jump { to: vm.world.code.len().to_u32() + 1 }) }
+        if is_second_label(opcode, mut labels) { l.out.code.push(.Jump { to: l.pc() + 1 }) }
         if opcode == 149 {
-            if vm.world.functions.is_empty() { fail wrong(l) }
-            l.on_load = .Some(vm.world.functions.len() - 1)
+            if l.out.functions.is_empty() { fail wrong(l) }
+            l.on_load = .Some(l.base.functions.to_u64() + l.out.functions.len() - 1)
         }
         if opcode == 153 { note_line(mut vm, mut l)? } else if !is_silent(opcode) {
             let made = instruction(mut vm, mut l, file)?
-            let n = vm.world.code.len()
+            let n = l.out.code.len()
             // What a function does last is a call that needs no frame, also if it calls a fun. The two steps stay, because
             // something else may lead there.
-            if made is .Return && vm.world.code[n - 1] is .Deallocate { words } && vm.world.code[n - 2] is .CallFun { fun, arity } { vm.world.code[n - 2] = .CallFunLast { fun, arity, words } }
-            vm.world.code.push(made)
+            if made is .Return && n >= 2 && l.out.code[n - 1] is .Deallocate { words } && l.out.code[n - 2] is .CallFun { fun, arity } { l.out.code[n - 2] = .CallFunLast { fun, arity, words } }
+            l.out.code.push(made)
         }
     }
 }
 
+/// The place of the next instruction.
+fn Loader.pc(l: Loader) -> u32 { l.base.code + l.out.code.len().to_u32() }
+
 priv fn note_line(mut vm: Vm, mut l: Loader) fails { LoadError } {
     let n = number(mut l)?
-    let from = vm.world.code.len().to_u32()
+    let from = l.pc()
     if n == 0 || n > l.positions.len() {
-        vm.world.places.push(Place { from, file: 0, line: 0 })
+        l.out.places.push(Place { from, file: 0, line: 0 })
         return
     }
     let p = l.positions[n - 1]
-    vm.world.places.push(Place { from, file: l.files + p.file.to_u32(), line: p.line.to_u32() })
+    l.out.places.push(Place { from, file: l.base.files + p.file.to_u32(), line: p.line.to_u32() })
 }
 
 @cold
@@ -377,18 +445,19 @@ priv fn constant_term(mut l: Loader, x: beam.Operand, file: [u8]) -> Term fails 
 /// The operand for a constant. Each word is stored once for a module.
 priv fn constant(mut vm: Vm, mut l: Loader, t: Term) -> u32 {
     if l.constants.lookup(t.word) is .Some(o) { return o }
-    let o = vm.world.constants.len().to_u32() << 2 | IN_CONSTANTS
-    vm.world.constants.push(t.word)
+    if is_pointer(t.word) { l.led.push(l.out.constants.len().to_u32()) }
+    let o = l.base.constants + l.out.constants.len().to_u32() << 2 | IN_CONSTANTS
+    l.out.constants.push(t.word)
     let _ = l.constants.insert(t.word, o)
     o
 }
 
 /// Copies the operands of a list to [[Vm.lists]] and answers where they start.
 priv fn values(mut vm: Vm, mut l: Loader, file: [u8], n: u64) -> u32 fails { LoadError } {
-    let at = vm.world.lists.len().to_u32()
+    let at = l.base.lists + l.out.lists.len().to_u32()
     for _ in 0..n {
         let o = value(mut vm, mut l, file)?
-        vm.world.lists.push(o)
+        l.out.lists.push(o)
     }
     at
 }
@@ -431,8 +500,8 @@ priv fn field(mut vm: Vm, mut l: Loader, file: [u8], kind: FieldKind) -> Op fail
     f.how = layout(mut vm, mut l, file)?
     // The instructions that skip a character have no register for it.
     if l.next < l.operands.len() { f.to = value(mut vm, mut l, file)? }
-    vm.world.fields.push(f)
-    .BitsField { a, field: (vm.world.fields.len() - 1).to_u32(), miss: fail_at }
+    l.out.fields.push(f)
+    .BitsField { a, field: l.base.fields + l.out.fields.len().to_u32() - 1, miss: fail_at }
 }
 
 /// A size, or [[NO_SIZE]] for the atoms `all` and `undefined`.
@@ -447,7 +516,7 @@ priv fn size_operand(mut vm: Vm, mut l: Loader, file: [u8]) -> u32 fails { LoadE
 priv fn matches(mut vm: Vm, mut l: Loader, file: [u8], a: u32, fail_at: u32) -> Op fails { LoadError } {
     let n = list_length(mut l)?
     let end = l.next + n
-    let at = vm.world.matches.len()
+    let at = l.out.matches.len()
     while l.next < end {
         let .Some(name) = peek_atom(l) else { fail wrong(l) }
         l.next += 1
@@ -487,14 +556,14 @@ priv fn matches(mut vm: Vm, mut l: Loader, file: [u8], a: u32, fail_at: u32) -> 
             }
             _ => fail wrong(l)
         }
-        vm.world.matches.push(step)
+        l.out.matches.push(step)
     }
-    .BitsMatch { a, at: at.to_u32(), n: (vm.world.matches.len() - at).to_u32(), miss: fail_at }
+    .BitsMatch { a, at: l.base.matches + at.to_u32(), n: (l.out.matches.len() - at).to_u32(), miss: fail_at }
 }
 
 priv fn segments(mut vm: Vm, mut l: Loader, file: [u8], to: u32, fail_at: u32) -> Op fails { LoadError } {
     let n = list_length(mut l)? / 6
-    let at = vm.world.segments.len().to_u32()
+    let at = l.base.segments + l.out.segments.len().to_u32()
     for _ in 0..n {
         let .Some(name) = peek_atom(l) else { fail wrong(l) }
         l.next += 1
@@ -513,14 +582,14 @@ priv fn segments(mut vm: Vm, mut l: Loader, file: [u8], to: u32, fail_at: u32) -
         let unit = number(mut l)?
         let how = layout(mut vm, mut l, file)?
         if kind is .Text {
-            let from = (l.strings + number(mut l)?).to_u32()
+            let from = l.base.strings + number(mut l)?.to_u32()
             // The size is written as an integer here.
             let size = match take(mut l)? { .Integer(n) => n.to_u32(), .Unsigned(n) => n.to_u32(), _ => fail wrong(l) }
-            vm.world.segments.push(Segment { kind, from, size, unit: 8, little: false, number: place })
+            l.out.segments.push(Segment { kind, from, size, unit: 8, little: false, number: place })
         } else {
             let from = value(mut vm, mut l, file)?
             let size = size_operand(mut vm, mut l, file)?
-            vm.world.segments.push(Segment { kind, from, size, unit, little: how.little, number: place })
+            l.out.segments.push(Segment { kind, from, size, unit, little: how.little, number: place })
         }
     }
     .BitsBuild { at, n: n.to_u32(), to, miss: fail_at }
@@ -540,10 +609,11 @@ priv fn select(mut vm: Vm, mut l: Loader, file: [u8], arity: bool) -> Op fails {
         pairs.push((word, place(mut l)?.to_u64()))
     }
     pairs.sort_by { x, y => x.0.cmp(y.0) }
-    let at = vm.world.constants.len().to_u32()
+    let at = l.base.constants + l.out.constants.len().to_u32()
     for p in pairs {
-        vm.world.constants.push(p.0)
-        vm.world.constants.push(p.1)
+        if !arity && is_pointer(p.0) { l.led.push(l.out.constants.len().to_u32()) }
+        l.out.constants.push(p.0)
+        l.out.constants.push(p.1)
     }
     let n = n.to_u32()
     if arity { .SelectArity { a, at, n, miss: fail_at } } else if plain { .Select { a, at, n, miss: fail_at } } else { .SelectAny { a, at, n, miss: fail_at } }
@@ -621,14 +691,19 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let .Atom(_) = module else { fail wrong(l) }
             let .Atom(n) = name else { fail wrong(l) }
             if arity > 255 { fail .BadArity }
-            vm.world.functions.push(Function { from: vm.world.code.len().to_u32(), module: l.module, function: l.atoms[n - 1], arity, exported: false })
-            .Entry { function: (vm.world.functions.len() - 1).to_u32() }
+            l.out.functions.push(Function { from: l.pc(), module: l.module, function: l.atoms[n - 1], arity, exported: false })
+            .Entry { function: l.base.functions + l.out.functions.len().to_u32() - 1 }
         }
         3 => .Nothing
         // A library may take over the function that begins here.
         179 => {
-            vm.core.foreign.push(Foreign { function: (vm.world.functions.len() - 1).to_u32(), unit: vm.world.modules.len().to_u32(), arity: vm.world.functions[vm.world.functions.len() - 1].arity, address: 0, library: 0 })
-            .Foreign { entry: (vm.core.foreign.len() - 1).to_u32() }
+            if l.out.functions.is_empty() { fail wrong(l) }
+            let n = l.out.functions.len() - 1
+            let new = Foreign { function: l.base.functions + n.to_u32(), unit: l.unit, arity: l.out.functions[n].arity, address: 0, library: 0 }
+            let entry = vm.core.free_foreign.try_pop() ?? vm.core.foreign.len().to_u32()
+            if entry.to_u64() == vm.core.foreign.len() { vm.core.foreign.push(new) } else { vm.core.foreign[entry.to_u64()] = new }
+            l.foreign.push(entry)
+            .Foreign { entry }
         }
         4 => {
             let arity = small_number(mut l)?
@@ -759,7 +834,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let _ = number(mut l)?
             .CallExternalOnly { export: import_at(mut vm, mut l)? }
         }
-        94 | 95 => .Jump { to: vm.world.code.len().to_u32() + 1 }
+        94 | 95 => .Jump { to: l.pc() + 1 }
         96 => {
             if l.operands[0] is .FloatRegister(_) {
                 let from = float_register(mut l)?
@@ -805,8 +880,8 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let f = place(mut l)?
             let a = value(mut vm, mut l, file)?
             let size = size_operand(mut vm, mut l, file)?
-            vm.world.fields.push(Field { kind: .Binary, size, unit: number(mut l)?, how: Layout { little: false, signed: false }, to: NO_SIZE })
-            .BitsField { a, field: (vm.world.fields.len() - 1).to_u32(), miss: f }
+            l.out.fields.push(Field { kind: .Binary, size, unit: number(mut l)?, how: Layout { little: false, signed: false }, to: NO_SIZE })
+            .BitsField { a, field: l.base.fields + l.out.fields.len().to_u32() - 1, miss: f }
         }
         121 => {
             let f = place(mut l)?
@@ -842,7 +917,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let f = place(mut l)?
             let a = value(mut vm, mut l, file)?
             let bits = small_number(mut l)?
-            .BitsText { a, at: (l.strings + number(mut l)?).to_u32(), bits, miss: f }
+            .BitsText { a, at: l.base.strings + number(mut l)?.to_u32(), bits, miss: f }
         }
         133 => .BitsWritable
         136 => .Trim { words: small_number(mut l)? }
@@ -965,11 +1040,11 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let tuple = value(mut vm, mut l, file)?
             let to = value(mut vm, mut l, file)?
             let n = list_length(mut l)?
-            let at = vm.world.lists.len().to_u32()
+            let at = l.base.lists + l.out.lists.len().to_u32()
             for _ in 0..n / 2 {
-                vm.world.lists.push(small_number(mut l)?)
+                l.out.lists.push(small_number(mut l)?)
                 let o = value(mut vm, mut l, file)?
-                vm.world.lists.push(o)
+                l.out.lists.push(o)
             }
             .Update { tuple, size, at, n: (n / 2).to_u32(), to }
         }

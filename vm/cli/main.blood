@@ -126,7 +126,7 @@ fn close_all(move host: Host) needs { std.sys.Net } {
 /// An engine that knows its surroundings.
 fn new_runtime(budget: u32) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
     let most = std.u32.MAX
-    let rt = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(vm.Vm.new(), actor.Config { budget, mailbox_capacity: most, max_messages: most, max_actors: most })
+    let rt = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(vm.Vm.new(), actor.Config { budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
     match try std.sys.Random.bytes(32) {
         .Ok(key) => rt.engine.core.random.key(key)
         // A program that asks for random bytes is told that there are none.
@@ -214,8 +214,9 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     rt.engine.world.has_gate = true
     let release = rt.engine.world.release.clone()
     vm.nif.introduce(mut rt.engine, version, release)
+    vm.nif.catch_signals()
     rt.engine.boots()
-    let directory = "$root/lib/erts-$version/ebin"
+    let directory = if std.sys.Fs.exists("$programs/preloaded/erl_init.beam")? { "$programs/preloaded" } else { "$root/lib/erts-$version/ebin" }
     for name in vm.PRELOADED {
         let path = std.path.join(directory, "$name.beam")
         let file = std.sys.Fs.read(path)?
@@ -233,6 +234,7 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let _ = try rt.monitor(init)
     let helpers = rt.engine.helpers(init)
     for p in move helpers { let .Ok(_) = rt.spawn(move p) else { return 1 } }
+    rt.outside() { mut engine, mut cx => engine.first_port(mut cx) }
     let host = new_host([])
     let end = try rounds(mut rt, mut host)
     close_all(move host)
@@ -247,8 +249,13 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 }
 
 /// The version of the runtime system that this installation is made for: that of the directory with its programs, or the
-/// only one there is.
+/// only one there is. A release has the modules that the engine begins with next to them.
 fn runtime_version(root: str, programs: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$programs/preloaded/erl_init.beam")? {
+        let version: Option<str> = .None
+        for part in programs.split("/") { if part.starts_with("erts-") { version = .Some(part[5..].clone()) } }
+        if version is .Some(_) { return version }
+    }
     let found: Option<str> = .None
     for e in std.sys.Fs.list("$root/lib")? {
         if !e.name.starts_with("erts-") || !std.sys.Fs.exists("$root/lib/${e.name}/ebin/erl_init.beam")? { continue }

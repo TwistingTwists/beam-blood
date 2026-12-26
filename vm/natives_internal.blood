@@ -29,18 +29,24 @@ priv fn install_internal(mut vm: Vm) {
     vm.native(m, "monitor_node", 3, native_monitor_node)
     vm.native("binary", "referenced_byte_size", 1, native_referenced_byte_size)
     vm.native("error_logger", "warning_map", 0, native_warning_map)
-    vm.native("code", "coverage_support", 0, internal_never_at_all)
     // A process of OTP that cleans up after the BEAM calls these.
     vm.native("erts_literal_area_collector", "release_area_switch", 0, native_nothing_collected)
     vm.native("erts_literal_area_collector", "send_copy_request", 3, native_nothing_collected)
-    vm.native("code", "get_coverage_mode", 0, native_coverage_mode)
-    // Without native coverage the rest is refused, as on the BEAM without JIT. `cover` then instruments the code itself.
-    vm.native("code", "get_coverage_mode", 1, native_no_coverage)
-    vm.native("code", "get_coverage", 2, native_no_coverage)
-    vm.native("code", "reset_coverage", 1, native_no_coverage)
-    vm.native("code", "set_coverage_mode", 1, native_no_coverage)
-    vm.native("code", "get_debug_info", 1, native_no_coverage)
     vm.native("erl_debugger", "supported", 0, internal_never_at_all)
+    install_for_code(mut vm)
+}
+
+/// Those of the module `code` that OTP expects of the machine. All about native coverage is refused, as on the BEAM without JIT, and
+/// `cover` then instruments the code itself.
+fn install_for_code(mut vm: Vm) {
+    let m = "code"
+    vm.native(m, "coverage_support", 0, internal_never_at_all)
+    vm.native(m, "get_coverage_mode", 0, native_no_coverage)
+    vm.native(m, "get_coverage_mode", 1, native_no_coverage)
+    vm.native(m, "get_coverage", 2, native_no_coverage)
+    vm.native(m, "reset_coverage", 1, native_no_coverage)
+    vm.native(m, "set_coverage_mode", 1, native_no_coverage)
+    vm.native(m, "get_debug_info", 1, native_no_coverage)
 }
 
 priv fn internal_never(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(false)) }
@@ -50,7 +56,6 @@ priv fn internal_never_at_all(world: World, mut core: Core, mut p: Process, move
 priv fn internal_two(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(2)) }
 priv fn internal_one(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(1)) }
 priv fn native_no_coverage(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .None }
-priv fn native_coverage_mode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(NONE)) }
 priv fn native_warning_map(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.intern("warning"))) }
 
 /// Whether `statistics(scheduler_wall_time)` has an answer, and whether it had.

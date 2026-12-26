@@ -1,8 +1,17 @@
 /* `printf` that knows terms: `%T`. */
 #include "library.h"
+#include <locale.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+/* The columns a character takes in a terminal, or -1 if it cannot be shown. That depends on the language of the user. */
+int vm_nif_width(uint32_t c)
+{
+    static bool asked;
+    if (!asked) setlocale(LC_CTYPE, ""), asked = true;
+    return wcwidth((wchar_t)c);
+}
 
 struct Out { char *to; size_t room, used; FILE *file; };
 static void put(struct Out *o, const char *text, size_t n)

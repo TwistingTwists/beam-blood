@@ -20,12 +20,8 @@ priv struct Identity {
 
 /// Finds the code of a fun that came from outside.
 priv fn lambda_like(world: World, module: u32, index: u32, digest: [u8]) -> Option<u64> {
-    let i = world.lambdas.len()
-    while i > 0 {
-        i -= 1
-        let l = world.lambdas[i]
-        if l.module == module && l.index == index && std.slice.eq(world.modules[l.unit.to_u64()].md5, digest) { return .Some(i) }
-    }
+    let f = world.flocks[flock_at(world, module, digest)?]
+    for i in f.first..f.first + f.n { if world.lambdas[i.to_u64()].index == index { return .Some(i.to_u64()) } }
     .None
 }
 
@@ -40,7 +36,7 @@ priv fn identity(world: World, h: Heap, f: Term) -> Identity {
     let free = h.size(f).to_u32() - 1
     if lambda_of(world, h, f) is .Some(i) {
         let l = world.lambdas[i]
-        return Identity { module: l.module, function: if l.arity & GONE == 0 { .Some(l.function) } else { .None }, arity: l.arity & ~GONE, free, index: l.index, old_index: count(l.index.to_u64()), uniq: count(l.uniq), digest: world.modules[l.unit.to_u64()].md5.clone() }
+        return Identity { module: l.module, function: if l.arity & GONE == 0 { .Some(l.function) } else { .None }, arity: l.arity & ~GONE, free, index: l.index, old_index: count(l.index.to_u64()), uniq: count(l.uniq), digest: world.flocks[l.flock.to_u64()].digest.clone() }
     }
     let id = h.field(f, 0)
     Identity {

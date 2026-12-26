@@ -85,12 +85,11 @@ priv const NEW_LIMITS: u64 = 32
 priv fn port_is_open(core: Core, address: u64) -> bool { if front(core, address) is .Some(d) { !d.lingers } else { false } }
 /// Whether one can ask something about a port, for that is possible until it has written everything.
 priv fn port_is_there(core: Core, address: u64) -> bool { if front(core, address) is .Some(d) { !d.lingers || d.writes } else { false } }
-/// The ports that there are, in the order of their places in the table.
+/// The ports that there are, the oldest first.
 priv fn open_ports(core: Core) -> Vec<u64> {
     let all: Vec<u64> = []
-    for a in core.doors.keys_view() { if port_is_there(core, a) { all.push(a.rotate_left(32)) } }
+    for a in core.doors.keys_view() { if port_is_there(core, a) { all.push(a) } }
     all.sort()
-    for i in 0..all.len() { all[i] = all[i].rotate_left(32) }
     all
 }
 priv fn front(core: Core, address: u64) -> Option<Front> { if core.doors.get_view(address) is .Some(d) { .Some(d.state) } else { .None } }
@@ -613,7 +612,7 @@ pub fn Vm.part(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) ne
     vm.last_words()
     let spared = vm.core.spared()
     for a in open_ports(vm.core) {
-        if a != spared { signal(mut vm.core.blobs, mut cx, a, .Do { from: 0, reference: 0, work: HALTED, data: Fragment.of(NIL) }) }
+        if a != spared && a != vm.core.always { signal(mut vm.core.blobs, mut cx, a, .Do { from: 0, reference: 0, work: HALTED, data: Fragment.of(NIL) }) }
     }
 }
 /// The port to the program that starts the system again when it is gone. It must not think so too early.
@@ -624,7 +623,7 @@ pub fn Vm.is_over(mut vm: Vm) -> Option<i64> {
     let until = vm.core.patience ?? { return .Some(status) }
     let spared = vm.core.spared()
     let left: u64 = 0
-    for a in vm.core.doors.keys_view() { if a != spared { left += 1 } }
+    for a in vm.core.doors.keys_view() { if a != spared && a != vm.core.always { left += 1 } }
     if left == 0 { .Some(status) } else if vm.core.clock.monotonic >= until { .Some(255) } else { .None }
 }
 
@@ -652,6 +651,18 @@ priv fn open_door(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     // As in `ask_port`.
     p.look = p.inbox.len()
     .Some(p.heap.reference(reference, 0))
+}
+/// The port that is there from the beginning, next to [[Vm.helpers]]. The BEAM starts programs with it. Here it does nothing, but can be seen.
+pub fn Vm.first_port(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
+    let (driver, can) = vm.core.forker
+    if driver == 0 { return }
+    let h = Heap.new()
+    let q = new_port(vm.world, mut vm.core, mut h, FIRST_PROCESS, FIRST_PROCESS, std.bytes.of_str("forker"))
+    let state = Front {
+        driver, can, at: 0, opener: 0, reference: 0, flags: 0, line: 0, queued: 0, low: 4096, high: 8192, full: false, busy: false, parallel: false, input: 0, output: 0,
+        lingers: false, writes: false, closer: 0,
+    }
+    vm.core.always = place_port(mut vm.core, mut cx, move q, state) ?? 0
 }
 /// The process of a port that `owner` owns. `h` is the heap of whoever runs, for only there a long binary can be made.
 priv fn new_port(world: World, mut core: Core, mut h: Heap, owner: u64, leader: u64, name: [u8]) -> Process {

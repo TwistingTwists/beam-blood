@@ -259,33 +259,33 @@ priv enum Op {
 }
 
 /// The word of a constant operand, if it fits in 32 bits and is no pointer: an atom, `[]`, or an integer from 0 to 2^28 - 1.
-priv fn immediate(constants: Vec<u64>, o: u32) -> Option<u32> {
+priv fn immediate(constants: Vec<u64>, base: u32, o: u32) -> Option<u32> {
     if o & 3 != IN_CONSTANTS { return .None }
-    let w = constants[(o >> 2).to_u64()]
+    let w = constants[((o >> 2) - base).to_u64()]
     if w > 0xffff_ffff || is_pointer(w) { .None } else { .Some(w.to_u32()) }
 }
 
 /// As [[immediate]], for a small integer only.
-priv fn small_immediate(constants: Vec<u64>, o: u32) -> Option<u32> {
-    let w = immediate(constants, o)?
+priv fn small_immediate(constants: Vec<u64>, base: u32, o: u32) -> Option<u32> {
+    let w = immediate(constants, base, o)?
     if w & 15 == TAG_SMALL.to_u32() { .Some(w) } else { .None }
 }
 
-/// Replaces the instructions from `start` on by refined ones where there is one. Every instruction keeps its place, so
+/// Replaces the instructions of a module by refined ones where there is one. `base` is where its constants will be. Every instruction keeps its place, so
 /// labels, lines and return addresses mean what they meant. Where several become one, the others also stay where they
 /// are, and the first does the work of all and goes on behind the last.
-priv fn refine(mut code: Vec<Op>, constants: Vec<u64>, start: u64) {
+priv fn refine(mut code: Vec<Op>, constants: Vec<u64>, base: u32) {
     let n = code.len()
-    for i in start..n {
+    for i in 0..n {
         // Not refined yet, as the instructions are done in their order.
         let next = if i + 1 < n { code[i + 1] } else { Op.Nothing }
         let third = if i + 2 < n { code[i + 2] } else { Op.Nothing }
         let fourth = if i + 3 < n { code[i + 3] } else { Op.Nothing }
-        code[i] = refined(code[i], next, third, fourth, constants)
+        code[i] = refined(code[i], next, third, fourth, constants, base)
     }
 }
 
-priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>) -> Op {
+priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>, base: u32) -> Op {
     match op {
         .Move { from, to } => {
             if next is .Move { from: c, to: d } {
@@ -316,36 +316,36 @@ priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>) ->
         }
         .IsNil { a, miss } => if a & 3 == IN_X { .IsNilX { a, miss } } else { op }
         .IsSame { a, b, miss } => {
-            if a & 3 == IN_X && immediate(constants, b) is .Some(word) { return .IsSameXI { a, b, miss, word } }
+            if a & 3 == IN_X && immediate(constants, base, b) is .Some(word) { return .IsSameXI { a, b, miss, word } }
             op
         }
         .IsNotSame { a, b, miss } => {
-            if a & 3 == IN_X && immediate(constants, b) is .Some(word) { return .IsNotSameXI { a, b, miss, word } }
+            if a & 3 == IN_X && immediate(constants, base, b) is .Some(word) { return .IsNotSameXI { a, b, miss, word } }
             op
         }
         .IsLess { a, b, miss } => {
             if a & 3 == IN_X && b & 3 == IN_X { return .IsLessXX { a, b, miss } }
-            if a & 3 == IN_X && small_immediate(constants, b) is .Some(word) { return .IsLessXI { a, b, miss, word } }
-            if b & 3 == IN_X && small_immediate(constants, a) is .Some(word) { return .IsLessIX { a, b, miss, word } }
+            if a & 3 == IN_X && small_immediate(constants, base, b) is .Some(word) { return .IsLessXI { a, b, miss, word } }
+            if b & 3 == IN_X && small_immediate(constants, base, a) is .Some(word) { return .IsLessIX { a, b, miss, word } }
             op
         }
         .IsAtLeast { a, b, miss } => {
             if a & 3 == IN_X && b & 3 == IN_X { return .IsAtLeastXX { a, b, miss } }
-            if a & 3 == IN_X && small_immediate(constants, b) is .Some(word) { return .IsAtLeastXI { a, b, miss, word } }
-            if b & 3 == IN_X && small_immediate(constants, a) is .Some(word) { return .IsAtLeastIX { a, b, miss, word } }
+            if a & 3 == IN_X && small_immediate(constants, base, b) is .Some(word) { return .IsAtLeastXI { a, b, miss, word } }
+            if b & 3 == IN_X && small_immediate(constants, base, a) is .Some(word) { return .IsAtLeastIX { a, b, miss, word } }
             op
         }
         .Add { a, b, to, miss } => {
             if a & 3 == IN_X && to & 3 == IN_X {
                 if b & 3 == IN_X { return .AddXXX { a, b, to, miss } }
-                if small_immediate(constants, b) is .Some(word) { return .AddXIX { a, b, to, miss, word } }
+                if small_immediate(constants, base, b) is .Some(word) { return .AddXIX { a, b, to, miss, word } }
             }
             op
         }
         .Subtract { a, b, to, miss } => {
             if a & 3 == IN_X && to & 3 == IN_X {
                 if b & 3 == IN_X { return .SubtractXXX { a, b, to, miss } }
-                if small_immediate(constants, b) is .Some(word) { return .SubtractXIX { a, b, to, miss, word } }
+                if small_immediate(constants, base, b) is .Some(word) { return .SubtractXIX { a, b, to, miss, word } }
             }
             op
         }
@@ -482,11 +482,29 @@ priv struct Lambda {
     module: u32, function: u32,
     /// The version of the module: its number in [[World.modules]].
     unit: u32,
+    /// Its number in [[World.flocks]].
+    flock: u32,
     /// Arguments of the fun, without what it captured.
     arity: u32,
     free: u32,
     index: u32, uniq: u64,
     code: u32,
+}
+
+/// The [[Lambda]]s of a module, `n` from `first` on. They stay when it goes, because nobody knows who still has a fun. Another module with the
+/// same checksum gets the same ones, and then such a fun works again.
+priv struct Flock { module: u32, digest: Vec<u8>, first: u32, n: u32 }
+
+priv fn flock_key(module: u32, digest: [u8]) -> u64 { std.bytes.load_u64_le(digest, 0) ^ module.to_u64() }
+/// Those of the module with this checksum: a number in [[World.flocks]].
+priv fn flock_at(world: World, module: u32, digest: [u8]) -> Option<u64> {
+    if digest.len() != 16 { return .None }
+    let i = world.flock_index.lookup(flock_key(module, digest))?.to_u64()
+    if world.flocks[i].module == module && std.slice.eq(world.flocks[i].digest, digest) { .Some(i) } else { .None }
+}
+priv fn note_flock(mut world: World, move new: Flock) {
+    let _ = world.flock_index.insert(flock_key(new.module, new.digest), world.flocks.len().to_u32())
+    world.flocks.push(move new)
 }
 
 /// Instructions from `from` on came from this line.
@@ -496,8 +514,14 @@ priv struct Place { from: u32, file: u32, line: u32 }
 /// A module that has been loaded.
 priv struct Loaded {
     name: u32,
-    /// Its share of [[Vm.functions]].
+    /// Its share of [[World.code]] and of [[World.functions]]: a part of its [[Room]].
+    code: u32, code_end: u32,
     functions: u64, functions_end: u64,
+    /// What calls from other modules can reach: numbers in [[World.exports]]. And what a library may take over: numbers in [[Core.foreign]].
+    exports: Vec<u32>, foreign: Vec<u32>,
+    /// Its share of [[World.lambdas]], and of the literals.
+    lambdas: u32, lambdas_end: u32,
+    literals: Shelf,
     /// The chunks `module_info` reads, as terms.
     attributes: Term, compile: Term,
     md5: Vec<u8>,
@@ -551,10 +575,10 @@ pub struct World {
     priv lists: Vec<u32>,
     priv constants: Vec<u64>,
     priv strings: Vec<u8>,
-    /// In the order of their places.
+    /// In the order of their places in each [[Room]].
     priv functions: Vec<Function>,
     priv places: Vec<Place>,
-    /// In the order of their places as well.
+    /// In the order of their places.
     priv detours: Vec<Detour>,
     priv files: Vec<str>,
     priv exports: Vec<Export>,
@@ -562,7 +586,12 @@ pub struct World {
     /// Built-in functions that no trace shows where a module calls them: see [[import_at]].
     priv unseen: Map<u64, u32>,
     priv lambdas: Vec<Lambda>,
+    priv flocks: Vec<Flock>, priv flock_index: Map<u64, u32>,
     priv modules: Vec<Loaded>,
+    /// Numbers in it that no module has any more.
+    priv free_units: Vec<u32>,
+    /// In the order of their places in the tables, and how many of them are free.
+    priv rooms: Vec<Room>, priv free_rooms: u64,
     priv module_index: Map<u32, u32>,
     /// The version before that, until it is purged.
     priv old: Map<u32, u32>,
@@ -614,6 +643,8 @@ pub struct Core {
     priv drivers: Vec<Driver>,
     /// The two for programs of the operating system and for files that are open already: where they are, and what they can.
     priv programs: (u64, u64), priv open_files: (u64, u64),
+    /// That of the port that is always there, and its address once it is.
+    priv forker: (u64, u64), priv always: u64,
     /// The names of modules and drivers whose machine code has run here: what `system_info(taints)` answers.
     priv taints: Vec<u32>,
     /// Whether OTP's own tests may look inside: see [[act_get_internal]].
@@ -642,13 +673,17 @@ pub struct Core {
     priv patterns: Patterns,
     /// The arguments for [[Failure.go]], if an [[Act]] asks for it.
     priv instead: [u64; 3],
+    /// How many entries a stack trace has at most.
+    priv depth: u32,
     /// What only the holder of the [[Gate]] can do next.
     priv outside: Outside,
     /// What the engine and a library say to each other: `vm/nif/library.h`.
     priv talk: [u64; 264],
     /// For CRC-32, once somebody has asked for one.
     priv crc_tables: Vec<u32>,
-    priv foreign: Vec<Foreign>,
+    priv foreign: Vec<Foreign>, priv free_foreign: Vec<u32>,
+    /// Literals of modules that are gone, by what they are: [[settle_literals]].
+    priv spare_literals: Map<u64, Vec<Shelf>>,
     priv libraries: Vec<Library>,
     priv library_jobs: Vec<LibraryJob>,
     /// The environments that libraries have made themselves, by their numbers.
@@ -788,13 +823,13 @@ priv const FLOAT_REGISTERS: u64 = 1024
 pub fn Vm.new() -> Vm {
     let world = World {
         code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched, .Returned], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
-        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], modules: [], module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
+        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], flocks: [], flock_index: Map.new(), modules: [], free_units: [], rooms: [], free_rooms: 0, module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
         natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096, ahead: 0xffff_ffff,
     }
     let core = Core {
         atoms: Atoms.new(), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
-        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], driving: 0, net_kernel: 0, node_watchers: [],
-        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), sockets: [], environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, counted: 0, failure: NO_FAILURE,
+        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, net_kernel: 0, node_watchers: [],
+        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), sockets: [], environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
     }
     let vm = Vm { world: move world, core: move core }
@@ -930,25 +965,27 @@ fn World.home(world: World, pc: u32) -> u32 {
 /// The function that the instruction at `pc` belongs to.
 fn World.function_at(world: World, pc: u32) -> Option<Function> {
     let pc = world.home(pc)
-    let low: u64 = 0
-    let high = world.functions.len()
+    let r = world.module_room(pc)?
+    let low = r.from.functions.to_u64()
+    let high = r.to.functions.to_u64()
     while low < high {
         let middle = (low + high) / 2
         if world.functions[middle].from <= pc { low = middle + 1 } else { high = middle }
     }
-    if low == 0 { .None } else { .Some(world.functions[low - 1]) }
+    if low == r.from.functions.to_u64() { .None } else { .Some(world.functions[low - 1]) }
 }
 
 /// The line that the instruction at `pc` came from.
 fn World.place_at(world: World, pc: u32) -> Option<Place> {
     let pc = world.home(pc)
-    let low: u64 = 0
-    let high = world.places.len()
+    let r = world.module_room(pc)?
+    let low = r.from.places.to_u64()
+    let high = r.to.places.to_u64()
     while low < high {
         let middle = (low + high) / 2
         if world.places[middle].from <= pc { low = middle + 1 } else { high = middle }
     }
-    if low == 0 { return .None }
+    if low == r.from.places.to_u64() { return .None }
     let p = world.places[low - 1]
     // A line before the start of the function belongs to another one.
     let .Some(f) = world.function_at(pc) else { return .None }

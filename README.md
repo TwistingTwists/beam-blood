@@ -12,7 +12,7 @@ engine for the modules that `erlc` writes, with processes, links, selective rece
 library modules.
 
 With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP boots with this VM in place of `beam.smp`. `ets`, regular expressions, files, ports and OTP's compiler work. OTP's own
-`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Sockets, other nodes and several cores do not exist yet.
+`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Other nodes and several cores do not exist yet.
 
 On one core, starting processes and sending messages takes [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen
 programs. Sequential code takes [3.9 times as long](vm/README.md#sequential-code) as with the BEAM's JIT, and 2.1 times as long as without it.

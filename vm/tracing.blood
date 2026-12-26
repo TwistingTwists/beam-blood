@@ -319,8 +319,8 @@ priv fn do_deed(world: World, mut core: Core, mut p: Process, what: Deed, x: [Te
             .Some(p.heap.tuple([atom(f.module), atom(f.function), count(f.arity.to_u64()), place]))
         }
         .Stack => {
-            let most = if x.is_empty() { TRACE_DEPTH } else { x[0].as_count()? }
-            let raw = note_trace(mut p, NO_FAILURE)
+            let most = if x.is_empty() { core.depth.to_u64() } else { x[0].as_count()? }
+            let raw = note_trace(mut p, NO_FAILURE, core.depth)
             let all = stack_trace(world, core, mut p.heap, raw)
             let items = p.heap.items(all)?
             if most < items.len() { items.truncate(most) }

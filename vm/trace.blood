@@ -1,8 +1,10 @@
 /// Where an exception goes, and what it can say about where it came from.
 namespace vm
 
-/// Entries of a stack trace, as on the BEAM.
-priv const TRACE_DEPTH: u64 = 8
+/// Entries of a stack trace, as on the BEAM, unless `system_flag(backtrace_depth, N)` says something else, and the most it can say.
+/// An exception has at least one.
+priv const TRACE_DEPTH: u32 = 8
+priv const MOST_DEPTH: u64 = 64
 
 /// Finds the handler for [[Process.failure]], drops the frames above it, and answers where it is. [[RAISE]]
 /// if there is none. The exception is then in x1 to x3.
@@ -12,7 +14,7 @@ priv fn unwind(world: World, mut core: Core, mut p: Process) -> u32 {
     let f = core.failure
     core.failure = NO_FAILURE
     let trace = match f.trace {
-        .None => note_trace(mut p, f)
+        .None => note_trace(mut p, f, std.num.max(1, core.depth))
         // The class goes with it, because an exception may be raised again from its trace alone.
         .Some(t) => p.heap.tuple([atom(f.class), if p.heap.is_tuple(t) && p.heap.size(t) == 2 { p.heap.field(t, 1) } else { t }])
     }
@@ -38,17 +40,24 @@ priv fn unwind(world: World, mut core: Core, mut p: Process) -> u32 {
 
 /// `{Class, Top, Places}`: the call that failed, and the places that led there, the last one first. A function that
 /// called itself from the same place again and again is there once.
-priv fn note_trace(mut p: Process, f: Failure) -> Term {
-    // Never more than [[TRACE_DEPTH]], so they need no memory of their own.
-    let places: [Term; 8] = [NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+priv fn note_trace(mut p: Process, f: Failure, depth: u32) -> Term {
+    let most = (if f.top.is_nil() { depth } else { depth - 1 }).to_u64()
+    if depth <= TRACE_DEPTH {
+        // So few need no memory of their own.
+        let few: [Term; 8] = [NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+        return trace_of(mut p, f, most, mut few)
+    }
+    let many: Vec<Term> = Vec.filled(most, NIL)
+    trace_of(mut p, f, most, mut many)
+}
+priv fn trace_of(mut p: Process, f: Failure, most: u64, mut places: [Term]) -> Term {
     let n: u64 = 0
-    let most = if f.top.is_nil() { TRACE_DEPTH } else { TRACE_DEPTH - 1 }
-    if f.from != 0 {
+    if f.from != 0 && n < most {
         places[n] = count(f.from.to_u64())
         n += 1
     }
     let last = p.cp.to_u64()
-    if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED {
+    if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED && n < most {
         places[n] = count(last - 1)
         n += 1
     }

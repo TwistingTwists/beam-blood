@@ -27,7 +27,7 @@ priv fn install_system(mut vm: Vm) {
     vm.native("os", "system_time", 1, native_os_time)
     vm.native("os", "getpid", 0, native_os_process)
     vm.native("os", "perf_counter", 0, native_perf_counter)
-    vm.native("os", "set_signal", 2, native_set_signal)
+    vm.act("os", "set_signal", 2, act_set_signal)
     vm.native(m, "halt", 2, native_halt)
     vm.native(m, "statistics", 1, native_statistics)
     vm.native("erts_internal", "term_to_string", 2, native_term_to_string)

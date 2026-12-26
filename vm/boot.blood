@@ -12,6 +12,7 @@ pub fn Vm.boots(mut vm: Vm) {
         let module = vm.core.atoms.intern(m)
         for i in 0..vm.world.exports.len() { if vm.world.exports[i].module == module { vm.world.exports[i].target = .Unknown } }
     }
+    install_for_code(mut vm)
     // These have functions in machine code, too, and are asked at the start to load it.
     for m in ["erl_tracer", "zlib"] { vm.host_module(m) }
 }
@@ -21,6 +22,9 @@ pub fn Vm.preloaded(mut vm: Vm) {
     for m in newest(vm.world) { vm.world.preloaded.push(vm.world.modules[m.to_u64()].name) }
     vm.world.preloaded.reverse()
 }
+
+/// The address of [[Vm.first]], the first life of the first slot.
+priv const FIRST_PROCESS: u64 = 0x1_0000_0001
 
 /// The first process. It has to become `<0.0.0>`. When it ends, all is over.
 pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {

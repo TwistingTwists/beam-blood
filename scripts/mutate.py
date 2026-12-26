@@ -13,6 +13,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MUTANTS = [
     ("runtime", "context.blood", "cx.slots[i] = slot_new(gen + 1, .Free)", "cx.slots[i] = slot_new(gen, .Free)", "a slot is reused under its old address"),
     ("runtime", "context.blood", "if gen >= cx.config.max_generation {", "if false {", "a slot is never retired"),
+    ("runtime", "context.blood", "if slot <= cx.last_slot {", "if slot < cx.last_slot {", "the slot used last is used again under its old address"),
+    ("runtime", "context.blood", "if slot <= cx.last_slot {", "if slot <= 1 {", "a slot below the last one gets a smaller address"),
+    ("runtime", "context.blood", "if cx.last_gen >= cx.config.max_generation {", "if cx.last_gen > cx.config.max_generation {", "generations that all slots have in common go on without end"),
     ("runtime", "context.blood", "        .Free | .Retired | .Exiting => NIL\n", "        .Exiting => i.to_u32()\n        .Free | .Retired => NIL\n", "an ending actor is still addressable"),
     ("runtime", "context.blood", "    if cx.slots[i].status is .Idle {\n        trace_add(mut cx.trace, .Wake", "    if !(cx.slots[i].status is .Running) {\n        trace_add(mut cx.trace, .Wake", "a wake-up queues an actor that is already queued"),
     ("runtime", "context.blood", "    if cx.slots[i].status is .Idle {\n        trace_add(mut cx.trace, .Wake", "    if false {\n        trace_add(mut cx.trace, .Wake", "a message does not wake its receiver"),
@@ -121,6 +124,16 @@ OUTSIDE = [
     ("vm", "maths.blood", "return if p.heap.float_value(t).is_finite() { .Some(t) } else { core.fail(atom(BADARITH)) }", "return .Some(t)", "infinity is an answer"),
     ("vm/nif", "sockets.c", "(n == 1 && size > 0xff) || ", "", "a packet that is too long gets a head that is too small"),
     ("vm", "natives_process.blood", "SYSTEM, .None)?.as_count() == .Some(1)", "SYSTEM, .None)?.as_count()? == 1", "init cannot ask about processes that have ended"),
+    ("vm", "load.blood", "    if at != l.base {\n", "    if false {\n", "a module gets a room that is too small for its tables"),
+    ("vm", "load.blood", "        for i in l.led { l.out.constants[i.to_u64()] -= by }\n", "", "constants that are found again are looked for where they were"),
+    ("vm", "rooms.blood", "    world.rooms[i].unit = NOBODY\n", "    if i + 1 < world.rooms.len() { return }\n    world.rooms[i].unit = NOBODY\n", "a room behind which there is another one is not used again"),
+    ("vm", "versions.blood", "if vm.world.lambdas[i].unit == unit { vm.world", "if true { vm.world", "purging a version ends the funs of the same one that was loaded since"),
+    ("vm", "table_walks.blood", "            w.over.reverse()\n", "", "what a limit leaves of a bag stays in its order"),
+    ("vm/nif", "signals.c", "return came ? atomic_exchange(&came, 0) : 0;", "return came;", "a signal that has come is told again and again"),
+    ("vm", "trace.blood", ".None => note_trace(mut p, f, std.num.max(1, core.depth))", ".None => note_trace(mut p, f, TRACE_DEPTH)", "a stack trace is always as long as usual"),
+    ("vm", "boot.blood", "    install_for_code(mut vm)\n", "", "nobody says whether lines are counted"),
+    ("vm", "drivers.blood", "if a != spared && a != vm.core.always { left += 1 }", "if a != spared { left += 1 }", "the end waits for the port that is always there"),
+    ("vm/cli", "main.blood", "let directory = if std.sys.Fs.exists(\"$programs/preloaded/erl_init.beam\")? { \"$programs/preloaded\" } else {", "let directory = {", "a release looks for the first modules where they are only in an installation"),
 ]
 
 # The drivers of sockets. compat/otp/compare.py judges these with the part `sockets`, in half a minute, and only `scripts/mutate.py sockets` does it.

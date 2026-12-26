@@ -429,7 +429,8 @@ priv fn wire(mut vm: Vm, at: u64) {
     let built_in = !(target is .Code(_) | .Unknown)
     if vm.core.tracing.points[at].block == 0 {
         if !outer && !inner { return }
-        let block = vm.world.code.len().to_u32()
+        let before = vm.world.extent()
+        let block = before.code
         vm.world.code.push(.Traced { point, outer: true })
         if built_in {
             let e = vm.world.exports[export.to_u64()]
@@ -444,6 +445,7 @@ priv fn wire(mut vm: Vm, at: u64) {
         }
         vm.world.detours.push(Detour { from: block, to: vm.world.code.len().to_u32(), code, whole: !built_in })
         vm.core.tracing.points[at].block = block
+        note_blocks(mut vm.world, before)
     }
     let block = vm.core.tracing.points[at].block
     if code != 0 { vm.world.code[code.to_u64()] = if inner { .Jump { to: block + if built_in { 1 } else { 2 } } } else { first } }

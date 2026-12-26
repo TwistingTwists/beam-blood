@@ -107,8 +107,8 @@ memory and collections, in six ways of running. With and without the shortcuts t
   groups and the binaries also run with a collection whenever possible. A tenth of the generated steps and native calls runs in both ways.
 - **Three tests are not run when collecting whenever possible**, because they look at how much memory a process has.
 - **Loading** means that every instruction is one the engine has. All 447 modules of Elixir 1.20.5 load, too. It does not mean that
-  the functions a module calls exist: of the 469 built-in ones that OTP and Elixir import, 422 do. `compat/otp/functions.py` counts
-  them, and all that the emulator has: 478 of 542 in OTP 28.5, 480 of 553 in OTP 29.1.2. Each absent one is in
+  the functions a module calls exist: of the 469 built-in ones that OTP and Elixir import, 431 do. `compat/otp/functions.py` counts
+  them, and all that the emulator has: 487 of 542 in OTP 28.5, 489 of 553 in OTP 29.1.2. Each absent one is in
   [`absent.tsv`](../compat/otp/absent.tsv) with the stage that brings it.
 - **Damaged files**: 45,000 copies of real modules with bytes changed are loaded in each check, and are refused or accepted
   without a trap. They are not run. Of 224,000 more, made once by hand, one kind did trap: a fun with more free variables than
@@ -264,23 +264,25 @@ Known, and not hidden by the tests above:
 - **`inet:getifaddrs/0` says `02:00:00:00:00:00` for hardware addresses on macOS**, which shows them only to programs that it trusts.
 - **A long search through a table is not interrupted**, and one through an ordered set with only the first part of a key known looks at
   every row, where the BEAM looks at a range.
-- **Code that was purged leaves its memory behind**, and so does every value that `persistent_term` ever had. To programs a purged module
-  is gone, and processes that still use it are ended, as on the BEAM.
+- **The constants of a purged module stay**, those that do not fit in a word, unless a module with the same ones is loaded later. So does every value that
+  `persistent_term` ever had. The BEAM looks for whoever still uses one of them. The code itself makes room for other modules.
 - **A native library or a driver can crash this VM**, as it can crash the BEAM. Nothing here protects from that.
 - **What a driver can tell apart**: long data may reach `outputv` in fewer or more pieces, if it had been cut out of longer binaries. The numbers of ports
-  are larger, and a newer port may have a smaller one, which `otp_5119` of OTP's `port_SUITE` does not accept. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
+  are larger, for they share them with processes. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
 - **Nobody is warned** when a program switches on the functions that are only for tests, `erts_debug:set_internal_state/2`.
 - **`erlang:memory/0` adds up what is kept, not what allocators have handed out.** Nothing here is allocated for one purpose or another. What a program
   adds, such as a large binary or the rows of a table, counts as much as on the BEAM, the sum of all is smaller, and nobody keeps the largest there ever was.
 - **`zstd` needs an installed `libzstd`**, which OTP brings along inside the emulator. Without one that module cannot be loaded. The same data may be compressed to
   other bytes if the version of the library is another.
-- **There is no port `forker`** in the list of ports. On the BEAM it belongs to the program that starts others.
+- **The port `forker` does nothing.** On the BEAM programs are started through it. Here it is only there because programs find it among all ports.
+- **Lines are not counted by the engine**, which the BEAM does only with its JIT. `cover` asks for that, and adds the counting to the modules, as it always did.
 - **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
   module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
 - **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
-- **Maps list their keys in another order**, which Erlang's documentation leaves open. Up to 32 keys it is the order of terms. Larger maps
-  are trees as on the BEAM, but by another hash, so their order is this VM's own. Programs that print a map show it.
+- **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another
+  hash. Smaller ones have the order of the BEAM, in which an atom comes before those that were made later. So do tables without an order: `ets:tab2list/1`
+  and all that is built on it, such as `digraph`, answer in this VM's own.
 - **Local time in an hour that exists twice, or not at all**, is taken for standard time. What the BEAM answers there comes from the C
   library of the system.
 - **Sizes and reductions are this VM's own.** What `process_info/2` says about memory and work is measured, but in other units than the
@@ -297,7 +299,7 @@ Known, and not hidden by the tests above:
 | File | What |
 | --- | --- |
 | `term.blood`, `map.blood` (sorted arrays up to 32 keys, trees above), `bits.blood`, `blobs.blood`, `big.blood`, `atoms.blood` | Terms, the heap they are in, and long binaries outside of it |
-| `load.blood`, `code.blood`, `modules.blood`, `hatch.blood` | From a file to the engine's own instructions, and the functions that load. `on_load` |
+| `load.blood`, `code.blood`, `rooms.blood`, `modules.blood`, `hatch.blood` | From a file to the engine's own instructions, where those are kept, and the functions that load. `on_load` |
 | `exec.blood`, `segments.blood`, `funs.blood`, `trace.blood` | The interpreter, matching of binaries, funs, exceptions |
 | `process.blood`, `signals.blood`, `timers.blood` | What one process consists of, what processes tell each other, and when |
 | `tracing.blood`, `natives_tracing.blood` | What tells others of what a process does, and how one asks for that |
@@ -308,7 +310,7 @@ Known, and not hidden by the tests above:
 | `natives*.blood`, `number.blood`, `floats.blood`, `dates.blood`, `phash.blood`, `md5.blood`, `random.blood` | Built-in functions |
 | `atomvm.blood` | 19 functions that only AtomVM's libraries need, and only they get |
 | `compare.blood`, `external.blood`, `show.blood` | Order of terms, the external term format, terms as text |
-| `libraries.blood`, `nif/` | Native libraries: the engine's half, and the half in C that they and drivers are linked to |
+| `libraries.blood`, `nif/` | Native libraries: the engine's half, and the half in C that they and drivers are linked to. There are also what the operating system tells a program, `signals.c`, and how wide characters are, `text.c` |
 | `drivers.blood`, `driver_table.blood` | What happens between a port and its driver, and `erl_ddll` |
 | `packets.blood` | `erlang:decode_packet/3`, and the packets of sockets |
 | `*_tests.blood` | Tests of single parts. `link_tests.blood` goes through all orders in which two processes can link and unlink |

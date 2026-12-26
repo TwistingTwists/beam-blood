@@ -376,10 +376,12 @@ priv struct Walk {
     seen: u64,
     /// Where to go on. If there is nothing left, nowhere.
     left: Option<Spot>,
+    /// More than was wanted, for all of one key in a bag are found together.
+    over: Vec<Term>,
     /// The last row it has looked at.
     last: u32,
 }
-fn Walk.new(purpose: Purpose) -> Walk { Walk { purpose, from: Spot { piece: 0, at: 0 }, back: false, most: std.u64.MAX, found: [], count: 0, seen: 0, left: .None, last: NO_ROW } }
+fn Walk.new(purpose: Purpose) -> Walk { Walk { purpose, from: Spot { piece: 0, at: 0 }, back: false, most: std.u64.MAX, found: [], count: 0, seen: 0, left: .None, over: [], last: NO_ROW } }
 
 /// The rows that can match, if the keys say it: every clause has a head with a key that is known.
 priv fn rows_by_key(world: World, atoms: Atoms, mut h: Heap, t: Table, s: Spec) -> Option<Vec<u32>> {
@@ -427,9 +429,15 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
     // The specification runs with the whole engine at hand, so the table must not be a part of that.
     let t = std.mem.replace(mut core.tables.all[i], Table.new())
     let a = Attempt.new(s)
-    let few: Option<Vec<u32>> = if w.most == std.u64.MAX || t.kind is .Set | .OrderedSet { rows_by_key(world, core.atoms, mut p.heap, t, s) } else { .None }
+    let few = rows_by_key(world, core.atoms, mut p.heap, t, s)
     if few is .Some(rows) {
         for row in rows { visit(world, mut core, mut p, mut t, s, mut a, mut w, row) }
+        // The newest come first then, and programs use this to ask for the last one of a key.
+        if w.found.len() > w.most {
+            let cut = w.found.len() - w.most
+            w.over = w.found[..cut].to_vec()
+            w.found = w.found[cut..].to_vec()
+        }
     } else {
         let spot = w.from
         // An ordered table moves together where a row is removed.
@@ -486,15 +494,21 @@ priv fn select_rows(world: World, mut core: Core, mut p: Process, mut cx: actor.
     let s = right_spec(world, core, mut p.heap, spec)?
     walk(world, mut core, mut p, mut cx, id, s, mut w)?
     if is_absent(limit) { return .Some(p.heap.list(w.found, NIL)) }
-    let compiled = if w.left.is_some() { compiled_spec(mut core, mut p.heap, spec) } else { NIL }
+    let compiled = if w.left.is_some() || !w.over.is_empty() { compiled_spec(mut core, mut p.heap, spec) } else { NIL }
     found_so_far(core, mut p, id, table, w, compiled)
 }
 
 /// `{Results, Continuation}`. A continuation has the form that `ets:repair_continuation/2` knows: `{Table, Next, Limit, Spec, [], 0}`
-/// where the next row has a number, and `{Table, Last, [], Limit, Spec, [], Back, 0}` where it follows a key.
+/// where the next row has a number, and `{Table, Last, [], Limit, Spec, [], Back, 0}` where it follows a key. If all rows have
+/// been found it is `{Table, -1, Limit, Spec, More, HowMany}`.
 priv fn found_so_far(core: Core, mut p: Process, id: u64, table: Term, w: Walk, spec: Term) -> Option<Term> {
     if w.found.is_empty() { return .Some(atom(END_OF_TABLE)) }
     let list = p.heap.list(w.found, NIL)
+    if !w.over.is_empty() {
+        let more = p.heap.list(w.over, NIL)
+        let next = p.heap.tuple([table, small(-1), count(w.most), spec, more, count(w.over.len())])
+        return .Some(p.heap.tuple([list, next]))
+    }
     let .Some(spot) = w.left else { return .Some(p.heap.tuple([list, atom(END_OF_TABLE)])) }
     let ordered = core.tables.get(id)?.kind is .OrderedSet
     let next = if ordered {
@@ -522,6 +536,18 @@ priv fn act_ets_continue(world: World, mut core: Core, mut p: Process, mut cx: a
     if most == 0 { return .None }
     let back = ordered && p.heap.field(a.a, 6).is_small() && p.heap.field(a.a, 6).word >> 4 == 1
     let last = p.heap.field(a.a, 1)
+    if !ordered && last.is_small() && last.as_count().is_none() {
+        let w = Walk { most, ..Walk.new(.Collect) }
+        w.found = p.heap.items(p.heap.field(a.a, 4))?
+        if p.heap.field(a.a, 5).as_count()? > most && w.found.len() > most {
+            let cut = w.found.len() - most
+            w.over = w.found[..cut].to_vec()
+            // Each time the rest is turned round.
+            w.over.reverse()
+            w.found = w.found[cut..].to_vec()
+        }
+        return found_so_far(core, mut p, id, table, w, compiled)
+    }
     let from = Spot { piece: 0, at: if ordered { 0 } else { last.as_count()? } }
     if ordered {
         from = with_table(mut core, id) { atoms, mut t =>

@@ -615,9 +615,13 @@ priv fn act_is_process_alive(world: World, mut core: Core, mut p: Process, mut c
 }
 
 priv fn act_processes(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let all: Vec<Term> = []
-    for pid in cx.living() { if !core.doors.contains(pid.raw() | PORT) { all.push(p.heap.raw(KIND_PID, pid.raw())) } }
-    .Some(p.heap.list(all, NIL))
+    let all: Vec<u64> = []
+    for pid in cx.living() { if !core.doors.contains(pid.raw() | PORT) { all.push(pid.raw()) } }
+    // The oldest first.
+    all.sort()
+    let pids: Vec<Term> = []
+    for word in all { pids.push(p.heap.raw(KIND_PID, word)) }
+    .Some(p.heap.list(pids, NIL))
 }
 /// A walk through all processes, in a single step: `{Place, Pids}`, or `none` at the end.
 priv fn act_processes_next(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -843,7 +847,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             } else { p.heap.tuple([atom((p.initial >> 36).to_u32()), atom((p.initial >> 8 & 0xfff_ffff).to_u32()), count(p.initial & 0xff), NIL]) }
         }
         "current_stacktrace" => {
-            let raw = note_trace(mut p, Failure { from: p.pc, ..NO_FAILURE })
+            let raw = note_trace(mut p, Failure { from: p.pc, ..NO_FAILURE }, core.depth)
             stack_trace(world, core, mut p.heap, raw)
         }
         "suspending" => {

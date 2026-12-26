@@ -93,6 +93,45 @@ priv fn leave_allocators(world: World, mut core: Core, function: str, of: Term) 
 /// `{size, Now, Most, MostEver}`, or the same of something else. Nobody keeps the largest.
 priv fn amount(mut core: Core, mut h: Heap, name: str, n: u64) -> Term { h.tuple([atom(core.atoms.intern(name)), count(n), count(n), count(n)]) }
 
+/// What the BEAM gets its memory from the system with. Programs ask it how much room is left for literals, because there that has a limit.
+priv const MAPPER: str = "erts_mmap"
+priv const LITERAL_ROOM: u64 = 1 << 30
+
+/// A list of `{Name, Number}`.
+priv fn named_counts(mut core: Core, mut h: Heap, all: [(str, u64)]) -> Term {
+    let list: Vec<Term> = []
+    for (name, n) in all { list.push(named_count(mut core, mut h, name, n)) }
+    h.list(list, NIL)
+}
+priv fn named_term(mut core: Core, mut h: Heap, name: str, t: Term) -> Term { h.tuple([atom(core.atoms.intern(name)), t]) }
+
+/// `{erts_mmap, Part, What}` for both parts, or without the numbers. Here the literals have no limit, so there is always as much room as the BEAM has
+/// at the start.
+priv fn mapped(mut core: Core, mut h: Heap, own: Term, whole: bool) -> [Term; 2] {
+    let used = 8 * h.literals.words.cap() + h.literals.bytes.cap()
+    let total = if used < LITERAL_ROOM / 2 { LITERAL_ROOM } else { used + LITERAL_ROOM }
+    let literals: Vec<Term> = []
+    let others: Vec<Term> = []
+    if whole {
+        let options = named_counts(mut core, mut h, [("scs", total)])
+        let sizes = named_counts(mut core, mut h, [("total", total), ("total_sa", used), ("total_sua", 0), ("used", used), ("used_sa", used), ("used_sua", 0)])
+        let free = named_counts(mut core, mut h, [("used", 0), ("max", 0), ("allocated", 0), ("reserved", 0), ("used_sa", 0), ("used_sua", 0)])
+        let parts = [named_term(mut core, mut h, "sizes", sizes), named_term(mut core, mut h, "free_segs", free)]
+        let parts = h.list(parts, NIL)
+        literals.push(named_term(mut core, mut h, "options", options))
+        literals.push(named_term(mut core, mut h, "supercarrier", parts))
+        let options = named_counts(mut core, mut h, [("scs", 0)])
+        let sizes = named_counts(mut core, mut h, [("used", 8 * core.weight + h.blobs.bytes())])
+        let sizes = [named_term(mut core, mut h, "sizes", sizes)]
+        let sizes = h.list(sizes, NIL)
+        others.push(named_term(mut core, mut h, "options", options))
+        others.push(named_term(mut core, mut h, "os", sizes))
+    }
+    let literals = h.list(literals, NIL)
+    let others = h.list(others, NIL)
+    [h.tuple([own, atom(core.atoms.intern("literal_mmap")), literals]), h.tuple([own, atom(core.atoms.intern("default_mmap")), others])]
+}
+
 /// `system_info({Question, Reference, Allocators})`: each scheduler sends what its allocators have. This is how the Erlang half asks.
 priv fn ask_allocators(world: World, mut core: Core, mut p: Process, question: Term) -> Option<Term> {
     let reference = p.heap.field(question, 1)
@@ -100,7 +139,7 @@ priv fn ask_allocators(world: World, mut core: Core, mut p: Process, question: T
     let names: Vec<str> = []
     for one in p.heap.items(p.heap.field(question, 2))? {
         let name = core.atoms.name(one.as_atom()?).to_owned()
-        if !is_among(ALLOCATORS[..], name) && !is_among(OTHER_ALLOCATORS[..], name) { return .None }
+        if name != MAPPER && !is_among(ALLOCATORS[..], name) && !is_among(OTHER_ALLOCATORS[..], name) { return .None }
         names.push(move name)
     }
     if names.is_empty() { return .None }
@@ -108,6 +147,11 @@ priv fn ask_allocators(world: World, mut core: Core, mut p: Process, question: T
     let all: Vec<Term> = []
     for name in names {
         let own = atom(core.atoms.intern(name))
+        if name == MAPPER {
+            let whole = p.heap.field(question, 0).is(core.atoms.intern("allocator"))
+            for part in mapped(mut core, mut p.heap, own, whole) { all.push(part) }
+            continue
+        }
         let n = bytes_for(world, core, p.heap, name)
         let parts: Vec<Term> = []
         if name == "fix_alloc" {
@@ -128,7 +172,8 @@ priv fn ask_allocators(world: World, mut core: Core, mut p: Process, question: T
         }
         // The BEAM says no more than that it has these.
         let parts = if is_among(ALLOCATORS[..], name) { p.heap.list(parts, NIL) } else { NIL }
-        all.push(p.heap.tuple([own, count(1), parts]))
+        // One for all schedulers has the number 0.
+        all.push(p.heap.tuple([own, count(if name == "sys_alloc" || name == "literal_alloc" { 0 } else { 1 }), parts]))
     }
     let list = p.heap.list(all, NIL)
     p.inbox.push(p.heap.tuple([reference, count(1), list]))

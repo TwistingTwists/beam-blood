@@ -170,6 +170,8 @@ bool leave(const struct Question *q);
 Word ask4(struct enif_environment_t *env, int what, Word a, Word b, Word c, Word d);
 /* Whether this thread is one of the engine's and a library runs on it. */
 bool on_seat(void);
+void wake_from_outside(void);
+bool signal_came(void);
 /* Lets the engine serve other threads while a library on this one waits for them. */
 bool serve_strangers(void);
 

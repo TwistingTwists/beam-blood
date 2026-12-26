@@ -61,7 +61,7 @@ of that case with OTP that runs in `vm/check.sh` from then on. A gap that stays 
 1. **Elixir runs here.** `elixir`, `elixirc`, `mix` and `ex_unit` as they are installed, started by their own scripts. The bar:
    - Elixir's compiler, running here, compiles Elixir's own six applications. The `.beam` files are the same as those it writes on OTP.
    - Elixir's own test suites give the same list of results as on OTP, test by test.
-   - The memory of a module goes back when it is purged. Compiling Elixir code makes and purges thousands, and until now each stays.
+   - The memory of a module goes back when it is purged. Compiling Elixir code makes and purges thousands, and until 0.3 each stayed.
 2. **Sockets.** What is behind `gen_tcp`, `gen_udp`, `inet` and `socket`, for IPv4, IPv6 and local sockets, waited for with `kqueue`. The bar:
    - 50,000 generated steps with sockets, right and wrong ones, answer as on OTP.
    - OTP's `ssl` and `inets` run unmodified: TLS 1.2 and 1.3 between this VM and the BEAM, in both directions.

@@ -51,10 +51,11 @@ priv fn install_drivers(mut vm: Vm) {
 
 /// Tells the engine of a driver that the host has built in.
 pub fn Vm.add_own_driver(mut vm: Vm, at: u64, name: str, can: u64) { add_driver(mut vm.core, at, std.bytes.of_str(name), can) }
-/// Those for programs of the operating system and for files that are open already. They have no name that anybody could use.
-pub fn Vm.use_programs(mut vm: Vm, programs: (u64, u64), open_files: (u64, u64)) {
+/// Those for programs of the operating system, for files that are open already, and for [[Vm.first_port]]. They have no name that anybody could use.
+pub fn Vm.use_programs(mut vm: Vm, programs: (u64, u64), open_files: (u64, u64), forker: (u64, u64)) {
     vm.core.programs = programs
     vm.core.open_files = open_files
+    vm.core.forker = forker
 }
 /// A driver that has come without a file.
 priv fn add_driver(mut core: Core, at: u64, move name: Vec<u8>, can: u64) { core.drivers.push(Driver { at, can, name: move name, path: [], state: .Linked, kills: false, killing: false, ports: 0, users: [], next_path: [], next_kills: false }) }

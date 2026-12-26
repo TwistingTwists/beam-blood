@@ -322,7 +322,7 @@ priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             core.failure = Failure { reason, ..NO_FAILURE }
             native_failed(world, mut core, mut p, e, a, p.pc)
             let f = core.failure
-            let raw = note_trace(mut p, f)
+            let raw = note_trace(mut p, f, std.num.max(1, core.depth))
             let trace = stack_trace(world, core, mut p.heap, raw)
             p.doom = .Some(p.heap.tuple([reason, trace]))
             p.crashed = true

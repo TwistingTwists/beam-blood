@@ -220,7 +220,7 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         "min_heap_size" => .Some(MIN_HEAP)
         "min_bin_vheap_size" => .Some(MIN_BINARY_HEAP)
         "fullsweep_after" => .Some(FULL_SWEEP)
-        "backtrace_depth" => .Some(8)
+        "backtrace_depth" => .Some(TRACE_DEPTH.to_u64())
         "outstanding_system_requests_limit" => .Some(REQUEST_LIMIT)
         _ => .None
     }
@@ -231,6 +231,10 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             if new == 0 || new > 0x7ff_ffff { return .None }
         }
         if name == "fullsweep_after" { if new > 0xffff_ffff { return .None } }
+        if name == "backtrace_depth" {
+            new = std.num.min(new, MOST_DEPTH)
+            core.depth = new.to_u32()
+        }
         core.set_flag(what, if name == "min_heap_size" || name == "min_bin_vheap_size" { heap_size_for(new) } else { new })
         return .Some(count(if name == "outstanding_system_requests_limit" { new } else { old }))
     }
@@ -344,13 +348,53 @@ priv fn native_halt(world: World, mut core: Core, mut p: Process, move a: Args) 
 
 pub fn World.system_version(w: World) -> str { "Erlang/OTP ${w.release} [erts-${w.version}] [source] [64-bit] [smp:1:1] [ds:0:0:0]\n" }
 
-/// What a signal of the operating system does. Until the host catches them, only that is remembered.
-priv fn native_set_signal(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+/// The signals of the operating system that programs can ask for, by their numbers in `vm/nif/signals.c`.
+priv const SIGNALS: [str; 13] = ["sighup", "sigquit", "sigabrt", "sigalrm", "sigterm", "sigusr1", "sigusr2", "sigchld", "sigstop", "sigtstp", "sigcont", "sigwinch", "siginfo"]
+/// What a signal does: what the operating system does by itself, nothing, or `erl_signal_server` is told.
+@derive(Copy)
+priv enum Reaction { Default, Ignore, Tell }
+priv fn reaction_number(r: Reaction) -> u32 { match r { .Default => 0, .Ignore => 1, .Tell => 2 } }
+
+/// What a signal of the operating system does from now on. Without the host's half in C this changes nothing.
+priv fn act_set_signal(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if p.forget(0) is .Some(t) { return .Some(t) }
     let name = a.a.as_atom()
-    let what = core.atoms.name(a.b.as_atom() ?? NONODE)
-    if what != "ignore" && what != "default" && what != "handle" { return core.because(BADOPT) }
-    let known = match core.atoms.name(name?) { "sighup" | "sigquit" | "sigabrt" | "sigalrm" | "sigterm" | "sigusr1" | "sigusr2" | "sigchld" | "sigstop" | "sigtstp" | "sigcont" | "sigwinch" | "siginfo" => true, _ => false }
-    if known { .Some(atom(OK)) } else { .None }
+    let how: Reaction = match core.atoms.name(a.b.as_atom() ?? NONODE) {
+        "default" => .Default
+        "ignore" => .Ignore
+        "handle" => .Tell
+        _ => return core.because(BADOPT)
+    }
+    let wanted = core.atoms.name(name?)
+    for i in 0..SIGNALS.len() {
+        if SIGNALS[i] != wanted { continue }
+        if !world.has_gate { return .Some(atom(OK)) }
+        core.outside = .Signal { which: i.to_u32(), how }
+        p.pause = true
+        return .None
+    }
+    .None
+}
+
+/// Tells `erl_signal_server` which signals have come. If nobody has that name they are lost.
+fn Core.tell_of_signals(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, came: u32) {
+    let .Some(server) = core.names.lookup(core.atoms.intern("erl_signal_server")) else { return }
+    let notify = core.atoms.intern("notify")
+    for i in 0..SIGNALS.len() {
+        if came >> i.to_u32() & 1 == 0 { continue }
+        let name = core.atoms.intern(SIGNALS[i])
+        let h = Heap.new()
+        let t = h.tuple([atom(notify), atom(name)])
+        let message = h.export(t)
+        signal(mut core.blobs, mut cx, server, .Term(move message))
+    }
+}
+
+/// Those that a system reacts to from the beginning: `init` ends it in order, and the others end it at once.
+pub fn first_signals() -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in 0..SIGNALS.len() { if SIGNALS[i] == "sigterm" || SIGNALS[i] == "sigquit" || SIGNALS[i] == "sigusr1" { all.push(i.to_u32()) } }
+    all
 }
 
 /// `{All, SinceLastTime}`.

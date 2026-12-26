@@ -21,6 +21,9 @@ pub shareable extern service Library {
     fn about(@ptr erts: [u8], @ptr otp: [u8], minor: i32) = "vm_nif_about"
     fn files(mut to: [u64]) = "vm_nif_files"
     fn curve(f: u32, x: f64, y: f64) -> f64 = "vm_nif_curve"
+    fn width(character: u32) -> i32 = "vm_nif_width"
+    fn catch_signal(which: u32, how: u32) = "vm_nif_catch"
+    fn signals() -> u32 = "vm_nif_signals"
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
 }
 
@@ -42,6 +45,9 @@ pub layer Open: vm.Gate needs { Library } {
     fn clock(mut to: [i64], n: u32) { Library.clock(mut to, n) }
     fn files(mut to: [u64]) { Library.files(mut to) }
     fn curve(f: u32, x: f64, y: f64) -> f64 { Library.curve(f, x, y) }
+    fn width(character: u32) -> i32 { Library.width(character) }
+    fn catch_signal(which: u32, how: u32) { Library.catch_signal(which, how) }
+    fn signals() -> u32 { Library.signals() }
 }
 
 /// Tells libraries which runtime system it is, and the engine which drivers are already there.
@@ -52,17 +58,22 @@ pub fn introduce(mut engine: vm.Vm, version: str, release: str) needs { Library 
     r.push(0)
     Library.about(v, r, vm.interface_version(release))
     let can: [u64; 1] = [0]
-    let at = Library.own_driver(0, mut can)
-    engine.add_own_driver(at, "ram_file_drv", can[0])
     let programs = Library.own_driver(1, mut can)
     let can_programs = can[0]
     let files = Library.own_driver(2, mut can)
-    engine.use_programs((programs, can_programs), (files, can[0]))
+    let can_files = can[0]
+    let forker = Library.own_driver(5, mut can)
+    engine.use_programs((programs, can_programs), (files, can_files), (forker, can[0]))
     let streams = Library.own_driver(3, mut can)
     engine.add_own_driver(streams, "tcp_inet", can[0])
     let datagrams = Library.own_driver(4, mut can)
     engine.add_own_driver(datagrams, "udp_inet", can[0])
+    let ram_files = Library.own_driver(0, mut can)
+    engine.add_own_driver(ram_files, "ram_file_drv", can[0])
 }
+
+/// From now on the signals of the operating system that a system reacts to from the beginning come to the engine.
+pub fn catch_signals() needs { Library } { for i in vm.first_signals() { Library.catch_signal(i, 2) } }
 
 /// Waits for so many nanoseconds, below 0 forever, or until a thread of a library has a question or `file` something to read.
 /// Answers whether that has. Below 0 there is no file.

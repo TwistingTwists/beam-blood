@@ -522,3 +522,8 @@ static ErlDrvEntry programs = {.driver_name = "spawn", .stop = stop_program, .ou
 static ErlDrvEntry open_files = {.driver_name = "fd", .stop = stop_files, .outputv = to_write, .ready_input = can_read, .ready_output = can_write,
                                  .ready_async = heard, .stop_select = close_file, .control = control_files, SINCE};
 const struct OwnDriver own_programs = {&programs, start_program}, own_files = {&open_files, start_files};
+
+/* The driver of the port that is there from the beginning. The BEAM starts programs with it; here it does nothing, but can be seen. */
+static ErlDrvData start_nothing(ErlDrvPort port, char *name) { return (void)name, (ErlDrvData)port; }
+static ErlDrvEntry nothing = {.driver_name = "forker", .start = start_nothing, SINCE};
+const struct OwnDriver own_forker = {&nothing, NULL};

@@ -1,8 +1,8 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0]).
--export([fib/1, sum/2, told/1, works/1]).
+-export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0]).
+-export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
 
@@ -133,6 +133,137 @@ traced_versions() ->
     Load(), Look(), say(erlang:trace_pattern({marked, '_', '_'}, true, [local, call_count])), Look(), Load(), Look(),
     say(erlang:trace_pattern(on_load, true, [local, call_count])), say([erlang:trace_info(on_load, I) || I <- [traced, call_count, all]]), Load(), Look(), code:purge(marked), Look(),
     erlang:trace_pattern(on_load, false, [local, call_count]), say(erlang:trace_info(on_load, foo)), Load(), Look(), code:purge(marked), code:delete(marked), say(erlang:trace_info({marked, f, 0}, traced)).
+
+%% ---- what a purged module leaves
+
+purged_one(V, N) ->
+    Fun = {'fun', 1, {clauses, [{clause, 1, [{var, 1, 'X'}], [], [{tuple, 1, [{integer, 1, V}, {var, 1, 'X'}]}]}]}},
+    Constant = erl_parse:abstract({V, "text", <<"bytes of ", (integer_to_binary(V))/binary>>, 1.5, 1 bsl 80, #{a => [V]}, [lists:seq(1, V)]}),
+    More = [{function, 1, list_to_atom("g" ++ integer_to_list(I)), 0, [{clause, 1, [], [], [erl_parse:abstract({I, float(V)})]}]} || I <- lists:seq(1, N)],
+    {ok, purged, B} = compile:forms([{attribute, 1, module, purged}, {attribute, 1, compile, [export_all]}, {function, 1, make, 0, [{clause, 1, [], [], [Fun]}]}, {function, 1, constant, 0, [{clause, 1, [], [], [Constant]}]} | More], [nowarn_export_all]),
+    B.
+load_purged(B) -> {module, purged} = code:load_binary(purged, "purged", B).
+tried(F) -> try F(a) catch E:{R, _} -> {E, R}; E:R -> {E, R} end.
+
+%% A fun belongs to what its module said, not to how often that was loaded.
+versions_come_back() ->
+    [A, B] = [purged_one(V, N) || {V, N} <- [{1, 0}, {2, 30}]], load_purged(A), F = purged:make(), C = purged:constant(),
+    Look = fun(What) -> say({What, tried(F), purged:make() =:= F, [X || {_, X} <- [erlang:fun_info(F, name)]]}) end,
+    Look(first), load_purged(A), Look(twice), code:purge(purged), Look(purged), load_purged(B), G = purged:make(), Look(other), code:purge(purged), Look(purged),
+    load_purged(A), Look(back), code:purge(purged), Look(purged), say(tried(G)), code:delete(purged), code:purge(purged), say([tried(F), tried(G)]), say(C).
+%% The code of one goes where another one was, and nobody notices. Some modules are mostly instructions, and some mostly what these refer to.
+rooms_are_used_again() ->
+    rand:seed(exsss, {1, 2, 3}), Names = [list_to_atom("room" ++ [C]) || C <- "abcdefgh"], Number = fun(N) -> {integer, 1, N} end, X = {var, 1, 'X'}, Self = {call, 1, {atom, 1, self}, []},
+    Clause = fun(P, B) -> {clause, 1, P, [], B} end, Is = fun(V, N, K) -> {V, float(V + 1000 * N), <<"bytes of ", (integer_to_binary(V))/binary>>, lists:seq(1, K rem 7)} end,
+    Make = fun(Name, V, N, K) ->
+        Calls = [{function, 1, list_to_atom("g" ++ integer_to_list(I)), 0, [Clause([], lists:duplicate(5, Self) ++ [Number(I + V)])]} || I <- lists:seq(1, N)],
+        Of = {function, 1, 'of', 1, [Clause([Number(I * 3)], [Number(I * V)]) || I <- lists:seq(1, K)] ++ [Clause([X], [{tuple, 1, [X, erl_parse:abstract(Is(V, N, K))]}])]},
+        {ok, Name, B} = compile:forms([{attribute, 1, module, Name}, {attribute, 1, compile, [export_all]}, Of | Calls], [nowarn_export_all, nowarn_unused_vars]), {B, V, N, K} end,
+    Some = maps:from_list([{Name, list_to_tuple([Make(Name, V, A, B) || V <- lists:seq(1, 6), {A, B} <- [{rand:uniform(30), 3}, {2, rand:uniform(100)}]])} || Name <- Names]),
+    Right = fun(Name, {_, V, N, K}) ->
+        [begin R = list_to_atom("g" ++ integer_to_list(I)), true = Name:R() =:= I + V end || I <- [1, N]], [true = Name:'of'(I * 3) =:= I * V || I <- [1, K]], true = Name:'of'(x) =:= {x, Is(V, N, K)},
+        try Name:'of'() catch error:undef:S -> [{Name, 'of', [], _}, {booted, _, _, _} | _] = S end end,
+    Round = fun(_, There) ->
+        Name = lists:nth(rand:uniform(8), Names), {B, _, _, _} = One = element(rand:uniform(12), maps:get(Name, Some)), {module, Name} = code:load_binary(Name, "room", B), rand:uniform(2) > 1 andalso code:purge(Name),
+        Now = case rand:uniform(3) of 1 -> code:purge(Name), code:delete(Name), code:purge(Name), maps:remove(Name, There); _ -> There#{Name => One} end, maps:foreach(Right, Now), Now
+    end,
+    First = lists:foldl(Round, #{}, lists:seq(1, 300)), Before = erlang:memory(code), Then = lists:foldl(Round, First, lists:seq(1, 600)),
+    say([{Name, V} || {Name, {_, V, _, _}} <- lists:sort(maps:to_list(Then))]), say(erlang:memory(code) - Before < 1000000).
+%% A package asks how much room there is for literals before it keeps something for good.
+allocators() ->
+    Names = fun N([{K, V} | T]) when is_atom(K) -> [{K, N(V)} | N(T)]; N([X | T]) -> [N(X) | N(T)]; N(X) when is_integer(X) -> number; N(X) -> X end,
+    All = erlang:system_info({allocator, erts_mmap}), [{default_mmap, _}, {literal_mmap, L}] = All, {_, [{sizes, S}, {free_segs, F}]} = lists:keyfind(supercarrier, 1, L),
+    say([Names(S), Names(F), proplists:get_value(total, S) - proplists:get_value(used, S) > 1000000000, erlang:system_info({allocator_sizes, erts_mmap}), try erlang:system_info({allocator, erts_map}) catch error:R -> R end]),
+    say([I || {instance, I, _} <- erlang:system_info({allocator, literal_alloc})]).
+%% A program that keeps things by their processes shows them in the order in which they came, although places are used again.
+later_is_greater() ->
+    New = fun(N) -> [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, N)] end,
+    End = fun(P) -> M = monitor(process, P), exit(P, kill), receive {'DOWN', M, _, _, _} -> ok end end,
+    say(lists:usort([begin
+        Old = New(20), [End(P) || P <- Old, erlang:phash2(P, 2) =:= 0], Late = New(20),
+        All = [self() | Old] ++ Late, [End(P) || P <- Old ++ Late], All =:= lists:sort(All)
+    end || _ <- lists:seq(1, 50)])),
+    Old = New(10), [End(P) || P <- Old, erlang:phash2(P, 2) =:= 0], Late = New(10), say(lists:suffix(Late, processes())),
+    Open = fun(N) -> [open_port({spawn, "/bin/cat"}, []) || _ <- lists:seq(1, N)] end,
+    A = Open(5), [port_close(P) || P <- [lists:nth(4, A), lists:nth(2, A)]], B = Open(5),
+    say([A ++ B =:= lists:sort(A ++ B), erlang:ports() =:= lists:sort(erlang:ports()), lists:suffix(B, erlang:ports())]).
+%% All objects of one key in a bag are found together, and a limit gives the newest ones first. Elixir asks for the last
+%% value of an attribute that way.
+limited_bags() ->
+    All = fun All('$end_of_table') -> ['$end']; All({L, '$end_of_table'}) -> [L]; All({L, {_, At, Limit, _, More, N} = C}) -> [{L, At, Limit, More, N} | All(ets:select(C))] end,
+    [begin
+        T = ets:new(t, [Type]), [ets:insert(T, {{a, k}, N}) || N <- [1, 2, 3, 4, 5, 7, 6]], [ets:insert(T, {b, N}) || N <- [1, 2]],
+        [say({Type, K, Limit, All(ets:select(T, [{{K, '$1'}, Guards, ['$1']}], Limit))}) || K <- [{a, k}, b, c], Guards <- [[], [{'>', '$1', 2}]], Limit <- [1, 2, 3, 6, 7, 8]],
+        say([ets:match(T, {{a, k}, '$1'}, 7), ets:match_object(T, {b, '_'}, 2), element(1, ets:select_reverse(T, [{{{a, k}, '$1'}, [], ['$1']}], 2))]),
+        {L, C} = ets:match(T, {{a, k}, '$1'}, 2), ets:delete(T, {a, k}), say([L, All(ets:match(C))]), ets:delete(T)
+    end || Type <- [bag, duplicate_bag]].
+%% Signals of the operating system: `erl_signal_server` is told of those that are handled, also while others are busy, and the program
+%% that sent them is not concerned.
+signals() ->
+    Me = self(), ok = gen_event:add_handler(erl_signal_server, ?MODULE, Me),
+    Send = fun(Name) -> os:cmd("kill -" ++ Name ++ " " ++ os:getpid()) end, Busy = spawn(fun Loop() -> Loop() end),
+    [begin say([S, os:set_signal(S, handle), Send(Name), receive {came, X} -> X after 5000 -> nothing end]), say([os:set_signal(S, ignore), Send(Name), receive {came, Y} -> Y after 50 -> nothing end]) end
+        || {S, Name} <- [{sighup, "HUP"}, {sigusr2, "USR2"}, {sigalrm, "ALRM"}, {sigabrt, "ABRT"}, {sigcont, "CONT"}, {sigwinch, "WINCH"}]],
+    exit(Busy, kill), say(os:cmd("trap 'echo heard' HUP; kill -HUP $$; echo done")),
+    %% Also when nothing else happens.
+    ok = os:set_signal(sighup, handle), os:cmd("(sleep 0.3; kill -HUP " ++ os:getpid() ++ ") > /dev/null 2>&1 &"), {T, Z} = timer:tc(fun() -> receive {came, Z} -> Z after 5000 -> nothing end end), say([Z, T < 3000000]),
+    say([catch os:set_signal(S, H) || {S, H} <- [{sigkill, handle}, {sighup, other}, {sigstop, handle}, {sigchld, ignore}]]), say(os:cmd("exit 3; echo no") ++ os:cmd("echo yes")).
+%% Whoever ends a system from outside asks for it in this way, and everything is shut down in order.
+asked_to_end() ->
+    logger:set_primary_config(level, none), say(element(1, init:get_status())), os:cmd("kill -TERM " ++ os:getpid()), receive after 10000 -> say(late) end.
+%% Tells a process which signals `erl_signal_server` hears of.
+init(To) -> {ok, To}.
+handle_event(E, To) -> To ! {came, E}, {ok, To}.
+handle_call(_, To) -> {ok, ok, To}.
+%% One port is there from the beginning, which programs find when they look for any port at all.
+first_port() ->
+    Try = fun(F) -> try F() catch C:E -> {C, E} end end, [P] = erlang:ports(),
+    say([is_port(P), erlang:system_info(port_count), whereis(forker), [erlang:port_info(P, K) || K <- [name, links, connected, input, output, os_pid, registered_name, monitors, monitored_by, queue_size, locking, parallelism]] =:=
+        [{name, "forker"}, {links, []}, {connected, whereis(init)}, {input, 0}, {output, 0}, {os_pid, undefined}, [], {monitors, []}, {monitored_by, []}, {queue_size, 0}, {locking, driver_level}, {parallelism, false}]]),
+    say([Try(fun() -> port_command(P, "x") end), Try(fun() -> port_control(P, 1, "x") end), Try(fun() -> erlang:port_call(P, 1, x) end), Try(fun() -> port_connect(P, self()) end), erlang:port_info(P, connected) =:= {connected, self()}]),
+    M = erlang:monitor(port, P), say([is_reference(M), Try(fun() -> link(P) end), erlang:port_info(P, links) =:= {links, [self()]}, unlink(P), erlang:demonitor(M)]),
+    say(erl_ddll:loaded_drivers()), P ! {self(), {command, "x"}}, say(receive X -> X after 50 -> none end).
+%% `cover` asks the runtime system whether it counts lines by itself. If not, it adds that to the module.
+covered() ->
+    ok = file:write_file("counted.erl", "-module(counted).\n-export([f/1, g/0]).\nf(0) ->\n  zero;\nf(N) when N > 0 ->\n  f(N - 1).\ng() ->\n  never.\n"),
+    {ok, _} = cover:start(), say(cover:compile("counted.erl")), say([counted:f(3), counted:f(0), catch counted:f(-1)] =/= []),
+    [say(cover:analyse(counted, What, Level)) || What <- [coverage, calls], Level <- [line, clause, function, module]], say(cover:which_nodes()), cover:stop(), say(code:which(counted)).
+%% How many columns characters take, which the shell asks for, in ranges of the same width.
+widths() ->
+    {module, _} = code:ensure_loaded(prim_tty), Of = fun(C) -> try prim_tty:npwcwidth(C) catch E:R -> {E, R} end end,
+    Ranges = lists:foldl(fun(C, [{From, To, X} | More]) -> case Of(C) of X -> [{From, C, X} | More]; Y -> [{C, C, Y}, {From, To, X} | More] end end, [{0, 0, Of(0)}], lists:seq(1, 16#3ffff)),
+    say([length(Ranges), erlang:phash2(Ranges), lists:sublist(lists:reverse(Ranges), 12)]), say([{C, Of(C)} || C <- [16#110000, -1, 16#7fffffff, 16#80000000, 1 bsl 40, a, $\n, 16#4e00, 16#1f600, 16#301]]).
+%% A release has a runtime system of its own, with the modules it begins with next to it, and runs from any directory.
+release() ->
+    Version = fun(A) -> _ = application:load(A), {ok, V} = application:get_key(A, vsn), V end, Erts = erlang:system_info(version),
+    _ = file:del_dir_r("there"), [file:delete("small." ++ X) || X <- ["script", "boot", "tar.gz"]],
+    ok = file:write_file("small.rel", io_lib:format("~p.~n", [{release, {"small", "1"}, {erts, Erts}, [{A, Version(A)} || A <- [kernel, stdlib]]}])),
+    say(systools:make_script("small", [silent, {path, []}]) =:= error), say(systools:make_tar("small", [{erts, code:root_dir()}, silent]) =:= error),
+    ok = erl_tar:extract("small.tar.gz", [compressed, {cwd, "there"}]), {ok, Here} = file:get_cwd(), Root = Here ++ "/there", Bin = Root ++ "/erts-" ++ Erts ++ "/bin",
+    say(os:cmd("ROOTDIR=" ++ Root ++ " BINDIR=" ++ Bin ++ " EMU=beam PROGNAME=erl " ++ Bin ++ "/erlexec -boot " ++ Root ++ "/releases/1/start -noshell -eval 'spawn(fun() -> timer:sleep(20000), halt(9, [{flush, false}]) end), io:format(\"~p~n\", [[code:root_dir() =:= \"" ++ Root ++
+        "\", [element(1, A) || A <- application:which_applications()], code:which(lists) =/= non_existing, length([P || P <- code:get_path(), lists:prefix(\"" ++ Root ++ "\", P)])]]), halt().' 2>&1")).
+%% ExUnit asks for longer stack traces than usual, and Elixir's evaluation counts on getting them.
+deep_traces() ->
+    Me = self(), logger:set_primary_config(level, none),
+    [begin
+        Old = erlang:system_flag(backtrace_depth, D),
+        Caught = [try d0({4, F}) catch _:_:S -> length(S) end || F <- [fun() -> error(x) end, fun() -> 1 + Me end, fun() -> throw(x) end, fun() -> hd(Me) end, fun() -> nosuch:function() end, fun() -> error(x, [1, 2]) end, fun() -> lists:map(3, 4) end]],
+        {_, M} = spawn_monitor(fun() -> d0({4, fun() -> error(x) end}) end), Down = receive {'DOWN', M, _, _, {x, S1}} -> length(S1) end,
+        {'EXIT', {x, S2}} = (catch d0({4, fun() -> error(x) end})), {current_stacktrace, S3} = d0({4, fun() -> process_info(self(), current_stacktrace) end}),
+        Raised = [try erlang:raise(error, x, [{m, f, 1, [{line, I}]} || I <- lists:seq(1, N)]) catch _:_:T -> length(T) end || N <- [0, 1, 8, 9, 21, 100]],
+        say({D, Old, Caught, Down, length(S2), length(S3), Raised})
+    end || D <- [0, 1, 2, 5, 8, 9, 20, 64, 65, 5000, 8]].
+d0(X) -> element(1, {d1(X)}).
+d1(X) -> element(1, {d2(X)}).
+d2(X) -> element(1, {d3(X)}).
+d3(X) -> element(1, {d4(X)}).
+d4(X) -> element(1, {d5(X)}).
+d5(X) -> element(1, {d6(X)}).
+d6(X) -> element(1, {d7(X)}).
+d7(X) -> element(1, {d8(X)}).
+d8(X) -> element(1, {d9(X)}).
+d9({0, F}) -> element(1, {F()});
+d9({N, F}) -> element(1, {d0({N - 1, F})}).
 
 %% ---- sockets
 

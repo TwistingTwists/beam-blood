@@ -117,14 +117,16 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
             }
             .Delete { module } => {
                 forget_points(mut vm, module)
-                unreach(mut vm.world, module)
-                if vm.world.module_index.remove(module) is .Some(unit) { let _ = vm.world.old.insert(module, unit) }
+                if vm.world.module_index.remove(module) is .Some(unit) {
+                    unreach(mut vm.world, unit)
+                    let _ = vm.world.old.insert(module, unit)
+                }
                 truth(true)
             }
             .Purge { module } => {
                 if vm.world.old.remove(module) is .Some(unit) {
-                    forget_unit(mut vm.world, unit)
                     drop_library(mut vm.core, unit)
+                    leave_unit(mut vm, unit)
                 }
                 truth(true)
             }
@@ -139,20 +141,33 @@ priv fn take_prepared(mut all: Vec<Prepared>, number: u64) -> Option<Prepared> {
 }
 
 /// Calls from other modules lead nowhere now, not even to a built-in that a module brings its own version of.
-priv fn unreach(mut world: World, module: u32) { for i in 0..world.exports.len() { if world.exports[i].module == module && world.exports[i].target is .Code(_) { world.exports[i].target = .Unknown } } }
+priv fn unreach(mut world: World, unit: u32) {
+    for k in 0..world.modules[unit.to_u64()].exports.len() {
+        let i = world.modules[unit.to_u64()].exports[k].to_u64()
+        if world.exports[i].target is .Code(_) { world.exports[i].target = .Unknown }
+    }
+}
 
 /// Set in the arity of a [[Lambda]] whose code is gone, so that no call fits it.
 priv const GONE: u32 = 0x1_0000
 
-/// Funs of this version have no code any more. Its place is not used again.
-priv fn forget_unit(mut world: World, unit: u32) { for i in 0..world.lambdas.len() { if world.lambdas[i].unit == unit { world.lambdas[i].arity = world.lambdas[i].arity | GONE } } }
+/// This version is gone. Its places and its number are for others now.
+priv fn leave_unit(mut vm: Vm, unit: u32) {
+    let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: NIL, compile: NIL, md5: [], path: "" }
+    let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
+    // Unless the same version has been loaded once more.
+    for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { if vm.world.lambdas[i].unit == unit { vm.world.lambdas[i].arity = vm.world.lambdas[i].arity | GONE } }
+    leave_foreign(mut vm.core, mut m.foreign)
+    leave_literals(vm.core.literals, mut vm.core.spare_literals, m.literals)
+    leave_room(mut vm.world, m.code)
+    vm.world.free_units.push(unit)
+}
 
 /// Whether the process would come back to code of this version.
 priv fn runs_unit(world: World, p: Process, unit: u32) -> bool {
     let m = world.modules[unit.to_u64()]
-    if m.functions == m.functions_end { return false }
-    let from = world.functions[m.functions].from
-    let to = if m.functions_end < world.functions.len() { world.functions[m.functions_end].from } else { world.code.len().to_u32() }
+    let from = m.code
+    let to = m.code_end
     let pc = world.home(p.pc)
     let cp = world.home(p.cp)
     if pc >= from && pc < to || cp >= from && cp < to { return true }
