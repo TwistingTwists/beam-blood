@@ -44,6 +44,47 @@ test "I3 a slot is retired rather than reuse its last generation" {
     let _ = Runtime.shutdown(move rt)
 }
 
+test "I3 later lives have greater addresses if that is asked for" {
+    let rt = stage(Config { ascending: true })
+    let all: Vec<Pid> = []
+    let kept: Vec<Pid> = []
+    // Slots come back in many orders: some lives stay, and those that end do so from both sides.
+    for round in 0..40u64 {
+        for _ in 0..1 + round % 7 {
+            let pid = enter(mut rt)
+            if all.len() > 0 { assert all[all.len() - 1].raw() < pid.raw() }
+            all.push(pid)
+            kept.push(pid)
+        }
+        for i in 0..kept.len() / 2 {
+            let oldest = (round + i) % 3 == 0
+            assert rt.kill(kept[if oldest { 0 } else { kept.len() - 1 }])
+            kept = (if oldest { kept[1..] } else { kept[..kept.len() - 1] }).to_vec()
+        }
+        assert_sound(rt)
+    }
+    for pid in all { assert rt.is_alive(pid) == kept.contains(pid) }
+    // The slots were used again: there are far fewer than lives.
+    assert rt.cx.slots.len() * 3 < all.len()
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I3 addresses stay different when no greater one is left" {
+    let rt = stage(Config { ascending: true, max_generation: 3 })
+    let seen: Vec<Pid> = []
+    for n in 0..60u64 {
+        let pid = enter(mut rt)
+        for old in seen { assert old != pid && !rt.is_alive(old) }
+        seen.push(pid)
+        if n > 0 && n < 3 { assert seen[n - 1].raw() < pid.raw() }
+        assert rt.kill(pid)
+        assert_sound(rt)
+    }
+    // Every slot has three lives, but the first one, which had them all in ascending order, and the host's.
+    assert rt.cx.slots.len() == 21
+    let _ = Runtime.shutdown(move rt)
+}
+
 test "I4 a refused send gives the message back, whatever the reason" {
     let rt = stage(Config { mailbox_capacity: 2, max_messages: 3 })
     let a = enter(mut rt)

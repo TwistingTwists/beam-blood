@@ -98,6 +98,9 @@ pub struct Context<P, M, F> {
     priv config: Config,
     priv slots: Vec<Slot>,
     priv free_slot: u32,
+    /// The slot and generation of the newest life, if [[Config]] wants them ascending.
+    priv last_slot: u32,
+    priv last_gen: u32,
     priv live: u32,
     priv nodes: Vec<Node<M, F>>,
     priv free_node: u32,
@@ -129,7 +132,7 @@ priv fn slot_new(gen: u32, status: Status) -> Slot {
 
 priv fn context_new<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(config: Config) -> Context<P, M, F> {
     Context<P, M, F> {
-        config, slots: [slot_new(1, .Host)], free_slot: NIL, live: 0,
+        config, slots: [slot_new(1, .Host)], free_slot: NIL, last_slot: HOST, last_gen: 1, live: 0,
         nodes: [], free_node: NIL, messages: 0,
         edges: [], free_edge: NIL, live_edges: 0,
         run_head: NIL, run_tail: NIL, runnable: 0,
@@ -170,8 +173,20 @@ priv fn slot_claim<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32
         cx.free_slot = cx.slots[i].at
         cx.slots[i] = slot_new(cx.slots[i].gen, .Idle)
     }
+    if cx.config.ascending { ascend(mut cx, slot) }
     cx.live += 1
     slot
+}
+
+/// Gives the life that begins in this slot the greatest address so far.
+///
+/// Slots of one generation are taken in ascending order, and the next one begins when that is not so. The slot has
+/// not had this generation yet: if its last life was in the present one, the newest is in the same slot or a later one.
+priv fn ascend<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
+    if cx.last_gen >= cx.config.max_generation { return }
+    if slot <= cx.last_slot { cx.last_gen += 1 }
+    cx.last_slot = slot
+    cx.slots[slot.to_u64()].gen = cx.last_gen
 }
 
 /// Ends a life. The generation moves on, so every `Pid` of the old life is stale from here. A slot

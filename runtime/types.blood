@@ -159,5 +159,9 @@ pub struct Config {
     pub max_monitors: u32 = 16_000_000,
     /// Lives a slot may have before it is retired for good. Lower it only to test retirement.
     pub max_generation: u32 = 4_294_967_295,
+    /// Whether the address of an actor is greater than those of all that were made before it. Generations are then
+    /// counted for all slots together, and it holds until `max_generation` is reached. From there on each slot goes on
+    /// with its own ones, so that no address ever comes back.
+    pub ascending: bool = false,
     pub trace: TraceMode = .Off,
 }

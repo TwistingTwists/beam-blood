@@ -45,6 +45,10 @@ Execution = Yielded | Waiting | Completed | Raised { class, reason } | Exited(re
 A `Pid` is *live* if its slot has its generation and the slot is `Idle`, `Queued`, `Running` or `Host`.
 Every operation that takes a `Pid` first asks this, in one function (`slot_of`).
 
+With `Config.ascending` generations are counted for all slots together, and the next one begins when a slot is
+taken that is not above the last. So a later actor has a greater `Pid`, which programs written for the BEAM rely
+on. After the last generation each slot goes on with its own ones, as without it.
+
 `Execution` is what one turn reports and `Exit` is how a life ended. They differ because three ways to
 end are not the program's own doing.
 

@@ -290,13 +290,13 @@ priv fn draw_host(mut t: std.Tape, o: models.oracle.Oracle) -> Host {
 }
 
 /// Sums over all cases, to know what the cases did.
-priv struct Tally { cases: u64, operations: u64, entries: u64, turns: u64, exits: u64, retired: u64, joined: u64, rare: models.oracle.Rare }
+priv struct Tally { ascending: bool, cases: u64, operations: u64, entries: u64, turns: u64, exits: u64, retired: u64, joined: u64, rare: models.oracle.Rare }
 
-priv fn tally() -> Tally { Tally { cases: 0, operations: 0, entries: 0, turns: 0, exits: 0, retired: 0, joined: 0, rare: models.oracle.Rare {} } }
+priv fn tally(ascending: bool) -> Tally { Tally { ascending, cases: 0, operations: 0, entries: 0, turns: 0, exits: 0, retired: 0, joined: 0, rare: models.oracle.Rare {} } }
 
 /// One case. True if the runtimes and the oracle agree throughout.
 priv fn play(mut t: std.Tape, twist: models.oracle.Twist, mut sum: Tally) -> bool {
-    let config = draw_config(mut t)
+    let config = actor.Config { ascending: sum.ascending, ..draw_config(mut t) }
     let o = models.oracle.Oracle.new(config, twist, PAYLOADS)
     let first = side(config)
     let twin = side(config)
@@ -352,6 +352,8 @@ priv fn play(mut t: std.Tape, twist: models.oracle.Twist, mut sum: Tally) -> boo
         for id in 0..PAYLOADS { if wrong == "" && s.0[id] != (if o.made[id] { 1 } else { 0 }) { wrong = "after shutdown, payload $id disposed of ${s.0[id]} times" } }
         if wrong == "" && (s.1.spawned != s.1.exited || s.1.sent != sent || s.1.reclaimed != before + queued) { wrong = "counters after shutdown" }
     }
+    // With few generations they end before the lives do, and then nothing is promised.
+    if sum.ascending && config.max_generation > OPERATIONS { for i in 1..names.pids.len() { if names.pids[i] <= names.pids[i - 1] { wrong = "life $i has a smaller address than the one before" } } }
     if wrong != "" && t.tracing { t.show("wrong", wrong) }
     wrong == ""
 }
@@ -381,8 +383,8 @@ priv const CASES: u64 = 4_000
 ///
 /// `verify` runs trial `i` on seed + `i`, so seeds must lie further apart than [[CASES]] or the campaigns
 /// repeat each other.
-priv fn campaign(seed: u64, entries: u64, turns: u64, exits: u64) needs { std.test.Asserts } {
-    let sum = tally()
+priv fn campaign(seed: u64, ascending: bool, entries: u64, turns: u64, exits: u64) needs { std.test.Asserts } {
+    let sum = tally(ascending)
     verify.property(name: "random", seed: seed, trials: CASES, shrink_replays: 2000) { mut t => play(mut t, .None, mut sum) }
     std.test.assert_eq("operations", sum.operations, CASES * OPERATIONS)
     let r = sum.rare
@@ -393,15 +395,16 @@ priv fn campaign(seed: u64, entries: u64, turns: u64, exits: u64) needs { std.te
     if sum.entries != entries || sum.turns != turns || sum.exits != exits { std.test.fail_msg("${sum.entries} trace entries, ${sum.turns} turns, ${sum.exits} exits, retired ${sum.retired}, joined ${sum.joined}, $r") }
 }
 
-test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, 416281, 64012, 23282) }
-test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, 411861, 62974, 22939) }
-test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, 413644, 63142, 23245) }
+test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, false, 416281, 64012, 23282) }
+test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, false, 411861, 62974, 22939) }
+test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, false, 413644, 63142, 23245) }
+test "I1 to I11 and I13 hold in the same runs when addresses ascend" { campaign(1_000_000, true, 416281, 64012, 23282) }
 
 test "the random runs catch a wrong oracle and unequal inputs" {
     let caught: Vec<verify.BreakVerdict> = []
     let twists: [models.oracle.Twist; 9] = [.WokenFirst, .KeepsMail, .NoLateDown, .OneStepMore, .OrphansLive, .RoomForOneMore, .OldestToldFirst, .UnequalTwin, .UnequalJoin]
     for twist in twists {
-        let sum = tally()
+        let sum = tally(false)
         let proof = verify.check(name: "twist", seed: 1_000_000, trials: 200, shrink_replays: 500) { mut t => play(mut t, twist, mut sum) }
         caught.push(verify.breaks("$twist", proof, .{}))
     }
