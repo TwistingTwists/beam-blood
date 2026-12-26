@@ -11,7 +11,7 @@ pub const NOBODY: u64 = 1_000_000
 /// A way for the oracle to be wrong, to show that the comparison notices.
 @derive(Copy, Eq, Show)
 pub enum Twist {
-    None, WokenFirst, KeepsMail, NoLateDown, OneStepMore, OrphansLive, RoomForOneMore, OldestToldFirst,
+    None, WokenFirst, KeepsMail, NoLateDown, OneStepMore, OrphansLive, RoomForOneMore, OldestToldFirst, PassedGetsWhole, PassedToTheIdle, PreferredOnly, PreferredKeepsPlace,
     /// These two leave the oracle right. The test gives one of its other runtimes a reduction too many.
     UnequalTwin, UnequalJoin,
 }
@@ -29,6 +29,7 @@ pub struct Life {
     pub alive: bool,
     /// Its end is complete and its place is free.
     pub gone: bool,
+    priv preferred: bool,
     priv phase: Phase,
     priv mail: Vec<Mail>,
     pub kept: Vec<u64>,
@@ -51,15 +52,17 @@ pub struct Line { pub op: actor.Op, pub who: u64, pub other: u64 }
 @derive(Copy, Show)
 pub struct Rare {
     pub no_actor: u64 = 0, pub full: u64 = 0, pub no_messages: u64 = 0, pub no_place: u64 = 0, pub no_edge: u64 = 0, pub no_monitor: u64 = 0,
-    pub late: u64 = 0, pub orphans: u64 = 0, pub suicide: u64 = 0, pub overspent: u64 = 0, pub lost_mail: u64 = 0, pub cancelled: u64 = 0,
+    pub late: u64 = 0, pub orphans: u64 = 0, pub suicide: u64 = 0, pub overspent: u64 = 0, pub lost_mail: u64 = 0, pub cancelled: u64 = 0, pub passed: u64 = 0, pub not_passed: u64 = 0, pub preferred: u64 = 0, pub alternated: u64 = 0,
 }
 
 pub struct Oracle {
     priv config: actor.Config,
     priv twist: Twist,
     pub lives: Vec<Life>,
-    /// Who runs next, in order.
+    /// Who waits for a turn, in the order they came. The preferred ones are among the others here.
     pub queue: Vec<u64>,
+    /// Whether the last turn that nobody passed on was that of a preferred one.
+    priv had: bool,
     priv edges: Vec<Edge>,
     priv deaths: Vec<Death>,
     pub lines: Vec<Line>,
@@ -69,13 +72,15 @@ pub struct Oracle {
     pub rare: Rare,
     priv left: u32,
     priv over: u32,
+    /// Who shall have the rest of the last turn, or [[NOBODY]].
+    priv heir: u64,
 }
 
-priv fn newborn(phase: Phase) -> Life { Life { alive: true, gone: false, phase, mail: [], kept: [], saw: [], placed: [] } }
+priv fn newborn(phase: Phase) -> Life { Life { alive: true, gone: false, preferred: false, phase, mail: [], kept: [], saw: [], placed: [] } }
 
 pub fn Oracle.new(config: actor.Config, twist: Twist, payloads: u64) -> Oracle {
-    Oracle { config, twist, lives: [newborn(.Listen)], queue: [], edges: [], deaths: [], lines: [], made: Vec.filled<bool>(payloads, false),
-        disposed: Vec.filled<u8>(payloads, 0), counters: actor.Counters {}, rare: Rare {}, left: 0, over: 0 }
+    Oracle { config, twist, lives: [newborn(.Listen)], queue: [], had: false, edges: [], deaths: [], lines: [], made: Vec.filled<bool>(payloads, false),
+        disposed: Vec.filled<u8>(payloads, 0), counters: actor.Counters {}, rare: Rare {}, left: 0, over: 0, heir: NOBODY }
 }
 
 pub fn Oracle.alive(o: Oracle, who: u64) -> bool { who < o.lives.len() && o.lives[who].alive }
@@ -284,12 +289,41 @@ pub fn Oracle.run(mut o: Oracle, reductions: u64) -> bool {
     o.queue.len() == 0
 }
 
+/// The place of the first in the queue that is preferred, or is not.
+priv fn Oracle.first_of(o: Oracle, preferred: bool) -> Option<u64> {
+    for i in 0..o.queue.len() { if o.lives[o.queue[i]].preferred == preferred { return .Some(i) } }
+    .None
+}
+
 @derive(Copy)
 priv enum Ended { Budget, Waiting, Stopped, Raised { reason: u32 } }
 
 priv fn turn(mut o: Oracle) -> u64 {
-    let who = o.queue.remove(0) catch { NotFound {} => 0 }
     let budget = o.config.budget + (if o.twist is .OneStepMore { 1 } else { 0 })
+    let at: u64 = 0
+    let waits = false
+    if o.heir != NOBODY {
+        for i in 0..o.queue.len() { if o.queue[i] == o.heir && o.left > 0 {
+            at = i
+            waits = true
+        } }
+        if waits {
+            o.rare.passed += 1
+            if !(o.twist is .PassedGetsWhole) { budget = o.left }
+        } else {
+            o.rare.not_passed += 1
+            if o.twist is .PassedToTheIdle && o.left > 0 { budget = o.left }
+        }
+        o.heir = NOBODY
+    }
+    if !waits {
+        let first = o.first_of(true)
+        let other = o.first_of(false)
+        at = if first is .Some(i) && (other.is_none() || !o.had || o.twist is .PreferredOnly) { i } else { other ?? 0 }
+        if first.is_some() && other.is_some() { if o.had { o.rare.alternated += 1 } else { o.rare.preferred += 1 } }
+        o.had = first == .Some(at)
+    }
+    let who = o.queue.remove(at) catch { NotFound {} => 0 }
     o.left = budget
     o.over = 0
     write(mut o, .Schedule, who, 0)
@@ -388,6 +422,23 @@ priv fn perform(mut o: Oracle, who: u64, act: models.crew.Act) -> bool {
                 o.over += n - o.left
                 o.left = 0
             }
+            true
+        }
+        .PassTurn { to } => {
+            if o.left > 0 && o.lives[who].alive {
+                o.left -= 1
+                o.heir = to
+            }
+            true
+        }
+        .Prefer { who: target } => {
+            if target == 0 || !o.alive(target) { return true }
+            o.lives[target].preferred = true
+            let queue: Vec<u64> = []
+            for w in o.queue { if w != target || o.twist is .PreferredKeepsPlace { queue.push(w) } }
+            // Whoever waited already waits behind the other preferred ones now.
+            if queue.len() < o.queue.len() { queue.push(target) }
+            o.queue = move queue
             true
         }
     }

@@ -40,7 +40,7 @@ them are of the ten modules that the milestone names: `lists` 91,000, `maps` 40,
 `dict`, `proplists`, `array`, `calendar`, `unicode`, `json` and `uri_string`.
 
 **An installed OTP boots**: `init`, `kernel`, `stdlib` and `sasl`, from OTP's own boot script. The same processes, applications and tables are
-there afterwards. [78 programs](../compat/otp/boot.py) that OTP's `erlexec` starts have the same output, error output and exit status
+there afterwards. [92 programs](../compat/otp/boot.py) that OTP's `erlexec` starts have the same output, error output and exit status
 as with `beam.smp`. From `erl -noshell` to the end of `halt()` it takes 0.050 seconds. The BEAM without JIT takes 0.065, and with it 0.106.
 
 **OTP's `crypto` and `asn1` load as they are installed**, machine code included, and so does any other library that was made for `erl_nif.h`:
@@ -61,7 +61,7 @@ One integer or `ok` per test is a coarse verdict, so more is checked:
 | AtomVM's library tests, on its libraries | 27 of 27 | 27 of 27 |
 | All of them, collecting garbage whenever possible | 482 of 482 | 482 of 482 |
 | AtomVM's library tests on OTP's own libraries, after booting OTP | 27 of 27 | 27 of 27 |
-| Programs started by OTP's `erlexec` | 78 of 78 | 78 of 78 |
+| Programs started by OTP's `erlexec` | 92 of 92 | 92 of 92 |
 | Modules of `stdlib` compiled here, equal to those compiled on OTP | 14 of 14 | 14 of 14 |
 | Generated calls of built-in functions, answers different from OTP | 0 of 207,627 | 0 of 209,127 |
 | Generated calls of OTP's library modules, answers different from OTP | 0 of 305,800 | 0 of 311,900 |
@@ -70,7 +70,9 @@ One integer or `ok` per test is a coarse verdict, so more is checked:
 | Generated regular expressions with subjects and options, different from OTP | 0 of 100,000 | 0 of 100,000 |
 | Generated calls of native libraries, 120,000 of them of `crypto` and `asn1`, and of drivers, different from OTP | 0 of 235,003 | 0 of 235,003 |
 | Calls that once had another answer than OTP, most of them generated | 0 of 33,807 | 0 of 33,807 |
-| Generated steps with sockets, and everything that can be done with one in each state, different from OTP | 0 of 50,469 | 0 of 50,469 |
+| Generated steps with sockets, and everything that can be done with one in each state, different from OTP | 0 of 50,477 | 0 of 50,477 |
+| The same for the functions below the module `socket`, which have no driver, and for names and network interfaces, different from OTP | 0 of 19,674 | 0 of 19,674 |
+| Tests of OTP's own suites for `gen_tcp`, `gen_udp` and `inet` with another result than on OTP, run by [`suites.py`](../compat/otp/suites.py) and not by each check | 0 of 251 | not run |
 | What a server and a client say of TLS 1.2 and 1.3, DTLS and HTTP, one here and one on the BEAM, both ways, or both here, different from both on the BEAM | 0 of 616 | 0 of 616 |
 | Questions about processes, answers different from OTP | 0 of 527 | 0 of 527 |
 | Random groups of processes, whose members see something different | 0 of 60 | 0 of 60 |
@@ -98,9 +100,12 @@ memory and collections, in six ways of running. With and without the shortcuts t
 - **A random group** has five processes that link, monitor, send, trap, kill and replace each other in 60 steps. Compared is what each
   step answered and what everybody has seen in the end.
 - **Steps with sockets** go through two connections at once, for IPv4, IPv6 and local sockets, with packets of six kinds. What has been sent and not
-  been received is known at each step, so none of them depends on the time. Before them come 1,423 cases: each option with many values,
+  been received is known at each step, so none of them depends on the time. Before them come 1,477 cases: each option with many values,
   everything in every state, packets that arrive in pieces, and who hears what when something ends. Up to five of these may be asked again if the computer is
   busy, for they wait some milliseconds.
+- **OTP's own suites** run unmodified under its `common_test`, at the same time here and on the BEAM. Of the 251 tests 195 pass on both, 46 are skipped and
+  10 fail, most because they start a second node. They found what no generated step had: that a queue has to be dropped when nobody wants to linger, that more
+  headers can follow a wrong one, and that a socket can be told to close while it still writes.
 - **TLS** is OTP's `ssl` with its `crypto`, unchanged: [`secure.erl`](../compat/otp/secure.erl) tries certificates that are known, unknown and missing, names,
   protocols, packets, new keys, an upgrade of an open connection and much data, with elliptic curves and with RSA. Then `httpd` and `httpc` talk with it and without.
 - **Questions and groups also run with turns of 7 reductions** instead of 4000, so that processes take turns at other places. The
@@ -248,7 +253,7 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 Known, and not hidden by the tests above:
 
 - **One core.** `erlang:system_info(schedulers)` says 1. Stage 0.5 changes that.
-- **Priorities are remembered and have no effect.** All processes take turns in one queue.
+- **Priorities are remembered and have no effect.** All processes take turns in one queue, and all ports in another.
 - **`kernel` runs only if OTP was booted.** A function that is started directly, as in the first example, has no `application`, no `logger`,
   no code server and no files. `~p` cannot print an atom there, because OTP asks `kernel` how.
 - **No interactive shell.** `prim_tty` reads whole lines from the standard input, never single keys.
@@ -256,12 +261,12 @@ Known, and not hidden by the tests above:
   native libraries that ask for such a thread run on the only one there is.
 - **`crypto:strong_rand_bytes/1` is built in as long as OTP was not booted**, because AtomVM's tests call it. After booting it is OTP's own.
 - **A crash dump is short.** It has the reason and the version, and nothing about processes.
-- **Of the module `socket` there is only opening and closing.** `gen_tcp`, `gen_udp` and `inet` have drivers and do not need it, unless one
-  asks for `inet_backend`. SCTP does not exist, and the settings of a network interface cannot be changed.
+- **Sockets have what macOS offers.** SCTP does not exist, nor do the options, the control messages and the reading of many messages at once
+  that only Linux has. What the module `socket` says of itself is the same as in an OTP that was built on the same system.
 - **Where OTP is wrong about sockets, this VM is not.** With `{packet, 1}` or `{packet, 2}` a packet that is too long for its head is an
   error, `einval`, where OTP sends the end of the length and all of the packet. `gen_tcp:unrecv(S, "")` changes nothing, where OTP answers `emsgsize` next
   and closes the connection. `inet:getopts/2` knows the interface for multicast. [`run.py`](../compat/regressions/run.py) has both answers of the first two.
-- **`inet:getifaddrs/0` says `02:00:00:00:00:00` for hardware addresses on macOS**, which shows them only to programs that it trusts.
+- **`inet:getifaddrs/0` and `net:getifaddrs/0` say `02:00:00:00:00:00` for hardware addresses on macOS**, which shows them only to programs that it trusts.
 - **A long search through a table is not interrupted**, and one through an ordered set with only the first part of a key known looks at
   every row, where the BEAM looks at a range.
 - **The constants of a purged module stay**, those that do not fit in a word, unless a module with the same ones is loaded later. So does every value that
@@ -270,6 +275,8 @@ Known, and not hidden by the tests above:
 - **What a driver can tell apart**: long data may reach `outputv` in fewer or more pieces, if it had been cut out of longer binaries. The numbers of ports
   are larger, for they share them with processes. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
 - **Nobody is warned** when a program switches on the functions that are only for tests, `erts_debug:set_internal_state/2`.
+- **How many atoms and tables there can be** is only what programs are told: `+t` and `+e` choose the numbers of `system_info`, and nothing ends at them. Where
+  the BEAM stops because its table of atoms is full, this VM goes on. The limits for processes and ports, `+P` and `+Q`, hold as on the BEAM.
 - **`erlang:memory/0` adds up what is kept, not what allocators have handed out.** Nothing here is allocated for one purpose or another. What a program
   adds, such as a large binary or the rows of a table, counts as much as on the BEAM, the sum of all is smaller, and nobody keeps the largest there ever was.
 - **`zstd` needs an installed `libzstd`**, which OTP brings along inside the emulator. Without one that module cannot be loaded. The same data may be compressed to
@@ -303,7 +310,7 @@ Known, and not hidden by the tests above:
 | `exec.blood`, `segments.blood`, `funs.blood`, `trace.blood` | The interpreter, matching of binaries, funs, exceptions |
 | `process.blood`, `signals.blood`, `timers.blood` | What one process consists of, what processes tell each other, and when |
 | `tracing.blood`, `natives_tracing.blood` | What tells others of what a process does, and how one asks for that |
-| `ports.blood`, `sockets.blood`, `persistent.blood`, `counters.blood` | Opening ports and asking about them, sockets, `persistent_term`, `atomics` and `counters` |
+| `ports.blood`, `persistent.blood`, `counters.blood` | Opening ports and asking about them, `persistent_term`, `atomics` and `counters` |
 | `tables.blood`, `table_walks.blood`, `specifications.blood` | `ets`: single rows, everything that goes through a table, match specifications |
 | `boot.blood`, `versions.blood`, `system_info.blood`, `memory_info.blood`, `terminal.blood` | What starts first, two versions of a module and purging, what a system says about itself, standard input and output |
 | `resources.blood`, `disk.blood`, `codecs.blood`, `expressions.blood` | Things that end with the last reference to them: open files, compressed streams, patterns |

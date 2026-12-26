@@ -37,7 +37,7 @@ struct Options {
     plain: bool,
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let args = std.os.args()
     try {
         if args.len() > 3 && args[0] == "--damage" { damage(args)? } else if boot_arguments(args) is .Some(at) { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Open } { boot(args, at)? } } } else { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Open } { run(options()?)? } } }
@@ -102,9 +102,7 @@ fn options() -> Options needs { std.sys.Env } fails { Usage } {
 }
 
 /// What programs have asked this one for and that is not done yet.
-linear struct Host {
-    /// The sockets that programs have open, by the numbers the engine knows them by.
-    open: std.SlotMap<std.os.Fd>, names: Map<u64, std.SlotMap.Key<std.os.Fd>>,
+struct Host {
     directories: Vec<str>,
     /// Processes that wait for something to read from the standard input, and the numbers they know that by.
     readers: Vec<(actor.Pid, u64)>,
@@ -115,13 +113,7 @@ linear struct Host {
     parting: bool,
 }
 
-fn new_host(move directories: Vec<str>) -> Host { Host { open: std.SlotMap.new(), names: Map.new(), directories, readers: [], streams: Map.new(), fresh: true, parting: false } }
-
-/// Closes what programs have left open.
-fn close_all(move host: Host) needs { std.sys.Net } {
-    let Host { open, .. } = move host
-    open.into_values().drain_with() { move fd => std.sys.Net.close_quiet(move fd) }
-}
+fn new_host(move directories: Vec<str>) -> Host { Host { directories, readers: [], streams: Map.new(), fresh: true, parting: false } }
 
 /// An engine that knows its surroundings.
 fn new_runtime(budget: u32) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
@@ -144,7 +136,7 @@ fn new_runtime(budget: u32) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.F
 }
 
 /// Runs one function and says how it ended.
-fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let rt = new_runtime(o.budget)?
     rt.engine.world.release = o.release.clone()
     rt.engine.world.version = o.version.clone()
@@ -164,7 +156,6 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     let host = new_host(o.directories.clone())
     let end = try rounds(mut rt, mut host)
     let fresh = host.fresh
-    close_all(move host)
     let e = match end? {
         .Halted(status) => return status
         .Over(e) => e
@@ -186,8 +177,55 @@ fn boot_arguments(args: Vec<str>) -> Option<u64> {
     .None
 }
 
+/// What the last of the emulator's arguments that begins with `flag` asks for: `-P 1024` and `-P1024` are the same.
+fn asked(args: [str], flag: str) -> Option<str> {
+    let last: Option<str> = .None
+    for i in 0..args.len() {
+        if !args[i].starts_with(flag) || (i > 0 && args[i - 1] == flag) { continue }
+        if args[i].len() > flag.len() { last = .Some(args[i][flag.len()..].clone()) } else if i + 1 < args.len() { last = .Some(args[i + 1].clone()) }
+    }
+    last
+}
+
+/// The number that a text begins with, which may have something else after it. `None` if it begins with none.
+fn number_first(text: str) -> Option<u64> {
+    let end: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    while end < bytes.len() && bytes[end] >= 48 && bytes[end] <= 57 { end += 1 }
+    try std.num.parse_u64(text[0..end])
+}
+
+/// Takes the limits that the emulator's arguments ask for, by the BEAM's rules. `Some` if one of them makes no sense.
+fn choose_limits(args: [str], mut limits: vm.Limits) -> Option<str> needs { vm.Gate } {
+    // There is a port for each file that can be open, if that is more than usual.
+    let seen: [u64; 7] = [0; 7]
+    vm.Gate.files(mut seen)
+    while limits.ports < seen[6] && limits.ports < ROOMS_MOST { limits.ports *= 2 }
+    for f in [("-P", "number of processes"), ("-Q", "number of ports")] {
+        let .Some(text) = asked(args, f.0) else { continue }
+        if text == "legacy" { continue }
+        let n = number_first(text) ?? 0
+        if n < 1024 || n > ROOMS_MOST { return .Some("bad ${f.1} $text") }
+        let rooms: u64 = 1024
+        while rooms < n { rooms *= 2 }
+        if f.0 == "-P" { limits.processes = rooms } else { limits.ports = rooms }
+    }
+    if asked(args, "-t") is .Some(text) {
+        let n = number_first(text) ?? 0
+        if n < 8192 || n > 0x7fff_ffff { return .Some("bad atom table size $text") }
+        limits.atoms = n
+    }
+    if asked(args, "-e") is .Some(text) && text != "c" {
+        if text.starts_with("-") { return .Some("bad maximum number of ets tables $text") }
+        limits.tables = std.num.max(8192, number_first(text) ?? 0)
+    }
+    .None
+}
+/// How many processes or ports a BEAM can be made for.
+const ROOMS_MOST: u64 = 134_217_727
+
 /// Runs OTP from its first process on. `at` is where the arguments for that begin.
-fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, std.sys.IoError } {
+fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, std.sys.IoError } {
     let root = ""
     let programs = ""
     for i in at..args.len() - 1 {
@@ -209,6 +247,10 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let rt = new_runtime(budget)?
     if heap is .Some(words) { rt.engine.world.first_heap = words }
     if limit is .Some(most) { rt.engine.set_halt_limit(most) }
+    if choose_limits(args[0..at - 1], mut rt.engine.core.limits) is .Some(wrong) {
+        std.sys.Stdio.eprintln("$wrong\r\nUsage: beam.smp [flags] [ -- [init_args] ]\r")
+        return 1
+    }
     rt.engine.world.release = "${(major ?? 0) + 12}"
     rt.engine.world.version = version.clone()
     rt.engine.world.has_gate = true
@@ -237,7 +279,6 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     rt.outside() { mut engine, mut cx => engine.first_port(mut cx) }
     let host = new_host([])
     let end = try rounds(mut rt, mut host)
-    close_all(move host)
     match end? {
         .Halted(status) => status
         .Over(e) => {
@@ -270,7 +311,7 @@ fn runtime_version(root: str, programs: str) -> Option<str> needs { std.sys.Fs }
 enum Outcome { Halted(u8), Over(End), Stuck }
 
 /// Everything that runs: the engine, its processes and what they send.
-fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     loop {
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
         let deliveries = rt.engine.expire()
@@ -350,7 +391,7 @@ fn ending(mut engine: vm.Vm, move event: actor.Event<vm.Message, vm.Fragment>) -
 }
 
 /// Does what a process has asked the host for.
-fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, move r: vm.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
+fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, move r: vm.Request) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
     let vm.Request { from, what } = move r
     let answer: Option<vm.Message> = match move what {
         .Module(module) => {
@@ -387,16 +428,6 @@ fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut 
             if rt.engine.core.zone.is_empty() { rt.engine.core.zone = zone_changes() }
             .Some(.Wake)
         }
-        .Socket { number, six, datagram } => {
-            match try std.sys.Net.socket(if six { .V6 } else { .V4 }, if datagram { .Datagram } else { .Stream }) {
-                .Ok(fd) => {
-                    let key = host.open.insert(move fd)
-                    let _ = host.names.insert(number, key)
-                    .Some(rt.engine.opened(number, .None))
-                }
-                .Err(e) => .Some(rt.engine.opened(number, .Some(posix(e.kind))))
-            }
-        }
         .Disk { number, work: what } => {
             let done = work(move what)
             // Nobody waits for the end of a file whose process is gone.
@@ -416,10 +447,6 @@ fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut 
         .Squeeze { number, bytes, level } => .Some(rt.engine.squeezed(number, bytes.len(), squeeze(bytes, level)))
         .Ready { number, .. } => {
             host.readers.push((from, number))
-            .None
-        }
-        .Close { socket } => {
-            if host.names.remove(socket) is .Some(key) { if host.open.remove(key) is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
             .None
         }
     }

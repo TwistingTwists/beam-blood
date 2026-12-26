@@ -68,7 +68,7 @@ enum { PLAIN, SIZE1, SIZE2, SIZE4, ASN1, RECORD, CDR, FCGI, LINE, TPKT, HTTP, HT
 /* What a socket is, as `inet:getstatus/1` shows it, but for one: that it is bound OTP never says. */
 enum { IS_OPEN = 1, IS_BOUND = 2, IS_CONNECTED = 4, LISTENS = 8, CONNECTS = 0x10, ACCEPTS = 0x20, BUSY = 0x80 };
 /* Errors that no operating system has. */
-enum { NO_SOCKET = -1, HAS_CLOSED = -3, TOO_LATE = -4 };
+enum { NO_SOCKET = -1, HAS_CLOSED = -3, TOO_LATE = -4, NO_MORE_PORTS = -5 };
 /* A packet that somebody asks for may have 64 MB. */
 #define LARGEST 0x4000000
 
@@ -78,6 +78,7 @@ static const char *error_name(int code)
     case NO_SOCKET: return "exbadport";
     case HAS_CLOSED: return "closed";
     case TOO_LATE: return "timeout";
+    case NO_MORE_PORTS: return "system_limit";
     default: return erl_errno_id(code);
     }
 }
@@ -135,8 +136,9 @@ struct Socket {
     ErlDrvTermData sender;
     struct Token token;
     int64_t send_due;
-    /* To close one direction once everything is written. */
-    bool shuts;
+    /* What is to be closed once everything is written, as for `shutdown`, and whether that is done. From then on nobody can send. */
+    int shuts;
+    bool has_shut;
     /* A file that is sent, where from and up to where, what has been sent, and for whom. */
     int file;
     int64_t file_at, file_end, file_sent;
@@ -588,12 +590,12 @@ static void count_message(struct Socket *s)
 
 static bool wants(const struct Socket *s) { return s->active != PASSIVE || s->first; }
 
-/* Whether lines with headers follow after this one: after a mistake a message begins anew. */
-static bool goes_on(struct enif_environment_t *env, ERL_NIF_TERM line)
+/* Whether lines with headers follow after this one. After a mistake whatever was expected before is still. */
+static bool goes_on(struct enif_environment_t *env, ERL_NIF_TERM line, bool in_headers)
 {
     int size;
     const ERL_NIF_TERM *parts;
-    return enif_get_tuple(env, line, &size, &parts) && parts[0] != atoms[A_HTTP_ERROR];
+    return enif_get_tuple(env, line, &size, &parts) && (in_headers || parts[0] != atoms[A_HTTP_ERROR]);
 }
 static void deliver(struct Socket *s, struct Found f, struct enif_environment_t *env)
 {
@@ -602,7 +604,7 @@ static void deliver(struct Socket *s, struct Found f, struct enif_environment_t 
     ERL_NIF_TERM data = f.term;
     /* As the port has it, it is always bytes, and each line of HTTP is like the first one. */
     if (s->active != PASSIVE && s->deliver == AS_PORT) data = 0;
-    if (data && (s->cut == HTTP || s->cut == HTTP_BINARY)) s->in_headers = goes_on(env, data);
+    if (data && (s->cut == HTTP || s->cut == HTTP_BINARY)) s->in_headers = goes_on(env, data, s->in_headers);
     if (s->cut == FCGI) n -= (unsigned char)at[6];
     if (!data) data = data_term(s, env, at + skip, n - skip);
     else if (s->cut == TLS) {
@@ -926,10 +928,13 @@ static void accept_all(struct Socket *s)
         ErlDrvPort port = driver_create_port(s->port, r->from, "tcp_inet", (ErlDrvData)new);
         if (port == NO_PORT) {
             close(fd), free(new);
-            fail_request(s, r, EINVAL);
+            fail_request(s, r, NO_MORE_PORTS);
             continue;
         }
         join(new, port);
+        size_t low = 0, high = 0;
+        erl_drv_busy_msgq_limits(s->port, &low, &high);
+        erl_drv_busy_msgq_limits(port, &low, &high);
         struct enif_environment_t *env = enif_alloc_env();
         finish(s, r, env, tuple(env, 2, atoms[A_OK], new->name));
     }
@@ -1023,7 +1028,7 @@ static void all_written(struct Socket *s)
 {
     await(s, ERL_DRV_WRITE, false);
     tell_listeners(s);
-    if (s->shuts) s->shuts = false, shutdown(s->fd, SHUT_WR);
+    if (s->shuts && !s->has_shut) s->has_shut = true, shutdown(s->fd, s->shuts == 1 ? SHUT_WR : SHUT_RDWR);
 }
 static void write_queue(struct Socket *s)
 {
@@ -1045,6 +1050,9 @@ static void write_queue(struct Socket *s)
         ssize_t done = writev(s->fd, few, n);
         if (done < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+            /* Those who sent it have gone on, so the next one hears of it. */
+            if (s->active == PASSIVE && !(s->state & BUSY)) s->tells_sender = true;
+            /* With this the socket may be gone. */
             return send_error(s, errno);
         }
         driver_deq(s->port, (size_t)done);
@@ -1087,6 +1095,13 @@ static void send_stream(ErlDrvData data, ErlIOVec *v)
     if (code) {
         answer_sender(s, from, &token, code);
         return drop_token(&token);
+    }
+    if (s->shuts) {
+        /* This side is to be closed when all is written. Whoever sends more than that loses what is left. */
+        answer_sender(s, from, &token, HAS_CLOSED);
+        drop_token(&token);
+        s->tells_sender = false;
+        return send_error(s, HAS_CLOSED);
     }
     for (size_t i = 0; i < n; i++) head[i] = (unsigned char)(size >> 8 * (n - 1 - i));
     count_sent(s, n + size);
@@ -1374,9 +1389,9 @@ static ssize_t shut_down(struct Socket *s, struct Input in, char **to)
     if (left_in(&in) != 1) return refuse(EINVAL, to);
     int how = in.at[0];
     if (how != 0 && (driver_sizeq(s->port) || s->file >= 0)) {
-        s->shuts = true;
-        if (how == 1) return done(to);
-        how = 0;
+        /* If both were asked for, it is only this side. */
+        if (s->shuts != 1) s->shuts = how;
+        return done(to);
     }
     if (shutdown(s->fd, how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR)) {
         int code = errno;
@@ -1569,11 +1584,8 @@ static ssize_t set_options(struct Socket *s, struct Input in, char **to)
             if (left_in(&in) < 4) return refuse(EINVAL, to);
             struct linger l = {(int)n, (int)get4(in.at)};
             in.at += 4;
-#ifdef SO_LINGER_SEC
-            if (s->fd >= 0) setsockopt(s->fd, SOL_SOCKET, SO_LINGER_SEC, &l, sizeof l);
-#else
+            /* On macOS these are hundredths of a second, there and in the BEAM. */
             if (s->fd >= 0) setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &l, sizeof l);
-#endif
             continue;
         }
         case O_MULTICAST_IF:
@@ -1681,11 +1693,7 @@ static ssize_t get_options(struct Socket *s, struct Input in, char **to)
         case O_LINGER: {
             struct linger l;
             socklen_t size = sizeof l;
-#ifdef SO_LINGER_SEC
-            if (getsockopt(s->fd, SOL_SOCKET, SO_LINGER_SEC, &l, &size)) continue;
-#else
             if (getsockopt(s->fd, SOL_SOCKET, SO_LINGER, &l, &size)) continue;
-#endif
             put1(&b, code), put4(&b, (uint32_t)l.l_onoff), put4(&b, (uint32_t)l.l_linger);
             continue;
         }
@@ -1717,6 +1725,8 @@ static ssize_t get_options(struct Socket *s, struct Input in, char **to)
             uint32_t level = get4(in.at), name = get4(in.at + 4), size = get4(in.at + 9);
             bool given = in.at[8];
             in.at += 13;
+            /* All answers together may have so much, with a byte before them. */
+            if (b.used + 14 + size > 1 << 16) { free(b.at); return refuse(EINVAL, to); }
             char *value = calloc(1, (size_t)size + 1);
             if (!value) abort();
             if (given) {
@@ -1790,6 +1800,7 @@ static ssize_t get_options(struct Socket *s, struct Input in, char **to)
 /* ---- interfaces */
 
 enum { I_ADDRESS = 1, I_BROADCAST, I_DESTINATION, I_MTU, I_NETMASK, I_FLAGS, I_HARDWARE };
+#define GOES_DOWN 0x100u
 static uint32_t interface_flags(unsigned f)
 {
     return (f & IFF_UP ? 1u : 0) | (f & IFF_BROADCAST ? 2u : 0) | (f & IFF_LOOPBACK ? 4u : 0) | (f & IFF_POINTOPOINT ? 8u : 0) | (f & IFF_RUNNING ? 16u : 0)
@@ -1852,12 +1863,65 @@ static ssize_t list_interfaces(char **to)
     freeifaddrs(all);
     return say_ok(&b, to, 64);
 }
+/* The name of an interface. What is too long is the name of none, but of no use to the system either. */
+static bool take_interface(struct Input *in, struct ifreq *about)
+{
+    if (!left_in(in) || left_in(in) < (size_t)in->at[0] + 1) return false;
+    size_t n = in->at[0];
+    memcpy(about->ifr_name, in->at + 1, n < IFNAMSIZ ? n : IFNAMSIZ - 1);
+    in->at += n + 1;
+    return true;
+}
+/* Whatever the system refuses is left as it was, and nobody hears of it. */
+static ssize_t set_interface(struct Socket *s, struct Input in, char **to)
+{
+    static const unsigned long sets[] = {[I_ADDRESS] = SIOCSIFADDR, [I_BROADCAST] = SIOCSIFBRDADDR, [I_DESTINATION] = SIOCSIFDSTADDR, [I_NETMASK] = SIOCSIFNETMASK};
+    struct ifreq about = {0};
+    if (!take_interface(&in, &about)) return refuse(EINVAL, to);
+    while (left_in(&in)) {
+        int code = *in.at++;
+        struct ifreq r = about;
+        size_t n = 4;
+        switch (code) {
+        case I_ADDRESS: case I_BROADCAST: case I_DESTINATION: case I_NETMASK: {
+            if (left_in(&in) < 5) return refuse(EINVAL, to);
+            bool six = *in.at++ == INET6;
+            if (six) n = 16;
+            if (left_in(&in) < n) return refuse(EINVAL, to);
+            struct sockaddr_in *a = (struct sockaddr_in *)&r.ifr_addr;
+            a->sin_family = AF_INET;
+            memcpy(&a->sin_addr, in.at, 4);
+            if (!six) (void)ioctl(s->fd, sets[code], &r);
+            break;
+        }
+        case I_MTU:
+            if (left_in(&in) < n) return refuse(EINVAL, to);
+            r.ifr_mtu = (int)get4(in.at);
+            (void)ioctl(s->fd, SIOCSIFMTU, &r);
+            break;
+        case I_FLAGS: {
+            if (left_in(&in) < n) return refuse(EINVAL, to);
+            uint32_t flags = get4(in.at);
+            if (ioctl(s->fd, SIOCGIFFLAGS, &r)) break;
+            if (flags & GOES_DOWN) r.ifr_flags &= (short)~IFF_UP; else if (flags & 1) r.ifr_flags |= IFF_UP;
+            (void)ioctl(s->fd, SIOCSIFFLAGS, &r);
+            break;
+        }
+        case I_HARDWARE:
+            if (left_in(&in) < 2 || left_in(&in) < 2 + (size_t)get2(in.at)) return refuse(EINVAL, to);
+            /* macOS has no call for that which OTP would use. */
+            n = 2 + (size_t)get2(in.at);
+            break;
+        default: return refuse(EINVAL, to);
+        }
+        in.at += n;
+    }
+    return done(to);
+}
 static ssize_t get_interface(struct Socket *s, struct Input in, char **to)
 {
-    if (!left_in(&in) || left_in(&in) < (size_t)in.at[0] + 1 || in.at[0] >= IFNAMSIZ) return refuse(EINVAL, to);
     struct ifreq about = {0};
-    memcpy(about.ifr_name, in.at + 1, in.at[0]);
-    in.at += in.at[0] + 1;
+    if (!take_interface(&in, &about)) return refuse(EINVAL, to);
     struct Bytes b = {0};
     for (; left_in(&in); in.at++) {
         static const unsigned long asks[] = {[I_ADDRESS] = SIOCGIFADDR, [I_BROADCAST] = SIOCGIFBRDADDR, [I_DESTINATION] = SIOCGIFDSTADDR, [I_NETMASK] = SIOCGIFNETMASK};
@@ -1874,7 +1938,7 @@ static ssize_t get_interface(struct Socket *s, struct Input in, char **to)
         case I_FLAGS:
             put1(&b, I_FLAGS);
             if (ioctl(s->fd, SIOCGIFFLAGS, &r)) put4(&b, 0);
-            else put4(&b, interface_flags((unsigned short)r.ifr_flags) | (r.ifr_flags & IFF_UP ? 0 : 0x100u));
+            else put4(&b, interface_flags((unsigned short)r.ifr_flags) | (r.ifr_flags & IFF_UP ? 0 : GOES_DOWN));
             continue;
         case I_HARDWARE: {
             struct ifaddrs *all;
@@ -1965,6 +2029,7 @@ static ssize_t control(ErlDrvData data, unsigned command, char *from, size_t siz
     case ALL_INTERFACES: return all_interfaces(to);
     case LIST_INTERFACES: return list_interfaces(to);
     case GET_INTERFACE: return get_interface(s, in, to);
+    case SET_INTERFACE: return set_interface(s, in, to);
     }
     return refuse(NO_SOCKET, to);
 }
@@ -1999,8 +2064,9 @@ static void timeout(ErlDrvData data)
         s->send_due = 0;
         release_sender(s, TOO_LATE);
         if (s->times_out_for_good) {
+            bool stays = s->active == PASSIVE;
             send_error(s, EPIPE);
-            s->tells_receiver = false;
+            if (stays) s->tells_receiver = false;
             return;
         }
     }
@@ -2030,7 +2096,11 @@ static void process_exit(ErlDrvData data, ErlDrvMonitor *seen)
 static void flush(ErlDrvData data)
 {
     struct Socket *s = (struct Socket *)data;
-    if (!(s->selected & ERL_DRV_WRITE)) clear_output(s);
+    struct linger l = {0, 0};
+    socklen_t size = sizeof l;
+    /* To linger for no time at all means that what is left is lost. */
+    bool drops = s->fd >= 0 && !getsockopt(s->fd, SOL_SOCKET, SO_LINGER, &l, &size) && l.l_onoff && !l.l_linger;
+    if (drops || !(s->selected & ERL_DRV_WRITE)) clear_output(s);
 }
 
 static ErlDrvEntry streams = {

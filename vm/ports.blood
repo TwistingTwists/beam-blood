@@ -276,6 +276,7 @@ priv fn ask_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     let data = p.heap.export(data)
     pay_for(mut cx, data)
     signal(mut p.heap.blobs, mut cx, to, .Do { from: p.me, reference, work, data })
+    cx.pass_turn(pid_of(to))
     p.look = p.inbox.len()
     .Some(p.heap.reference(reference, 0))
 }

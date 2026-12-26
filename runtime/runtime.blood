@@ -44,16 +44,15 @@ pub fn Runtime.run<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + 
 pub fn Runtime.run_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, reductions: u64, execute: (mut E, mut P, mut Context<P, M, F>) -> Execution<F>) -> Outcome {
     let left = reductions
     while left > 0 {
-        let slot = rt.cx.run_head
+        let slot = run_take(mut rt.cx)
         if slot == NIL { return .Idle }
-        run_unlink(mut rt.cx, slot)
         let at = begin_turn(mut rt, slot)
         let outcome = execute(mut rt.engine, mut rt.processes[at], mut rt.cx)
         let used = end_turn(mut rt, slot, move outcome)
         // A turn always costs something, or an engine that spends nothing would run forever here.
         left = if used >= left { 0 } else { left - std.num.max(used, 1) }
     }
-    if rt.cx.run_head == NIL { .Idle } else { .Paused }
+    if rt.cx.runnable == 0 { .Idle } else { .Paused }
 }
 
 /// Begins a turn for one process. Answers where the process is.
@@ -62,7 +61,6 @@ priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + 
     let i = slot.to_u64()
     rt.cx.slots[i].status = .Running
     rt.cx.current = slot
-    rt.cx.left = rt.cx.config.budget
     rt.cx.over = 0
     trace_add(mut rt.cx.trace, .Schedule, pid_at(rt.cx, slot).word, 0)
     rt.cx.slots[i].at.to_u64()
@@ -73,7 +71,7 @@ priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + 
 priv fn end_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, move outcome: Execution<F>) -> u64 {
     let i = slot.to_u64()
     let pid = pid_at(rt.cx, slot).word
-    let used = (rt.cx.config.budget - rt.cx.left).to_u64() + rt.cx.over.to_u64()
+    let used = (rt.cx.given - rt.cx.left).to_u64() + rt.cx.over.to_u64()
     rt.cx.current = HOST
     rt.cx.counters.turns += 1
     rt.cx.counters.reductions += used

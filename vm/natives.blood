@@ -21,7 +21,6 @@ priv fn install(mut vm: Vm) {
     install_drivers(mut vm)
     install_tables(mut vm)
     install_persistent(mut vm)
-    install_sockets(mut vm)
     install_versions(mut vm)
     install_tracing(mut vm)
     install_disk(mut vm)

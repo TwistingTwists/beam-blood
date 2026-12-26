@@ -74,7 +74,7 @@ edges, endings mixed). Both assume only that the runtime goes on taking its own 
 | I13 same inputs, same trace | not modelled | random only |
 
 A budget is a promise about `Context.spend`. `Context.charge` may exceed it by design and says so in the
-counters. The models leave `charge` out, the random runs use it.
+counters. The models leave `charge` out, the random runs use it. The same goes for `pass_turn` and `prefer`.
 
 ## Restart intensity and OTP
 
@@ -96,8 +96,8 @@ A restart exactly `window` ago counts in both. Differences that remain:
 
 ## Random runs
 
-Three campaigns of 4,000 cases with 80 host operations each: 960,000 operations, 190,128 turns, 69,466 endings and
-1,241,786 trace entries, each compared with the oracle. Seeds 1,000,000, 2,000,000 and 3,000,000. `verify` runs
+Three campaigns of 4,000 cases with 80 host operations each: 960,000 operations, 186,880 turns, 66,436 endings and
+1,200,727 trace entries, each compared with the oracle. Seeds 1,000,000, 2,000,000 and 3,000,000. `verify` runs
 case `i` on seed + `i`, so seeds closer together than 4,000 would repeat the same cases.
 
 Operations are spawn, send, post, monitor, demonitor, kill, receive, clock and run. Messages carry up to
@@ -127,7 +127,7 @@ A failure prints the shortest case found and a token to replay it.
   rules is the runtime's own earlier one, which forgot restarts at the edge of the window once the clock had
   passed it.
 - Comparing the runtime with a wrong model fails too: 4, 7, 6 and 4 of them.
-- The random runs fail for 7 wrong oracles, and for two runtimes given different inputs.
+- The random runs fail for 11 wrong oracles, and for two runtimes given different inputs.
 
 ## What is assumed, and what this does not show
 

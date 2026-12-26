@@ -636,7 +636,8 @@ void vm_nif_files(Word to[7])
         to[5] += sizeof *f;
     }
     pthread_mutex_unlock(&files_lock);
-    to[6] = (Word)getdtablesize();
+    /* On macOS `getdtablesize` says 10,240 to everything above it. */
+    to[6] = (Word)sysconf(_SC_OPEN_MAX);
 }
 
 bool still_selected(struct Door *d, int fd, int way)

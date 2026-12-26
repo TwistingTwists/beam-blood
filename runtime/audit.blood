@@ -52,28 +52,31 @@ priv fn audit_slots<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut
     expect_that(mut bad, c.sent == c.delivered + c.reclaimed + rt.cx.messages.to_u64()) { "I4 sent ${c.sent}, delivered ${c.delivered}, reclaimed ${c.reclaimed}, queued ${rt.cx.messages}" }
 }
 
-/// I2, I8: the queue holds exactly the runnable actors, each once.
+/// I2, I8: the queues hold exactly the runnable actors, each once and in its own.
 priv fn audit_run_queue<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut bad: Vec<str>) {
     let n: u64 = 0
-    let prev = NIL
-    let at = rt.cx.run_head
-    while at != NIL && n <= rt.cx.slots.len() {
-        let s = rt.cx.slots[at.to_u64()]
-        expect_that(mut bad, s.status is .Queued) { "I2 slot $at is queued but not runnable" }
-        expect_that(mut bad, s.run_prev == prev) { "I2 run queue back link of slot $at" }
-        prev = at
-        at = s.run_next
-        n += 1
+    for (preferred, head, tail) in [(false, rt.cx.run_head, rt.cx.run_tail), (true, rt.cx.first_head, rt.cx.first_tail)] {
+        let prev = NIL
+        let at = head
+        while at != NIL && n <= rt.cx.slots.len() {
+            let s = rt.cx.slots[at.to_u64()]
+            expect_that(mut bad, s.status is .Queued) { "I2 slot $at is queued but not runnable" }
+            expect_that(mut bad, s.preferred == preferred) { "I2 slot $at is in the queue of the others" }
+            expect_that(mut bad, s.run_prev == prev) { "I2 run queue back link of slot $at" }
+            prev = at
+            at = s.run_next
+            n += 1
+        }
+        expect_that(mut bad, tail == prev) { "I2 run queue tail" }
     }
-    expect_that(mut bad, rt.cx.run_tail == prev) { "I2 run queue tail" }
-    expect_that(mut bad, n == rt.cx.runnable.to_u64()) { "I2 runnable count ${rt.cx.runnable} but $n in the queue" }
+    expect_that(mut bad, n == rt.cx.runnable.to_u64()) { "I2 runnable count ${rt.cx.runnable} but $n in the queues" }
     let queued: u64 = 0
     for i in 0..rt.cx.slots.len() {
         let s = rt.cx.slots[i]
         if s.status is .Queued { queued += 1 }
         if s.status is .Idle { expect_that(mut bad, s.head == NIL) { "I8 slot $i is suspended with mail" } }
     }
-    expect_that(mut bad, queued == n) { "I2 $queued queued slots but $n in the queue" }
+    expect_that(mut bad, queued == n) { "I2 $queued queued slots but $n in the queues" }
 }
 
 /// I4, I5, I6: every node is in one mailbox or the free list, and messages balance.

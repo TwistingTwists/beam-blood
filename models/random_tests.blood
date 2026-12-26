@@ -154,6 +154,8 @@ priv fn aim_act(n: Names, a: models.crew.Act) -> models.crew.Act {
         .PassOn { to } => .PassOn { to: n.raw(to) }
         .Watch { who } => .Watch { who: n.raw(who) }
         .Kill { who } => .Kill { who: n.raw(who) }
+        .PassTurn { to } => .PassTurn { to: n.raw(to) }
+        .Prefer { who } => .Prefer { who: n.raw(who) }
         _ => a
     }
 }
@@ -256,7 +258,7 @@ priv fn draw_then(mut t: std.Tape) -> models.crew.Then {
 }
 
 priv fn draw_act(mut t: std.Tape, o: models.oracle.Oracle, mut next: u64) -> models.crew.Act {
-    match t.pick(12) {
+    match t.pick(16) {
         0 => .Drop
         1 | 2 | 3 => {
             next += 1
@@ -271,6 +273,8 @@ priv fn draw_act(mut t: std.Tape, o: models.oracle.Oracle, mut next: u64) -> mod
         8 => .Unwatch { nth: t.pick(3) }
         9 => .Kill { who: draw_name(mut t, o) }
         10 => .Beget { owned: t.pick(3) > 0 }
+        11 | 12 => .PassTurn { to: draw_name(mut t, o) }
+        13 | 14 => .Prefer { who: draw_name(mut t, o) }
         _ => .Cost { n: t.pick(8).to_u32() }
     }
 }
@@ -375,6 +379,10 @@ priv fn add(mut a: models.oracle.Rare, b: models.oracle.Rare) {
     a.overspent += b.overspent
     a.lost_mail += b.lost_mail
     a.cancelled += b.cancelled
+    a.passed += b.passed
+    a.not_passed += b.not_passed
+    a.preferred += b.preferred
+    a.alternated += b.alternated
 }
 
 priv const CASES: u64 = 4_000
@@ -389,23 +397,23 @@ priv fn campaign(seed: u64, ascending: bool, entries: u64, turns: u64, exits: u6
     std.test.assert_eq("operations", sum.operations, CASES * OPERATIONS)
     let r = sum.rare
     let least = r.no_actor
-    for n in [r.full, r.no_messages, r.no_place, r.no_edge, r.no_monitor, r.late, r.orphans, r.suicide, r.overspent, r.lost_mail, r.cancelled, sum.retired, sum.joined] { if n < least { least = n } }
+    for n in [r.full, r.no_messages, r.no_place, r.no_edge, r.no_monitor, r.late, r.orphans, r.suicide, r.overspent, r.lost_mail, r.cancelled, r.passed, r.not_passed, r.preferred, r.alternated, sum.retired, sum.joined] { if n < least { least = n } }
     // Every limit and every rare path, hundreds of times.
     assert least >= 100
     if sum.entries != entries || sum.turns != turns || sum.exits != exits { std.test.fail_msg("${sum.entries} trace entries, ${sum.turns} turns, ${sum.exits} exits, retired ${sum.retired}, joined ${sum.joined}, $r") }
 }
 
-test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, false, 416281, 64012, 23282) }
-test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, false, 411861, 62974, 22939) }
-test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, false, 413644, 63142, 23245) }
-test "I1 to I11 and I13 hold in the same runs when addresses ascend" { campaign(1_000_000, true, 416281, 64012, 23282) }
+test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, false, 401281, 62597, 22072) }
+test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, false, 399834, 62194, 22095) }
+test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, false, 399612, 62089, 22269) }
+test "I1 to I11 and I13 hold in the same runs when addresses ascend" { campaign(1_000_000, true, 401281, 62597, 22072) }
 
 test "the random runs catch a wrong oracle and unequal inputs" {
     let caught: Vec<verify.BreakVerdict> = []
-    let twists: [models.oracle.Twist; 9] = [.WokenFirst, .KeepsMail, .NoLateDown, .OneStepMore, .OrphansLive, .RoomForOneMore, .OldestToldFirst, .UnequalTwin, .UnequalJoin]
+    let twists: [models.oracle.Twist; 13] = [.WokenFirst, .KeepsMail, .NoLateDown, .OneStepMore, .OrphansLive, .RoomForOneMore, .OldestToldFirst, .PassedGetsWhole, .PassedToTheIdle, .PreferredOnly, .PreferredKeepsPlace, .UnequalTwin, .UnequalJoin]
     for twist in twists {
         let sum = tally(false)
-        let proof = verify.check(name: "twist", seed: 1_000_000, trials: 200, shrink_replays: 500) { mut t => play(mut t, twist, mut sum) }
+        let proof = verify.check(name: "twist", seed: 1_000_000, trials: 2_000, shrink_replays: 500) { mut t => play(mut t, twist, mut sum) }
         caught.push(verify.breaks("$twist", proof, .{}))
     }
     verify.assert_all_break(caught)

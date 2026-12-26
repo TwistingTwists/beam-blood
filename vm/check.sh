@@ -3,7 +3,8 @@
 #
 #   vm/check.sh      needs `erl` of OTP 28 or 29 and `elixir` on PATH, and compat/atomvm/setup.sh to have run once
 #
-# With OTHER_OTP=/path/to/bin of the other release everything is done with the modules of both.
+# With OTHER_OTP=/path/to/bin of the other release everything is done with the modules of both. With ONE_BY_ONE=1 one part runs after another: that
+# takes longer, but the computer can be used for something else, and nothing is late because all others run beside it.
 # In braces, so that the shell reads all of it before it starts. Otherwise a change to this file while it runs can end it early.
 {
 set -eu
@@ -18,7 +19,7 @@ export VM="$work/vm"
 load() { "$VM" --damage 1 0 "$@" && echo "$# modules"; }
 
 jobs=
-run() { name=$1; shift; jobs="$jobs $name"; ( if "$@" > "$work/$name.log" 2>&1; then echo 0; else echo 1; fi > "$work/$name.status" ) & }
+run() { name=$1; shift; jobs="$jobs $name"; ( if "$@" > "$work/$name.log" 2>&1; then echo 0; else echo 1; fi > "$work/$name.status" ) & [ -z "${ONE_BY_ONE:-}" ] || wait; }
 finish() {
   wait
   for name in $jobs; do
@@ -82,6 +83,9 @@ for bin in "" ${OTHER_OTP:-}; do
   run "secure-$release" "$root/compat/otp/secure.py"
   run "sockets-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" sockets
   run "sockets-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" sockets
+  run "bare-sockets-$release" "$root/compat/otp/compare.py" bare_sockets
+  run "bare-sockets-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" bare_sockets
+  run "bare-sockets-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" bare_sockets
 done
 finish
 for bin in "" ${OTHER_OTP:-}; do

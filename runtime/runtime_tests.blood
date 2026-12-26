@@ -166,6 +166,113 @@ test "I9 a charged step yields sooner" {
     let _ = Runtime.shutdown(move rt)
 }
 
+test "I9 a passed turn goes on with another actor, and all others wait no longer" {
+    let budget: u32 = 10
+    let rt = stage(Config { budget })
+    let asker = enter(mut rt)
+    let others: Vec<Pid> = []
+    for _ in 0..5u64 { others.push(enter(mut rt)) }
+    let helper = enter(mut rt)
+    play(mut rt)
+    tell(mut rt, asker, .PassTurn(helper))
+    for o in others { tell(mut rt, o, .Work { n: 100 }) }
+    tell(mut rt, helper, .Work { n: 100 })
+    // One for the message, one for passing it on. The helper has the other eight.
+    let _ = rt.run(1)
+    let _ = rt.run(1)
+    assert rt.counters().turns == 7 + 2
+    if rt.peek(helper) is .Some(p) { assert p.state.worked == 7 } else { assert false }
+    // Now the others have their turns, and the helper its next one after them.
+    let _ = rt.run(50)
+    for o in others { if rt.peek(o) is .Some(p) { assert p.state.worked == 9 } else { assert false } }
+    if rt.peek(helper) is .Some(p) { assert p.state.worked == 7 } else { assert false }
+    play(mut rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 two who only pass their turn to each other do not keep others waiting" {
+    let rt = stage(Config { budget: 10 })
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    let meek = enter(mut rt)
+    play(mut rt)
+    for _ in 0..50u64 {
+        tell(mut rt, a, .PassTurn(b))
+        tell(mut rt, b, .PassTurn(a))
+    }
+    tell(mut rt, meek, .Take(parcel(1, 0)))
+    // Two whole turns, and then its own.
+    let _ = rt.run(21)
+    if rt.peek(meek) is .Some(p) { assert p.state.taken.len() == 1 } else { assert false }
+    play(mut rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a turn cannot be passed to whoever has nothing to do, has ended or never was" {
+    let rt = stage(Config { budget: 10 })
+    let a = enter(mut rt)
+    let idle = enter(mut rt)
+    let next = enter(mut rt)
+    let dead = enter(mut rt)
+    play(mut rt)
+    assert rt.kill(dead)
+    for to in [idle, dead, rt.host(), Pid.from_raw(77)] {
+        tell(mut rt, a, .PassTurn(to))
+        tell(mut rt, next, .Work { n: 9 })
+        let before = rt.counters()
+        play(mut rt)
+        // The next one has a whole turn, not what was left.
+        assert rt.counters().turns == before.turns + 2
+    }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a preferred actor waits for one turn of the others, and they for one of the preferred" {
+    let rt = stage(Config { budget: 10 })
+    let others: Vec<Pid> = []
+    for _ in 0..5u64 { others.push(enter(mut rt)) }
+    let first = enter(mut rt)
+    let second = enter(mut rt)
+    play(mut rt)
+    tell(mut rt, others[0], .Prefer(first))
+    tell(mut rt, others[0], .Prefer(second))
+    play(mut rt)
+    for o in others { tell(mut rt, o, .Work { n: 100 }) }
+    tell(mut rt, first, .Work { n: 100 })
+    tell(mut rt, second, .Work { n: 100 })
+    // Eight turns: four of the others and two of each of these.
+    let _ = rt.run(80)
+    assert_sound(rt)
+    for i in 0..5u64 { if rt.peek(others[i]) is .Some(p) { assert p.state.worked == (if i < 4 { 9 } else { 0 }) } else { assert false } }
+    for a in [first, second] { if rt.peek(a) is .Some(p) { assert p.state.worked == 19 } else { assert false } }
+    play(mut rt)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I2 an actor that waits for its turn can be preferred, and is in one queue only" {
+    let rt = stage(Config { budget: 10 })
+    let one = enter(mut rt)
+    let all: Vec<Pid> = []
+    for _ in 0..4u64 { all.push(enter(mut rt)) }
+    play(mut rt)
+    // All of them wait while the first one says so, twice of the third.
+    tell(mut rt, one, .Prefer(all[2]))
+    tell(mut rt, one, .Prefer(all[1]))
+    tell(mut rt, one, .Prefer(all[2]))
+    for a in all { tell(mut rt, a, .Work { n: 9 }) }
+    let _ = rt.run(1)
+    assert_sound(rt)
+    assert rt.runnable() == 4
+    let order: Vec<u64> = []
+    while rt.runnable() > 0 {
+        let _ = rt.run(1)
+        assert_sound(rt)
+        for i in 0..4u64 { if rt.peek(all[i]) is .Some(p) && p.state.worked == 9 && !order.contains(i) { order.push(i) } }
+    }
+    assert order == [1, 0, 2, 3]
+    let _ = Runtime.shutdown(move rt)
+}
+
 test "I10 ending an actor reclaims its mailbox, state and edges" {
     let rt = stage(Config {})
     let a = enter(mut rt)

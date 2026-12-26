@@ -521,8 +521,12 @@ static size_t say(unsigned char *to, size_t room, const char *what)
     return n;
 }
 
-/* A library that is always there, as it is in the BEAM. Its name has a colon in front. */
-extern ErlNifEntry *own_zstd(void);
+/* The libraries that are always there, as they are in the BEAM. Their names have a colon in front. */
+extern ErlNifEntry *own_zstd(void), *own_prim_socket(void), *own_prim_net(void);
+static ErlNifEntry *own_entry(const char *path)
+{
+    return !strcmp(path, ":zstd") ? own_zstd() : !strcmp(path, ":prim_socket") ? own_prim_socket() : !strcmp(path, ":prim_net") ? own_prim_net() : NULL;
+}
 
 void *open_file_of(const char *path) { return dlopen(path, interface_minor() >= 18 ? RTLD_NOW | RTLD_LOCAL : RTLD_NOW); }
 
@@ -531,8 +535,8 @@ void *open_file_of(const char *path) { return dlopen(path, interface_minor() >= 
 Word vm_nif_open(const char *path, unsigned char *why, size_t room, Word *about, size_t about_size)
 {
     (void)about_size;
-    bool own = !strcmp(path, ":zstd");
-    ErlNifEntry *entry = own ? own_zstd() : NULL;
+    bool own = path[0] == ':';
+    ErlNifEntry *entry = own ? own_entry(path) : NULL;
     void *handle = own ? NULL : open_file_of(path);
     if (!handle && !entry) {
         const char *e = dlerror();

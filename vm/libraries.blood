@@ -136,7 +136,7 @@ priv fn go_on(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<P
         if core.talk[3] == 1 {
             settle(core.talk, mut h)
             if code <= 3 { return code }
-            if code == 38 { serve_strangers(world, mut core, mut h, mut cx) } else if code >= 42 { answer_aside(world, mut core, mut h, code, mut cx) } else { answer(world, mut core, mut h, code, mut cx) }
+            if code == 38 { serve_strangers(world, mut core, mut h, mut cx) } else if code >= 42 && code != 51 { answer_aside(world, mut core, mut h, code, mut cx) } else { answer(world, mut core, mut h, code, mut cx) }
             code = Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes)
         } else {
             let number = core.talk[0]
@@ -530,10 +530,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             core.unique += 1
             core.talk[SAID] = h.raw(KIND_REFERENCE, core.unique).word
         }
-        30 => {
-            core.unique += 1
-            core.talk[SAID] = count(core.unique).word
-        }
+        30 => core.talk[SAID] = core.unique_integer(a.word & 1 != 0, a.word & 2 != 0).word
         31 | 32 => {
             look_at_clocks(mut core, if code == 32 { .AtAll } else { .AtClock })
             let us = if code == 31 { core.next_now() } else { (core.clock.used / 1000).to_u64() }
@@ -596,6 +593,10 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             core.talk[SAID] = found.0
             core.talk[SAID + 1] = found.1
             core.talk[SAID + 2] = found.2
+        }
+        51 => {
+            let closed = false
+            core.talk[SAID] = if open_file(core, h, a, mut closed) is .Some(file) { file.to_u64() + 2 } else if closed { 1 } else { 0 }
         }
         _ => { }
     }
@@ -759,8 +760,9 @@ priv fn open_library(world: World, mut core: Core, mut p: Process, mut cx: actor
     for l in core.libraries { if l.unit == unit { return library_error("reload", "NIF library already loaded (reload disallowed since OTP 20).") } }
     let why: Vec<u8> = Vec.filled(4096, 0)
     let about: Vec<u64> = Vec.filled(4, 0)
-    // This one is part of the program, as it is on the BEAM, whatever the path says.
-    let file = std.bytes.of_str(if core.atoms.name(module) == "zstd" { ":zstd" } else { "$path.so" })
+    // These are part of the program, as they are on the BEAM, whatever the path says.
+    let own = core.atoms.name(module)
+    let file = std.bytes.of_str(if own == "zstd" || own == "prim_socket" || own == "prim_net" { ":$own" } else { "$path.so" })
     file.push(0)
     let at = Gate.open(file, mut why, mut about)
     if at == 0 {

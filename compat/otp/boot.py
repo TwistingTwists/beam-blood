@@ -18,7 +18,7 @@ WORKERS = max(1, (os.cpu_count() or 2) // 2)
 LIMIT = 30
 
 
-def program(text, *arguments, stdin="", files=None): return {"eval": text, "arguments": arguments, "stdin": stdin, "files": files or {}}
+def program(text, *arguments, stdin="", files=None, first_line=False): return {"eval": text, "arguments": arguments, "stdin": stdin, "files": files or {}, "first_line": first_line}
 
 
 def writer(status, *arguments):
@@ -29,6 +29,18 @@ def writer(status, *arguments):
 def ports(status):
     """Ends with three ports of a driver that says what it hears. Only the second has something in its queue."""
     return program('ok = erl_ddll:load(os:getenv("LIBRARIES"), "driver"), [port_control(open_port({spawn_driver, "driver"}, []), 0, S) || S <- [[], [5, 250, 0], []]], ' + status, "-env", "DRIVER_SAYS", "yes")
+
+
+def limits(*arguments):
+    """How many there can be of what programs make. OTP says after a wrong argument what all others are."""
+    return program('io:format("~p~n", [[erlang:system_info(I) || I <- [process_limit, port_limit, atom_limit, ets_limit]]]), halt().', *arguments, first_line=True)
+
+
+def full(limit, text):
+    """Makes processes or ports until there can be no more, and then does `text`. The log has only the messages."""
+    return program('logger:update_handler_config(default, formatter, {logger_formatter, #{template => [msg, "\n"]}}), T = fun(F) -> try F() of {ok, _} -> ok; X when is_reference(X) -> reference; {error, W} -> {error, W}; _ -> other catch C:W:S -> {C, W, element(1, hd(S)), element(2, hd(S))} end end, '
+                   'Q = fun() -> open_port({spawn_driver, "ram_file_drv"}, []) end, P = fun() -> spawn(fun() -> receive stop -> ok end end) end, Many = fun Many(F, L) -> try F() of X -> Many(F, [X | L]) catch _:W -> {W, L} end end, '
+                   + text + ', timer:sleep(200), halt().', *limit)
 
 
 def life(what): return program("ok.", "-pa", "LIBRARIES", "-s", "library_life", what)
@@ -57,6 +69,16 @@ PROGRAMS = {
     "application_variable": program('io:format("~p~n", [application:get_env(kernel, mine)]), halt().', "-kernel", "mine", "[1,two]"),
     "configuration": program('io:format("~p~n", [application:get_env(stdlib, mine)]), halt().', "-config", "sys", files={"sys.config": "[{stdlib, [{mine, {1, <<\"x\">>}}]}]."}),
     "first_error": program("ok.", "-s", "no_such_module"),
+    "limits": limits(), "limits_chosen": limits("+P", "1025", "+Q", "70000", "+t", "99999", "+e", "9000"), "limits_chosen_twice": limits("+P", "4096", "+P1024", "+Q2000x", "+e", "none"),
+    "limits_of_long_ago": limits("+P", "legacy", "+Q", "legacy", "+t77777", "+e5"), **{f"limits_wrong_{i}": limits(*wrong) for i, wrong in enumerate([("+P", "1023"), ("+P", "134217728"), ("+P", "many"), ("+Q", "5"), ("+t", "8191"), ("+t", "2147483648"), ("+e", "-1")])},
+    "all_processes": full(["+P", "1024"], '{W, L} = Many(P, []), N = erlang:system_info(process_count), All = [T(F) || F <- [fun() -> spawn_opt(fun() -> ok end, [monitor]) end, fun() -> spawn_link(fun() -> ok end) end, '
+                          'fun() -> proc_lib:spawn(fun() -> ok end) end, fun() -> spawn_request(fun() -> ok end) end, fun() -> spawn_request(fun() -> ok end, [{reply, success_only}, {reply_tag, not_this}]) end, fun() -> gen_server:start(no_module, [], []) end]], timer:sleep(200), io:format("~p ~p ~p~n", [W, N, All]), '
+                          'io:format("~p~n", [receive {spawn_reply, _, error, Y} -> Y after 1000 -> nothing end]), [X ! stop || X <- L], timer:sleep(100), io:format("~p~n", [is_pid(P())])'),
+    "all_ports": full(["+Q", "1024"], '{W, L} = Many(Q, []), io:format("~p ~p ~p~n", [W, erlang:system_info(port_count), [T(F) || F <- [fun() -> gen_udp:open(0) end, fun() -> gen_tcp:listen(0, []) end, fun() -> open_port({spawn, "cat"}, []) end, fun() -> os:cmd("echo a") end, '
+                      'fun() -> file:open("x", [write, ram]) end, fun() -> file:open("x", [write]) end]]]), [port_close(X) || X <- L], io:format("~p~n", [T(fun() -> gen_udp:open(0) end)])'),
+    # Whoever connects takes the last port.
+    "no_port_for_accepted": full(["+Q", "1024"], '{ok, S} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}, {active, false}]), {ok, N} = inet:port(S), {_, [X, Y | _]} = Many(Q, []), port_close(X), {ok, C} = gen_tcp:connect({127, 0, 0, 1}, N, [{active, false}]), '
+                                 'io:format("~p ~p", [gen_tcp:accept(S, 1000), gen_tcp:recv(C, 0, 100)]), port_close(Y), io:format(" ~p ~p", [gen_tcp:accept(S, 100), gen_tcp:recv(C, 0, 100)]), port_close(C), {ok, D} = gen_tcp:connect({127, 0, 0, 1}, N, []), {ok, A} = gen_tcp:accept(S, 1000), io:format(" ~p~n", [gen_tcp:send(A, "x")])'),
     # How it ends.
     "status": program("halt(3)."),
     "halt_message": program('halt("the end").'),
@@ -171,6 +193,7 @@ def main():
             environment = {**os.environ, "ROOTDIR": root, "BINDIR": programs if here else f"{root}/erts-{version}/bin", "EMU": "beam", "PROGNAME": "erl", "ERL_CRASH_DUMP": "/dev/null", "LIBRARIES": libraries}
             try: done = subprocess.run(command, cwd=directory, env=environment, input=p["stdin"].encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LIMIT)
             except subprocess.TimeoutExpired as e: return f"no end after {LIMIT} s, so far {(e.stdout or b'').decode('utf8', 'replace')}{(e.stderr or b'').decode('utf8', 'replace')}"
+            if p["first_line"]: done.stderr = done.stderr.split(b"\n")[0]
             text = f"{done.stdout.decode('utf8', 'replace')}\nstderr: {done.stderr.decode('utf8', 'replace')}\nstatus {done.returncode}"
             for pattern, instead in VARYING: text = pattern.sub(instead, text)
             return text
@@ -179,6 +202,9 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
             jobs = [(n, pool.submit(run, n, False), pool.submit(run, n, True)) for n in names]
             differs = [(n, a.result(), b.result()) for n, a, b in jobs if a.result() != b.result()]
+        # Then both say the same, but nothing has been compared.
+        for n, a, _ in jobs:
+            if "erl_parse" in a.result() and n != "syntax_error": sys.exit(f"{n} is no program:\n{a.result()[-600:]}")
         # OTP is late now and then on a busy computer. It is asked again, with nothing else running. This VM has to be right the first time.
         wrong = []
         for n, a, b in differs:

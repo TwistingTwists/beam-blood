@@ -23,7 +23,7 @@ are never weakened to make something pass.
 | I6 | No message is duplicated | Doubling a `linear` one | `mailbox` | yes | yes |
 | I7 | Messages from one sender to one receiver keep their order | | `mailbox` | yes | yes |
 | I8 | A suspended actor uses no budget | | `sched` | yes | yes |
-| I9 | Every runnable actor gets its turn: after at most the turns ahead of it when it joined, none longer than the budget | | `sched`, and by liveness checking | yes | yes |
+| I9 | Every runnable actor gets its turn: after at most the turns ahead of it when it joined and one of a preferred actor before each, none longer than the budget | | `sched`, and by liveness checking | yes | yes |
 | I10 | Ending an actor reclaims its state, mailbox, edges and slot | Dropping `linear` state or messages | `mailbox`, `sched`, `edges`, and by liveness checking | yes | yes |
 | I11 | A monitor fires exactly once, unless cancelled first | | `edges` | yes | yes |
 | I12 | A supervisor never restarts beyond its intensity | | `intensity` | yes, and with OTP's own code | yes |
@@ -43,6 +43,9 @@ sender, not by the runtime.
 native steps. `Context.charge` may exceed a budget for one piece of work that cannot be split, and
 `Counters.reductions` shows it.
 
+The models have neither preferred actors nor turns that are passed on. The random runs have both, and so do the written tests. A turn that is
+passed on counts as one with that of the actor it came from, and both together keep to one budget.
+
 **I10** is about what the runtime owns. A `Shared` value lives until its last owner lets go. A trap is outside
 all of this ([failure model](failure_model.md)).
 
@@ -55,8 +58,8 @@ nothing.
   transitions. Tests call it after each step.
 - `runtime/*_tests.blood`: one test for each situation, named after its invariant.
 - `models/`: four models, conformance, and random runs against an oracle.
-- `scripts/mutate.py`: 34 deliberate mistakes in the runtime and the guest engine, one at a time. All are
-  noticed: 4 by the compiler, 30 by the tests of the package they are in. It first found gaps in the tests,
+- `scripts/mutate.py`: 42 deliberate mistakes in the runtime and the guest engine, one at a time. All are
+  noticed: 4 by the compiler, 38 by the tests of the package they are in. It first found gaps in the tests,
   which were filled.
 - `models/` has its own: broken designs, wrong models and wrong oracles that must be caught.
 

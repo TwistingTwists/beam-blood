@@ -113,9 +113,17 @@ fn Core.next_now(mut core: Core) -> u64 {
 }
 
 priv fn native_unique_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    for o in p.heap.items(or_nil(a.a))? { if !o.is(POSITIVE) && !o.is(MONOTONIC) { return .None } }
-    core.unique += 1
-    .Some(count(core.unique))
+    let positive = false
+    let ordered = false
+    for o in p.heap.items(or_nil(a.a))? { if o.is(POSITIVE) { positive = true } else if o.is(MONOTONIC) { ordered = true } else { return .None } }
+    .Some(core.unique_integer(positive, ordered))
+}
+/// Those that are in the order in which they were asked for are counted by themselves. If they need not be
+/// positive they begin at the smallest integer that fits in a word. Programs that make names of them have a sign there, and some count on it.
+fn Core.unique_integer(mut core: Core, positive: bool, ordered: bool) -> Term {
+    if ordered { core.ordered += 1 } else { core.unique += 1 }
+    let n = if ordered { core.ordered } else { core.unique }
+    if positive { count(n) } else { small(n.to_i64() - 1 - (1 << 59)) }
 }
 priv fn native_make_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     core.unique += 1

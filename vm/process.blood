@@ -148,6 +148,13 @@ priv const SMALL_HEAP: u64 = 512
 /// The memory of a process that has ended, for the next one.
 priv struct Spare { heap: Vec<u64>, stack: Vec<u64>, saved: Vec<u64> }
 
+/// Takes back a process that there is no room for, while another one, whose heap is `h`, has its turn and with that all long binaries.
+priv fn not_begun(mut core: Core, mut h: Heap, move p: Process) {
+    std.mem.swap(mut core.blobs, mut h.blobs)
+    process_end(mut core, move p)
+    std.mem.swap(mut core.blobs, mut h.blobs)
+}
+
 /// Keeps the memory of an ended process if it is not much.
 priv fn process_end(mut core: Core, move p: Process) {
     core.processes -= 1

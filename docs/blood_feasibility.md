@@ -88,7 +88,7 @@ added safely while running), **L** traps contained only when the VM is a library
 | **G3** | Built-in functions | Most of those that OTP and Elixir import. Regular expressions are not optional | 422 of the 469 that OTP and Elixir import. Regular expressions by [an engine written in Blood](../regex/README.md) | - | 0.3, 0.6 |
 | **G4** | ETS | All four types, match specifications, heirs | All of it, as far as 120,000 generated calls show, on one core | S | 0.3: done. Several cores: 0.5 |
 | **G5** | Code loading and compiling | About a thousand modules at boot. **`mix test` compiles every test file inside the VM** | Loading, replacing, purging, `on_load`. OTP's compiler writes the same files for all of `stdlib` | W rules out native compilation. An interpreter is not affected | 0.3, 0.6 |
-| **G6** | Files and sockets | A listener, a database pool | Files. Of sockets only opening and closing | - | 0.3 files: done, 0.4 |
+| **G6** | Files and sockets | A listener, a database pool | Files, sockets | - | 0.3, 0.4: done |
 | **G7** | External programs | Name resolution is one. Shell and database tools | Any number, both ways, as OTP's own tests for ports have it | - | 0.3: done |
 | **G8** | The NIF interface | Libraries in C, C++ and Rust. OTP's `crypto` and `asn1` | All 180 functions of the header, and the 110 for drivers. `crypto`, `asn1` and `wx` run unmodified | L, U | 0.3: done. Dirty schedulers: 0.5 |
 | **G9** | Cryptography and TLS | `crypto` is OpenSSL behind a NIF. `ssl` and `public_key` are Erlang | `crypto` as OTP ships it | U, by way of G8 | 0.3, 0.4 |

@@ -31,6 +31,8 @@ priv enum Status {
 priv struct Slot {
     priv gen: u32,
     priv status: Status,
+    /// Which run queue is its own, see [[Context.prefer]].
+    priv preferred: bool,
     /// Position in [[Runtime]]'s dense process column, or the next free slot.
     priv at: u32,
     /// Mailbox: a singly linked list through the shared node pool.
@@ -110,6 +112,11 @@ pub struct Context<P, M, F> {
     priv live_edges: u32,
     priv run_head: u32,
     priv run_tail: u32,
+    /// The run queue of the preferred actors, and whether the last turn began with one of them.
+    priv first_head: u32,
+    priv first_tail: u32,
+    priv first_had: bool,
+    /// In both queues.
     priv runnable: u32,
     priv births: Vec<Birth<P>>,
     priv deaths: Vec<Death<F>>,
@@ -118,6 +125,9 @@ pub struct Context<P, M, F> {
     /// Reductions left in this turn, and spent beyond it.
     priv left: u32,
     priv over: u32,
+    /// What this turn began with, and who shall have the rest of it, as in [[Context.pass_turn]].
+    priv given: u32,
+    priv passed: Pid,
     priv clock: u64,
     priv counters: Counters,
     priv trace: Trace,
@@ -125,7 +135,7 @@ pub struct Context<P, M, F> {
 
 priv fn slot_new(gen: u32, status: Status) -> Slot {
     Slot {
-        gen, status, at: NIL, head: NIL, tail: NIL, messages: 0,
+        gen, status, preferred: false, at: NIL, head: NIL, tail: NIL, messages: 0,
         run_prev: NIL, run_next: NIL, watched_by: NIL, watching: NIL,
     }
 }
@@ -135,9 +145,9 @@ priv fn context_new<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.
         config, slots: [slot_new(1, .Host)], free_slot: NIL, last_slot: HOST, last_gen: 1, live: 0,
         nodes: [], free_node: NIL, messages: 0,
         edges: [], free_edge: NIL, live_edges: 0,
-        run_head: NIL, run_tail: NIL, runnable: 0,
+        run_head: NIL, run_tail: NIL, first_head: NIL, first_tail: NIL, first_had: false, runnable: 0,
         births: [], deaths: [],
-        current: HOST, left: 0, over: 0, clock: 0, counters: Counters {}, trace: trace_new(config.trace),
+        current: HOST, left: 0, over: 0, given: 0, passed: Pid { word: 0 }, clock: 0, counters: Counters {}, trace: trace_new(config.trace),
     }
 }
 
@@ -209,26 +219,52 @@ priv fn slot_release<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot
 @inline
 priv fn run_push<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
     let i = slot.to_u64()
-    let tail = cx.run_tail
+    let first = cx.slots[i].preferred
+    let tail = if first { cx.first_tail } else { cx.run_tail }
     cx.slots[i].status = .Queued
     cx.slots[i].run_prev = tail
     cx.slots[i].run_next = NIL
-    if tail == NIL { cx.run_head = slot } else { cx.slots[tail.to_u64()].run_next = slot }
-    cx.run_tail = slot
+    if tail != NIL { cx.slots[tail.to_u64()].run_next = slot } else if first { cx.first_head = slot } else { cx.run_head = slot }
+    if first { cx.first_tail = slot } else { cx.run_tail = slot }
     cx.runnable += 1
 }
 
-/// Takes `slot` out of the run queue wherever it stands. The caller sets the next status.
+/// Takes `slot` out of its run queue wherever it stands. The caller sets the next status.
 @inline
 priv fn run_unlink<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
     let i = slot.to_u64()
+    let first = cx.slots[i].preferred
     let prev = cx.slots[i].run_prev
     let next = cx.slots[i].run_next
-    if prev == NIL { cx.run_head = next } else { cx.slots[prev.to_u64()].run_next = next }
-    if next == NIL { cx.run_tail = prev } else { cx.slots[next.to_u64()].run_prev = prev }
+    if prev != NIL { cx.slots[prev.to_u64()].run_next = next } else if first { cx.first_head = next } else { cx.run_head = next }
+    if next != NIL { cx.slots[next.to_u64()].run_prev = prev } else if first { cx.first_tail = prev } else { cx.run_tail = prev }
     cx.slots[i].run_prev = NIL
     cx.slots[i].run_next = NIL
     cx.runnable -= 1
+}
+
+/// Takes the actor whose turn is next out of its queue and gives it its budget. [[NIL]] if nobody waits.
+///
+/// Whom the last turn was passed to, and otherwise a preferred actor, unless the last turn was one of those too and another waits.
+@inline
+priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
+    if cx.runnable == 0 { return NIL }
+    if cx.passed.word != 0 {
+        let to = slot_of(cx, cx.passed)
+        cx.passed = Pid { word: 0 }
+        if to != NIL && cx.left > 0 && cx.slots[to.to_u64()].status is .Queued {
+            cx.given = cx.left
+            run_unlink(mut cx, to)
+            return to
+        }
+    }
+    let slot = cx.run_head
+    cx.first_had = cx.first_head != NIL && (slot == NIL || !cx.first_had)
+    if cx.first_had { slot = cx.first_head }
+    cx.given = cx.config.budget
+    cx.left = cx.given
+    run_unlink(mut cx, slot)
+    slot
 }
 
 // ---- mailboxes
@@ -379,6 +415,13 @@ pub fn Context.spend<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u
     true
 }
 
+/// When this turn ends, `to` goes on with what is left of it, if it has something to do then. So whoever waits for the answer of
+/// another actor need not wait for all others too, and those wait no longer than if nobody had asked.
+pub fn Context.pass_turn<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, to: Pid) {
+    // It costs something, or two who only pass it to each other would never stop.
+    if cx.spend(1) { cx.passed = to }
+}
+
 /// Pays for work already done, whatever it cost. The turn ends at the next [[Context.spend]] if this
 /// used the budget up. Overspending is recorded, not forgiven silently: see [[Counters]].
 pub fn Context.charge<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) {
@@ -395,7 +438,7 @@ pub fn Context.charge<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: 
 pub fn Context.refund<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) { cx.left += n }
 
 /// What the actor that runs has spent in this turn so far.
-pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { (cx.config.budget - cx.left).to_u64() + cx.over.to_u64() }
+pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { (cx.given - cx.left).to_u64() + cx.over.to_u64() }
 
 /// Reductions left in this turn.
 pub fn Context.budget_left<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { cx.left }
@@ -514,4 +557,15 @@ pub fn Context.kill<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut c
     if slot == NIL || slot == HOST { return false }
     doom(mut cx, slot, .Killed)
     true
+}
+
+/// From now on `pid` waits for its turns in a queue of its own, with all others that are preferred. The two queues are served in
+/// turns. So whoever works for many others need not wait for each of them, and nobody waits more than twice as long.
+pub fn Context.prefer<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid: Pid) {
+    let slot = slot_of(cx, pid)
+    if slot == NIL || slot == HOST { return }
+    let waits = cx.slots[slot.to_u64()].status is .Queued
+    if waits { run_unlink(mut cx, slot) }
+    cx.slots[slot.to_u64()].preferred = true
+    if waits { run_push(mut cx, slot) }
 }

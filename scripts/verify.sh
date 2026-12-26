@@ -5,6 +5,7 @@
 #                                    compat/atomvm/setup.sh to have run once
 #   OTHER_OTP=DIR scripts/verify.sh  also with the modules of the OTP 28 in DIR, where its `erl` is
 #   SKIP_BEAM=1 scripts/verify.sh    without what needs them
+#   ONE_BY_ONE=1 scripts/verify.sh   one part after another, for a computer that is used for something else as well
 # In braces, so that the shell reads all of it before it starts. Otherwise a change to this file while it runs can end it early.
 {
 set -u
@@ -14,7 +15,7 @@ trap 'rm -rf "$out"' EXIT
 status=0
 
 # Runs one named check in the background and keeps what it says. A check must not set `name`.
-start() { name=$1; shift; ( "$@" > "$out/$name.log" 2>&1; echo $? > "$out/$name.status" ) & }
+start() { name=$1; shift; ( "$@" > "$out/$name.log" 2>&1; echo $? > "$out/$name.status" ) & [ -z "${ONE_BY_ONE:-}" ] || wait; }
 finish() {
   wait
   for name in "$@"; do

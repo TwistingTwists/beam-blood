@@ -524,7 +524,6 @@ priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Proces
 priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
     let reason = p.heap.export(p.doom ?? atom(NORMAL))
     if !core.hatching.is_empty() { hatch_done(mut core, p.me, false) }
-    if !core.sockets.is_empty() { abandon_sockets(mut core, p.me, cx.self_pid()) }
     if !core.files.is_empty() { abandon_files(mut core, p.me, cx.self_pid()) }
     if !core.node_watchers.is_empty() { core.node_watchers.retain() { w => w.process != p.me } }
     if !core.known_outside.is_empty() && core.known_outside.remove(p.me).is_some() { core.gone_outside.push(p.me) }

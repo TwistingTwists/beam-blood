@@ -39,7 +39,8 @@ turns, and `receive` takes the next event addressed to it.
 
 ## Turns
 
-- Runnable actors have turns in a circle (I9).
+- Runnable actors have turns in a circle, and preferred ones in another. The two are served in turns (I9).
+- `pass_turn(pid)` lets `pid` go on with what is left of a turn, if it is runnable when the turn ends. Both keep to the budget of one.
 - A turn ends when the engine returns, and an engine MUST return when `spend` answers false.
 - An actor that waits on an empty mailbox uses nothing (I8).
 

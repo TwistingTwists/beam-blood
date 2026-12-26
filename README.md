@@ -20,7 +20,7 @@ programs. Sequential code takes [3.9 times as long](vm/README.md#sequential-code
 ```sh
 scripts/install-blood.sh                      # the pinned compiler and one package, checked by checksum
 scripts/blood run examples.upgrade.main       # code replaced under a running process
-scripts/blood test                            # 134 tests, a minute the first time
+scripts/blood test                            # 142 tests, a minute the first time
 compat/atomvm/setup.sh                        # once: builds AtomVM, whose tests are the yardstick
 scripts/verify.sh                             # everything, ten minutes or more; needs OTP 29 and Elixir
 bench/run.sh                                  # about 10 minutes, on a quiet machine

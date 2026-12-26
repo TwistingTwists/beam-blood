@@ -18,6 +18,8 @@ priv enum Order {
     /// Start an actor, owned or not.
     Beget { owned: bool },
     Cost { reductions: u32 },
+    PassTurn(Pid),
+    Prefer(Pid),
     Quit,
     Crash { code: u32 },
 }
@@ -52,7 +54,7 @@ impl Message for Order {
         match move m {
             .Take(p) => { let _ = Parcel.open(move p) }
             .Forward { parcel, .. } => { let _ = Parcel.open(move parcel) }
-            .Work { .. } | .Watch(_) | .Unwatch(_) | .Kill(_) | .Beget { .. } | .Cost { .. } | .Quit | .Crash { .. } => {}
+            .Work { .. } | .Watch(_) | .Unwatch(_) | .Kill(_) | .Beget { .. } | .Cost { .. } | .PassTurn(_) | .Prefer(_) | .Quit | .Crash { .. } => {}
         }
     }
 }
@@ -98,6 +100,8 @@ priv fn Puppet.obey(mut me: Puppet, move order: Order, mut cx: Context<Machine<P
             match move r { .Ok(pid) => me.kids.push(pid), .Err(_) => fail .NoRoom }
         }
         .Cost { reductions } => cx.charge(reductions)
+        .PassTurn(to) => cx.pass_turn(to)
+        .Prefer(who) => cx.prefer(who)
         .Quit => return .Stop
         .Crash { code } => fail .Told(code)
     }
@@ -158,7 +162,7 @@ priv fn order_sum(move order: Order) -> u64 {
     match move order {
         .Take(p) => Parcel.open(move p)
         .Forward { parcel, .. } => Parcel.open(move parcel)
-        .Work { .. } | .Watch(_) | .Unwatch(_) | .Kill(_) | .Beget { .. } | .Cost { .. } | .Quit | .Crash { .. } => 0
+        .Work { .. } | .Watch(_) | .Unwatch(_) | .Kill(_) | .Beget { .. } | .Cost { .. } | .PassTurn(_) | .Prefer(_) | .Quit | .Crash { .. } => 0
     }
 }
 

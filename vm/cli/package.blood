@@ -2,7 +2,7 @@
 Package {
     name: "vm.cli"
     entry: "vm.cli.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [Dep { name: "vm" }, Dep { name: "vm.nif", allow_ffi: true }, Dep { name: "actor" }]
     ffi: Ffi { symbols: [
         "open", "close", "read", "write", "pread", "pwrite", "lseek", "ftruncate", "fcntl", "stat", "lstat", "fstat", "access", "geteuid", "getegid", "chmod",

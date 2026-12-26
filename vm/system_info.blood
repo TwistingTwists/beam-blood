@@ -12,6 +12,18 @@ pub struct Machine {
     pub process: u64,
 }
 
+/// How many there can be of what programs make. It is chosen when the system starts, and these are the BEAM's choices.
+@derive(Copy)
+pub struct Limits {
+    pub processes: u64,
+    pub ports: u64,
+    /// Those two only say what programs are told: here there is room for more.
+    pub atoms: u64,
+    pub tables: u64,
+}
+
+pub fn Limits.usual() -> Limits { Limits { processes: 1_048_576, ports: 65_536, atoms: 1_048_576, tables: 8192 } }
+
 /// A flag of the whole system that is not at its default.
 fn Core.flag(core: Core, name: u32, default: u64) -> u64 {
     for s in core.flags { if s.name == name { return s.value } }
@@ -25,8 +37,6 @@ fn Core.set_flag(mut core: Core, name: u32, value: u64) {
 priv const MIN_HEAP: u64 = 233
 priv const MIN_BINARY_HEAP: u64 = 46_422
 priv const FULL_SWEEP: u64 = 65_535
-priv const PROCESSES_MOST: u64 = 4_000_000
-priv const PORTS_MOST: u64 = 65_536
 priv const ENDLESS: u64 = 0xffff_ffff_ffff_ffff
 /// How many questions OTP's own processes may have open to others at a time.
 priv const REQUEST_LIMIT: u64 = 16
@@ -98,13 +108,13 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         | "beam_jump_table" | "break_ignored" => truth(false)
         "cpu_quota" => atom(core.atoms.intern("unknown"))
         "process_count" => count(core.processes)
-        "process_limit" => count(PROCESSES_MOST)
+        "process_limit" => count(core.limits.processes)
         "port_count" => count(core.doors.len())
-        "port_limit" => count(PORTS_MOST)
+        "port_limit" => count(core.limits.ports)
         "atom_count" => count(core.atoms.count())
-        "atom_limit" => count(1_048_576)
+        "atom_limit" => count(core.limits.atoms)
         "ets_count" => count(core.tables.all.len())
-        "ets_limit" => count(PROCESSES_MOST)
+        "ets_limit" => count(core.limits.tables)
         "start_time" => p.heap.integer(core.started)
         "end_time" => p.heap.integer(std.i64.MAX)
         "time_correction" => truth(true)

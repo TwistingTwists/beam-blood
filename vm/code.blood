@@ -653,6 +653,7 @@ pub struct Core {
     priv driver_errors: Vec<Vec<u8>>,
     /// The port whose driver runs, or 0.
     priv driving: u64,
+    pub limits: Limits,
     /// Whose end takes the node off the network.
     priv net_kernel: u64,
     priv node_watchers: Vec<NodeWatcher>,
@@ -696,7 +697,6 @@ pub struct Core {
     priv known_outside: Map<u64, bool>, priv gone_outside: Vec<u64>,
     /// By the hash of the key.
     priv persistent: Map<u64, Vec<Persistent>>,
-    priv sockets: Vec<Socket>,
     /// The environment variables, for programs that ask for them.
     pub environment: Vec<(Vec<u8>, Vec<u8>)>,
     /// The working directory.
@@ -721,7 +721,8 @@ pub struct Core {
     priv processes: u64,
     /// Words that their heaps and stacks take: the sum of [[Process.weight]].
     priv weight: u64,
-    priv unique: u64,
+    /// The last number that nobody else has, and the last one of those that are in order.
+    priv unique: u64, priv ordered: u64,
     /// How much of what this turn has spent the process that runs knows of.
     priv counted: u64,
     /// What went wrong in the turn that runs now. No failure waits for another turn.
@@ -751,10 +752,6 @@ pub enum Want {
     Object { number: u64, module: u32 },
     /// All modules there are. The answer is [[Vm.available]].
     Available { number: u64 },
-    /// Open a socket, for IPv6 or not, for datagrams or a stream. The answer is [[Vm.opened]], and the number becomes its name.
-    Socket { number: u64, six: bool, datagram: bool },
-    /// Close it. There is no answer.
-    Close { socket: u64 },
     /// [[Core.zone]], and then a [[Message.Wake]].
     Zone,
     /// Do something with a file. The answer is [[Vm.did]]. Nobody waits for that of number 0.
@@ -828,8 +825,8 @@ pub fn Vm.new() -> Vm {
     }
     let core = Core {
         atoms: Atoms.new(), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
-        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, net_kernel: 0, node_watchers: [],
-        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), sockets: [], environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, counted: 0, failure: NO_FAILURE,
+        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), net_kernel: 0, node_watchers: [],
+        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
     }
     let vm = Vm { world: move world, core: move core }

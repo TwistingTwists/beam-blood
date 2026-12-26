@@ -448,6 +448,7 @@ priv fn answer_from_port(mut core: Core, mut p: Process, mut cx: actor.Context<P
     let m = p.heap.tuple([r, answer])
     let packed = pack(mut core, mut p.heap, mut cx, m)
     signal(mut p.heap.blobs, mut cx, to, move packed)
+    cx.pass_turn(pid_of(to))
 }
 
 /// Bytes of a command have arrived. That may be what those wait for who want to send more.
@@ -646,8 +647,9 @@ priv fn open_door(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         let there = p.heap.copy_to(mut q.heap.own, t)
         q.keep(PORT_OPTIONS, there)
     }
-    let .Some(address) = place_port(mut core, mut cx, move q, state) else { return .Some(atom(SYSTEM_LIMIT)) }
+    let .Some(address) = place_port(mut core, mut p.heap, mut cx, move q, state) else { return .Some(atom(SYSTEM_LIMIT)) }
     let _ = p.links.set(address, true)
+    cx.pass_turn(pid_of(address))
     // As in `ask_port`.
     p.look = p.inbox.len()
     .Some(p.heap.reference(reference, 0))
@@ -662,7 +664,7 @@ pub fn Vm.first_port(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragmen
         driver, can, at: 0, opener: 0, reference: 0, flags: 0, line: 0, queued: 0, low: 4096, high: 8192, full: false, busy: false, parallel: false, input: 0, output: 0,
         lingers: false, writes: false, closer: 0,
     }
-    vm.core.always = place_port(mut vm.core, mut cx, move q, state) ?? 0
+    vm.core.always = place_port(mut vm.core, mut h, mut cx, move q, state) ?? 0
 }
 /// The process of a port that `owner` owns. `h` is the heap of whoever runs, for only there a long binary can be made.
 priv fn new_port(world: World, mut core: Core, mut h: Heap, owner: u64, leader: u64, name: [u8]) -> Process {
@@ -675,19 +677,20 @@ priv fn new_port(world: World, mut core: Core, mut h: Heap, owner: u64, leader: 
     move q
 }
 /// Lets a port with a driver begin, and answers its address.
-priv fn place_port(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, move q: Process, state: Front) -> Option<u64> {
-    if core.doors.len() >= PORTS_MOST {
-        process_end(mut core, move q)
+priv fn place_port(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, move q: Process, state: Front) -> Option<u64> {
+    if core.doors.len() >= core.limits.ports {
+        not_begun(mut core, mut h, move q)
         return .None
     }
     let pid = match move cx.spawn(move q) {
         .Ok(pid) => pid
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e
-            process_end(mut core, move q)
+            not_begun(mut core, mut h, move q)
             return .None
         }
     }
+    cx.prefer(pid)
     let address = pid.raw() | PORT
     for i in 0..core.drivers.len() { if core.drivers[i].at == state.driver { core.drivers[i].ports += 1 } }
     let _ = core.doors.insert(address, Door { state, waiting: [], held: [] })
@@ -702,7 +705,7 @@ priv fn port_of_driver(world: World, mut core: Core, mut h: Heap, mut cx: actor.
     let q = new_port(world, mut core, mut h, owner, 0, name)
     let version = q.links.set(owner, true) ?? 1
     let state = Front { at, opener: 0, reference: 0, flags: 0, line: 0, queued: 0, low: 4096, high: 8192, full: false, busy: false, parallel: false, input: 0, output: 0, lingers: false, writes: false, closer: 0, ..d }
-    let .Some(address) = place_port(mut core, mut cx, move q, state) else { return 0 }
+    let .Some(address) = place_port(mut core, mut h, mut cx, move q, state) else { return 0 }
     signal(mut h.blobs, mut cx, owner, .Tie { from: address, version })
     address
 }

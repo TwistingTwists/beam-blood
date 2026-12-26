@@ -81,11 +81,19 @@ priv struct Watching { alias: AliasMode, tag: Option<Term>, urgent: bool }
 
 priv const PLAIN: Watching = Watching { alias: .Not, tag: .None, urgent: false }
 
+/// Whether there can be no other process. The log hears of it each time.
+priv fn is_full(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
+    if core.processes < core.limits.processes { return false }
+    log_text(world, mut core, mut p.heap, mut cx, std.bytes.of_str("Too many processes\n"))
+    true
+}
+
 priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth) -> Option<Term> {
     let module = a.a.as_atom()?
     let function = a.b.as_atom()?
     let arity = p.heap.length(a.c)?
     if arity > 255 { return core.fail(atom(SYSTEM_LIMIT)) }
+    if is_full(world, mut core, mut p, mut cx) { return core.fail(atom(SYSTEM_LIMIT)) }
     let Birth { link, urgent, monitor, priority, settings, reply, on_success, .. } = move how
     let q = process_new(world, mut core, BEGIN)
     let arguments = p.heap.copy_to(mut q.heap.own, a.c)
@@ -110,7 +118,7 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         .Ok(pid) => pid.raw()
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e
-            process_end(mut core, move q)
+            not_begun(mut core, mut p.heap, move q)
             return core.fail(atom(SYSTEM_LIMIT))
         }
     }
@@ -223,6 +231,7 @@ priv fn act_spawn_request(world: World, mut core: Core, mut p: Process, mut cx: 
     if a.a.as_atom().is_none() || a.b.as_atom().is_none() || p.heap.length(a.c).is_none() { return .Some(atom(BADARG)) }
     let .Some(good) = request_options(world, core, p.heap, mut how, a.d) else { return .Some(atom(BADOPT)) }
     if !good { return .Some(no_birth(mut core, mut p, how, BADOPT)) }
+    if is_full(world, mut core, mut p, mut cx) { return .Some(no_birth(mut core, mut p, how, SYSTEM_LIMIT)) }
     give_birth(world, mut core, mut p, mut cx, a, move how)
 }
 

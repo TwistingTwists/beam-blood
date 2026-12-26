@@ -2,27 +2,10 @@
  * any other, and needs nothing of the runtime system but `erl_nif`. The compression itself is that of the system's libzstd, which
  * is looked for when the module is loaded: without one it cannot be, and says so. What each function answers was found out by
  * asking OTP. */
-#include "library.h"
+#include "functions.h"
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
-
-int enif_get_resource(ErlNifEnv *, ERL_NIF_TERM, ErlNifResourceType *, void **);
-void *enif_alloc_resource(ErlNifResourceType *, size_t);
-void enif_release_resource(void *);
-int enif_keep_resource(void *);
-ErlNifResourceType *enif_open_resource_type(ErlNifEnv *, const char *, const char *, ErlNifResourceDtor *, int, int *);
-int enif_inspect_binary(ErlNifEnv *, ERL_NIF_TERM, ErlNifBinary *);
-int enif_inspect_iolist_as_binary(ErlNifEnv *, ERL_NIF_TERM, ErlNifBinary *);
-int enif_alloc_binary(size_t, ErlNifBinary *);
-int enif_realloc_binary(ErlNifBinary *, size_t);
-void enif_release_binary(ErlNifBinary *);
-int enif_get_int(ErlNifEnv *, ERL_NIF_TERM, int *);
-int enif_get_uint64(ErlNifEnv *, ERL_NIF_TERM, uint64_t *);
-ERL_NIF_TERM enif_make_int(ErlNifEnv *, int);
-ERL_NIF_TERM enif_make_uint(ErlNifEnv *, unsigned);
-ERL_NIF_TERM enif_make_uint64(ErlNifEnv *, uint64_t);
-int enif_make_map_from_arrays(ErlNifEnv *, ERL_NIF_TERM[], ERL_NIF_TERM[], size_t, ERL_NIF_TERM *);
 
 /* ---- libzstd: the parts of its interface that have kept their form since 1.4, and are described in its zstd.h */
 
@@ -135,8 +118,6 @@ static void drop_decompressing(ErlNifEnv *env, void *at) { (void)env, end_stream
 static void drop_to_compress(ErlNifEnv *env, void *at) { (void)env, z.freeCDict(((struct Dictionary *)at)->at); }
 static void drop_to_decompress(ErlNifEnv *env, void *at) { (void)env, z.freeDDict(((struct Dictionary *)at)->at); }
 
-static ERL_NIF_TERM name(ErlNifEnv *env, const char *text) { return enif_make_atom(env, text); }
-static ERL_NIF_TERM pair(ErlNifEnv *env, ERL_NIF_TERM a, ERL_NIF_TERM b) { return enif_make_tuple_from_array(env, (ERL_NIF_TERM[]){a, b}, 2); }
 static ERL_NIF_TERM wrong(ErlNifEnv *env, const char *what, ERL_NIF_TERM t)
 {
     return enif_raise_exception(env, pair(env, name(env, "badarg"), pair(env, name(env, what), t)));
@@ -170,7 +151,6 @@ static struct Stream *stream(ErlNifEnv *env, ERL_NIF_TERM t, ErlNifResourceType 
     if (enif_self(env, &self)->pid != s->owner.pid) return *why = enif_raise_exception(env, name(env, "not_on_controlling_process")), NULL;
     return s;
 }
-#define ENTRY(f) static ERL_NIF_TERM f(ErlNifEnv *env, int count, const ERL_NIF_TERM a[])
 #define STREAM(type) \
     ERL_NIF_TERM why; \
     (void)count; \

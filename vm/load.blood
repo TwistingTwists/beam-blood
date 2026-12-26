@@ -194,7 +194,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         let key = export_key(f.module, f.function, f.arity)
         l.out.functions[i].exported = exported.contains(key)
         // OTP's runtime starts these when it boots.
-        if !vm.world.booted && l.on_load is .None && f.function == loads && f.arity == 0 && vm.world.hosted.contains(l.module) { l.on_load = .Some(l.base.functions.to_u64() + i) }
+        if !vm.world.booted && l.on_load is .None && f.function == loads && f.arity == 0 && (vm.world.hosted.contains(l.module) || vm.core.atoms.name(l.module) is "prim_socket" | "prim_net") { l.on_load = .Some(l.base.functions.to_u64() + i) }
         // Calls from within the module reach what this engine has itself, too.
         if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { l.out.code[(f.from - l.base.code).to_u64() + 1] = .Builtin { export } } }
     }

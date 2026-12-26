@@ -11,15 +11,25 @@ Idle ──event──▶ Queued ──head──▶ Running ──Waiting, mail
                   └────Yielded──────┘ └──ended──▶ Exiting ──reclaimed──▶ Free
 ```
 
-There are no priorities, no timers and no second queue. Each would be a policy with a cost, and nothing
-in this milestone needs one.
+There are no priorities and no timers. Each would be a policy with a cost, and nothing has needed one yet.
+
+Two exceptions came with sockets, in 0.4. A port is an actor here (ADR [15](decisions/0015-ports-are-processes-with-drivers.md)), and on the BEAM it
+is not. So whoever asked its port something went to the tail and waited for a turn of all others, eight times for one accepted
+connection. With ten busy processes, 300 questions to a port let the others have 6,000 turns. On the BEAM it was 60. Listeners lost
+connections because of that.
+
+- **A turn can be passed on** (`Context.pass_turn`). When it ends, a certain other actor goes on with what is left of it, if it has something to
+  do. A process passes its turn to the port it asks, and the port passes it back with the answer. All of that is one turn, as long as any
+  other, so nobody else waits longer. The 300 questions now cost the others 20 turns.
+- **Some actors are preferred** (`Context.prefer`). They have a queue of their own, and the two queues are served in turns: one actor of the
+  first, one of the second. Ports are preferred, as on the BEAM, so what arrives from the network waits for one turn and not for all.
 
 ## What it guarantees
 
 - **No concurrent self-execution (I1).** One thread, and an actor is in the queue at most once.
 - **No budget while suspended (I8).** An `Idle` actor is in no queue. A million of them do not slow a turn.
 - **Bounded waiting (I9).** With R actors runnable, a runnable actor's next turn comes after at most R − 1
-  others. Later arrivals go behind it. Time is bounded only as far as a turn is.
+  others, and one of a preferred actor before each of them. Later arrivals of its own kind go behind it. Time is bounded only as far as a turn is.
 - **Determinism (I13).** The order depends on the inputs alone. `Runtime.run(n)` stops only between turns,
   so cutting a run into pieces does not change it. A test compares trace digests for this.
 

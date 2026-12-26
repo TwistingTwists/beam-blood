@@ -44,6 +44,10 @@ pub enum Act {
     Beget { owned: bool },
     /// Work already done, whatever the budget.
     Cost { n: u32 },
+    /// Let somebody have the rest of the turn.
+    PassTurn { to: u64 },
+    /// Let somebody wait in the queue of the preferred.
+    Prefer { who: u64 },
 }
 
 /// What the actor does after the message.
@@ -151,6 +155,14 @@ priv fn perform(mut me: Hand, act: Act, mut cx: actor.Context<actor.Machine<Hand
         }
         .Cost { n } => {
             cx.charge(n)
+            true
+        }
+        .PassTurn { to } => {
+            cx.pass_turn(actor.Pid.from_raw(to))
+            true
+        }
+        .Prefer { who } => {
+            cx.prefer(actor.Pid.from_raw(who))
             true
         }
     }

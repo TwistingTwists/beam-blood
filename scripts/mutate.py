@@ -4,7 +4,7 @@
 A suite that passes shows little until it has been seen to fail. Each entry is one plausible mistake.
 The last column says who caught it: the compiler (the program is refused) or a test. Works on a copy.
 """
-import os, queue, re, shutil, signal, subprocess, sys, tempfile
+import os, queue, re, shutil, signal, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +26,11 @@ MUTANTS = [
     ("runtime", "context.blood", "    if cx.left < n || cx.slots[cx.current.to_u64()].status is .Exiting { return false }", "    if cx.slots[cx.current.to_u64()].status is .Exiting { return false }\n    if cx.left < n { return true }", "the budget does not end a turn"),
     ("runtime", "context.blood", "    if cx.left < n || cx.slots[cx.current.to_u64()].status is .Exiting { return false }", "    if cx.left < n { return false }", "an actor that killed itself runs on"),
     ("runtime", "context.blood", "if !e.live || e.owns || e.gen.to_u64() != monitor.word >> 32 ||", "if !e.live || e.owns ||", "an old monitor reference cancels a newer monitor"),
+    ("runtime", "context.blood", "            cx.given = cx.left\n            run_unlink(mut cx, to)", "            cx.given = cx.config.budget\n            cx.left = cx.given\n            run_unlink(mut cx, to)", "whoever a turn is passed to has a whole one"),
+    ("runtime", "context.blood", "    if cx.spend(1) { cx.passed = to }", "    cx.passed = to", "passing a turn on costs nothing"),
+    ("runtime", "context.blood", "(slot == NIL || !cx.first_had)", "true", "the others wait for ever while preferred actors have something to do"),
+    ("runtime", "context.blood", "    if cx.runnable == 0 { return NIL }\n", "", "a run in which nothing happens changes who is next"),
+    ("runtime", "context.blood", "    if waits { run_unlink(mut cx, slot) }\n", "", "an actor is preferred while it stands in the queue of the others"),
     ("runtime", "runtime.blood", "        edge_remove(mut rt.cx, edge)\n        if !(rt.cx.slots[e.watcher.to_u64()].status is .Exiting) { down_send(mut rt.cx, e.watcher, pid, monitor, exit.clone()) }", "        edge_remove(mut rt.cx, edge)\n        down_send(mut rt.cx, e.watcher, pid, monitor, exit.clone())", "an actor that is ending is told of another's end"),
     ("runtime", "runtime.blood", "        if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 }\n    }\n    let at", "        let _ = move event\n    }\n    let at", "a dead actor's messages are dropped, not reclaimed"),
     ("runtime", "runtime.blood", "    Engine.terminate(mut rt.engine, move process)\n    slot_release", "    slot_release", "a dead actor's state is dropped, not disposed of"),
@@ -119,6 +124,8 @@ INSIDE = [
 # Calls for which the engine stops in the middle of a turn and asks the system. compat/regressions/run.py judges these, in a minute, and
 # only `scripts/mutate.py outside` does it.
 OUTSIDE = [
+    ("vm", "ports.blood", "    cx.pass_turn(pid_of(to))\n", "", "whoever asks a port waits for a turn of all others"),
+    ("vm", "drivers.blood", "    signal(mut p.heap.blobs, mut cx, to, move packed)\n    cx.pass_turn(pid_of(to))\n", "    signal(mut p.heap.blobs, mut cx, to, move packed)\n", "whom a port has answered waits for a turn of all others"),
     ("vm", "libraries.blood", "        if !(vm.world.code[p.pc.to_u64()] is .Builtin { .. }) { cx.refund(1) }\n", "", "a call that asks the system is paid twice"),
     ("vm", "maths.blood", "    if x.is_none() && h.is_big(t) { let _ = core.fail(atom(BADARITH)) }\n", "", "an integer that is too large for a float is no number"),
     ("vm", "maths.blood", "return if p.heap.float_value(t).is_finite() { .Some(t) } else { core.fail(atom(BADARITH)) }", "return .Some(t)", "infinity is an answer"),
@@ -139,7 +146,9 @@ OUTSIDE = [
 # The drivers of sockets. compat/otp/compare.py judges these with the part `sockets`, in half a minute, and only `scripts/mutate.py sockets` does it.
 SOCKETS = [
     ("vm/nif", "sockets.c", "    if (s->active == ONCE) s->active = PASSIVE;\n    else if (s->active == COUNTED", "    if (s->active == COUNTED", "a socket that is active once stays active"),
-    ("vm/nif", "sockets.c", " && parts[0] != atoms[A_HTTP_ERROR];", ";", "after a line that is wrong come headers"),
+    ("vm/nif", "sockets.c", " && (in_headers || parts[0] != atoms[A_HTTP_ERROR]);", ";", "after a first line that is wrong come headers"),
+    ("vm/nif", "sockets.c", "(in_headers || parts[0] != atoms[A_HTTP_ERROR])", "parts[0] != atoms[A_HTTP_ERROR]", "after a header that is wrong come no others"),
+    ("vm/nif", "sockets.c", "        erl_drv_busy_msgq_limits(port, &low, &high);\n", "", "a connection does not have the limits of its listener"),
     ("vm/nif", "sockets.c", "    if (s->from && there) memmove(s->in, s->in + s->from, there);\n", "", "what has not been read is lost when room is made"),
     ("vm/nif", "sockets.c", "    if (s->told_owner) return;\n", "", "an owner hears twice that a connection has been closed"),
     ("vm/nif", "sockets.c", "        if (left <= s->low) release_sender(s, 0);\n", "        if (!left) release_sender(s, 0);\n", "a sender waits until everything is written"),
@@ -152,16 +161,48 @@ SOCKETS = [
     ("vm", "drivers.blood", "        d.state.writes = flags & (IS_CLOSING | HAS_ENDED) == IS_CLOSING\n", "", "one cannot ask about a port that still writes"),
     ("vm/nif", "sockets.c", "        if (how) s->knows = true;\n", "", "one who could not close their side hears of a reset"),
     ("vm/nif", "sockets.c", "        tell_owner(s, code);\n        return close_file(s);\n", "        return;\n", "a socket stays open after sending has failed"),
-    ("vm/nif", "sockets.c", "        s->shuts = true;\n", "", "a direction is closed before everything is written"),
+    ("vm/nif", "sockets.c", "    if (how != 0 && (driver_sizeq(s->port) || s->file >= 0)) {", "    if (how == 1 && (driver_sizeq(s->port) || s->file >= 0)) {", "both directions are closed before everything is written"),
+    ("vm/nif", "sockets.c", "    if (s->shuts) {\n", "    if (false) {\n", "one can send behind the end"),
+    ("vm/nif", "sockets.c", "if (s->shuts != 1) s->shuts = how;", "s->shuts = how;", "the last wish for what is to be closed counts"),
+    ("vm/nif", "sockets.c", "    if (drops || !(s->selected & ERL_DRV_WRITE)) clear_output(s);", "    if (!(s->selected & ERL_DRV_WRITE)) clear_output(s);", "what is left is written although nobody wants to linger"),
+    ("vm/nif", "sockets.c", "            if (s->active == PASSIVE && !(s->state & BUSY)) s->tells_sender = true;\n", "", "nobody who sends hears that something could not be written later"),
+    ("vm/nif", "sockets.c", "            if (s->active == PASSIVE && !(s->state & BUSY)) s->tells_sender = true;\n", "            s->tells_sender = true;\n", "the next one hears of an error that the one before was told"),
+]
+
+# What is chosen when the system starts, by a few programs of compat/otp/boot.py.
+STARTED = [
+    ("vm/cli", "main.blood", "        while rooms < n { rooms *= 2 }\n", "", "there is room for 1,024 processes, whatever was asked for"),
+    ("vm/cli", "main.blood", "        if !args[i].starts_with(flag) || (i > 0 && args[i - 1] == flag) { continue }\n", "        if !args[i].starts_with(flag) || last.is_some() { continue }\n", "the first of two wishes counts"),
+    ("vm", "natives_process.blood", "    if is_full(world, mut core, mut p, mut cx) { return .Some(no_birth(mut core, mut p, how, SYSTEM_LIMIT)) }\n", "", "a request for one process too many is an error at once"),
+    ("vm", "natives_process.blood", "    if core.processes < core.limits.processes { return false }\n", "    if core.processes <= core.limits.processes { return false }\n", "there is one process more than there may be"),
+    ("vm", "process.blood", "    std.mem.swap(mut core.blobs, mut h.blobs)\n    process_end(mut core, move p)\n    std.mem.swap(mut core.blobs, mut h.blobs)\n", "    process_end(mut core, move p)\n", "what a port without room had is looked for elsewhere"),
+    ("vm/nif", "sockets.c", "NO_MORE_PORTS)", "EINVAL)", "a connection without a port is a wrong argument"),
+]
+
+# The other half of `prim_socket`, the same way with the part `bare_sockets`.
+BARE = [
+    ("vm/nif", "socket_module.c", "return stay_first(env, s, READS, a[3]), unlock(", "return unlock(", "whoever has got a part loses its turn"),
+    ("vm/nif", "socket_module.c", "    s->reads = 0;\n    if (s->reads_ahead", "    if (s->reads_ahead", "what others have read before counts as part of this"),
+    ("vm/nif", "socket_module.c", "    s->lines[way] = w->next;\n    drop_waiter(env, s, w);\n    next_turn(env, s, way);\n}", "    s->lines[way] = w->next;\n    drop_waiter(env, s, w);\n}", "the next in line is not told that it is its turn"),
+    ("vm/nif", "socket_module.c", "        if (!first || !is_me(env, &w->pid)) abort_waiter(env, s, w, why);\n", "", "those who wait do not hear that reading has failed"),
+    ("vm/nif", "socket_module.c", "            if (!first || !told) abort_waiter", "            if (!first) abort_waiter", "the first who waits does not hear that the socket is closed"),
+    ("vm/nif", "socket_module.c", "    if (polls) return *otherwise = name(env, \"timeout\"), false;\n", "", "whoever does not want to wait stands in line"),
+    ("vm/nif", "socket_module.c", "    if (!first) return unlock(s, name(env, \"ok\"));\n", "", "the first in line is told again when another gives up"),
+    ("vm/nif", "socket_module.c", "                *w = gone->next;\n                drop_waiter(env, s, gone);\n                if (first) {", "                *w = gone->next;\n                drop_waiter(env, s, gone);\n                if (false) {", "when the first in line ends the next is not told"),
+    ("vm/nif", "socket_module.c", " while (!code && part && (!size || (size_t)n < size));", " while (false);", "a file is sent only once, however much there is"),
+    ("vm/nif", "net_module.c", "if (!read_short(env, a[0], interface, sizeof interface)) return error(env, \"einval\");", "if (!read_short(env, a[0], interface, sizeof interface)) return badarg(env);", "a name that is too long is no answer but a failure"),
 ]
 
 
 WORKERS = 4
+# The system remembers a connection for half a minute, and has numbers for 16,384. With several comparisons of sockets at a time there are none left,
+# and everything fails, whatever the mistake.
+NETWORK = threading.Lock()
 
 
 def named(only):
-    others = {"native": NATIVE, "inside": INSIDE, "outside": OUTSIDE, "sockets": SOCKETS}
-    return others.get(only) or [m for m in MUTANTS if only in m[4] or only == m[0]] or [m for m in NATIVE + INSIDE + OUTSIDE + SOCKETS if only in m[4]]
+    others = {"native": NATIVE, "inside": INSIDE, "outside": OUTSIDE, "sockets": SOCKETS, "bare": BARE, "started": STARTED}
+    return others.get(only) or [m for m in MUTANTS if only in m[4] or only == m[0]] or [m for m in NATIVE + INSIDE + OUTSIDE + SOCKETS + BARE + STARTED if only in m[4]]
 
 
 def main():
@@ -198,7 +239,8 @@ def attempt(copies, mutant):
         with open(path, "w") as f:
             f.write(source.replace(old, new))
         if mutant in NATIVE: return judge_by(copy, "compat/otp/compare.py", "cases", "mistakes", "ram", "native", "drivers", "programs")
-        if mutant in SOCKETS: return judge_by(copy, "compat/otp/compare.py", "sockets")
+        if mutant in SOCKETS + BARE: return judge_by(copy, "compat/otp/compare.py", "sockets" if mutant in SOCKETS else "bare_sockets")
+        if mutant in STARTED: return judge_by(copy, "compat/otp/boot.py", "limits", "limits_chosen", "limits_chosen_twice", "all_processes", "all_ports", "no_port_for_accepted")
         if mutant in OUTSIDE: return judge_by(copy, "compat/regressions/run.py")
         return judge_by(copy, "compat/inside/run.py") if mutant in INSIDE else judge(copy, package)
     finally:
@@ -212,18 +254,25 @@ def judge_by(copy, script, *arguments):
     built = subprocess.run([copy + "/scripts/blood", "build", "vm.cli.main", "-o", vm], cwd=copy, capture_output=True, text=True)
     if built.returncode:
         return "compiler", ""
+    if not {"sockets", "bare_sockets"} & set(arguments): return compared(copy, vm, script, *arguments)
+    with NETWORK: return compared(copy, vm, script, *arguments)
+
+
+def compared(copy, vm, script, *arguments):
     # A group of its own: an engine that waits for ever has to end with the script that started it.
-    compare = subprocess.Popen([os.path.join(copy, script), *arguments], cwd=copy, env={**os.environ, "VM": vm, "FEWER": "10", "SHOW": "0"},
+    compare = subprocess.Popen([os.path.join(copy, script), *arguments], cwd=copy, env={**os.environ, "VM": vm, "FEWER": "10", "SHOW": "3"},
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
     try:
         said, _ = compare.communicate(timeout=240)
+        if "eaddrnotavail" in said: return "BROKEN", "  [no ports were left]"
     except subprocess.TimeoutExpired:
         return "test", "  [did not end]"
     finally:
         try: os.killpg(compare.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError): pass
         compare.wait()
-    return ("MISSED", "") if compare.returncode == 0 else ("test", "  [" + ", ".join(re.findall(r"^([\w:?]+): \d+$", said, re.M)[:4]) + "]")
+    found = re.findall(r"^([\w:?]+): \d+$", said, re.M) or re.findall(r"^---- (\S+)$", said, re.M)
+    return ("MISSED", "") if compare.returncode == 0 else ("test", "  [" + ", ".join(found[:4]) + "]")
 
 
 def judge(copy, package):

@@ -62,10 +62,11 @@ of that case with OTP that runs in `vm/check.sh` from then on. A gap that stays 
    - Elixir's compiler, running here, compiles Elixir's own six applications. The `.beam` files are the same as those it writes on OTP.
    - Elixir's own test suites give the same list of results as on OTP, test by test.
    - The memory of a module goes back when it is purged. Compiling Elixir code makes and purges thousands, and until 0.3 each stayed.
-2. **Sockets.** What is behind `gen_tcp`, `gen_udp`, `inet` and `socket`, for IPv4, IPv6 and local sockets, waited for with `kqueue`. The bar:
-   - 50,000 generated steps with sockets, right and wrong ones, answer as on OTP.
-   - OTP's `ssl` and `inets` run unmodified: TLS 1.2 and 1.3 between this VM and the BEAM, in both directions.
-   - OTP's own suites for `gen_tcp`, `gen_udp` and `inet` give the same list of results as on OTP, but for tests that need a second node.
+2. **Sockets. Done.** What is behind `gen_tcp`, `gen_udp`, `inet` and `socket`, for IPv4, IPv6 and local sockets, waited for with `kqueue`. The bar:
+   - 50,000 generated steps with sockets, right and wrong ones, answer as on OTP. **50,477 do, and 19,674 with the functions below `socket`.**
+   - OTP's `ssl` and `inets` run unmodified: TLS 1.2 and 1.3 between this VM and the BEAM, in both directions. **They do, and DTLS.**
+   - OTP's own suites for `gen_tcp`, `gen_udp` and `inet` give the same list of results as on OTP, but for tests that need a second node. **They do**, with
+     OTP 28.5: of 251 tests 195 pass, 46 are skipped and 10 fail, the same ones on both ([`suites.py`](../compat/otp/suites.py)).
 3. **The packages.** Phoenix, LiveView, Ecto with Postgrex, Oban, Bandit and what they stand on, with their native libraries. The bar:
    - `mix` compiles all packages the application uses here, to the same `.beam` files as on OTP.
    - The own test suites of ten of them, chosen by how much rests on them, give the same list of results as on OTP.
@@ -222,9 +223,9 @@ failing test in silence: the count is always of all.
 | Applications as OTP starts them, and the full `kernel` and `stdlib` | "currently very limited", its documentation | G5 | 0.3, stage 1: done |
 | NIFs loaded while running | They "need to be linked with the VM", its documentation | G8 | 0.3, stage 3: done |
 | Most of ETS: ordered sets, traversal, matching, match specifications, table information, fixing | 32 functions absent. Its source says that `ordered_set` is not supported | G4 | 0.3, stage 2: done |
-| Files and sockets as OTP's libraries expect them | It has its own. 9 of its tests need a network and are not in 0.2 | G6 | Files: 0.3, stage 1: done. Sockets: 0.4, stage 2 |
+| Files and sockets as OTP's libraries expect them | It has its own. 9 of its tests need a network and are not in 0.2 | G6 | Files: 0.3, stage 1: done. Sockets: 0.4, stage 2: done |
 | Ports to external programs | Ports are drivers linked into it | G7 | 0.3, stage 4: done |
-| Cryptography and TLS | It has them through MbedTLS. 8 of its tests are not in 0.2, since here they wait for OTP's own library | G9 | `crypto` 0.3, stage 3: done. TLS 0.4, stage 2 |
+| Cryptography and TLS | It has them through MbedTLS. 8 of its tests are not in 0.2, since here they wait for OTP's own library | G9 | `crypto` 0.3, stage 3: done. TLS 0.4, stage 2: done |
 | Distribution | Partial | G12 | 0.6 |
 | Dirty schedulers | Its documentation | G8 | 0.5 |
 | Running the Erlang and Elixir compilers | Not tested by it | G5 | Erlang's: 0.3, stage 2: done. Elixir's: 0.4, stage 1 |

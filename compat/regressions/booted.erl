@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0]).
+-export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -242,6 +242,12 @@ release() ->
     ok = erl_tar:extract("small.tar.gz", [compressed, {cwd, "there"}]), {ok, Here} = file:get_cwd(), Root = Here ++ "/there", Bin = Root ++ "/erts-" ++ Erts ++ "/bin",
     say(os:cmd("ROOTDIR=" ++ Root ++ " BINDIR=" ++ Bin ++ " EMU=beam PROGNAME=erl " ++ Bin ++ "/erlexec -boot " ++ Root ++ "/releases/1/start -noshell -eval 'spawn(fun() -> timer:sleep(20000), halt(9, [{flush, false}]) end), io:format(\"~p~n\", [[code:root_dir() =:= \"" ++ Root ++
         "\", [element(1, A) || A <- application:which_applications()], code:which(lists) =/= non_existing, length([P || P <- code:get_path(), lists:prefix(\"" ++ Root ++ "\", P)])]]), halt().' 2>&1")).
+%% Integers that nobody else has are far below 0 unless one asks for others, and programs make names of them.
+unique_integers() ->
+    F = fun(O) -> [erlang:unique_integer(O) || _ <- lists:seq(1, 1000)] end, [A, B, C, D] = [F(O) || O <- [[], [positive], [monotonic], [monotonic, positive]]],
+    say([[lists:all(fun(X) -> X < 0 end, L), lists:all(fun(X) -> X > 0 end, L), length(lists:usort(L)), abs(hd(L)) bsr 40] || L <- [A, B, C, D]]),
+    say([lists:sort(C) =:= C, lists:sort(D) =:= D, lists:min(C) + (1 bsl 59) >= 0, length(lists:usort(A ++ C)) > 1000, erlang:unique_integer() < 0, erlang:unique_integer([monotonic]) > lists:last(C)]),
+    say([catch erlang:unique_integer(O) || O <- [x, [x], [positive | x], [positive, x]]]).
 %% ExUnit asks for longer stack traces than usual, and Elixir's evaluation counts on getting them.
 deep_traces() ->
     Me = self(), logger:set_primary_config(level, none),
@@ -294,6 +300,59 @@ datagram() ->
 unread() ->
     {C, A} = pair([binary]),
     say([gen_tcp:unrecv(C, "before "), gen_tcp:send(A, "after"), gen_tcp:recv(C, 7, 1000), gen_tcp:recv(C, 5, 1000)]).
+
+%% The module `socket` and what stands on it. All else about it is asked in compat/otp/bare_sockets.erl.
+two(Domain, Address) ->
+    {ok, L} = socket:open(Domain, stream), ok = socket:bind(L, Address), ok = socket:listen(L), {ok, N} = socket:sockname(L),
+    {ok, C} = socket:open(Domain, stream), ok = socket:connect(C, N), {ok, A} = socket:accept(L), ok = socket:close(L), {C, A}.
+here() -> #{family => inet, addr => loopback, port => 0}.
+bare_socket() ->
+    [begin
+        {C, A} = two(Domain, Address),
+        {select, {select_info, _, R}} = socket:recv(A, 0, [], nowait),
+        ok = socket:send(C, <<"hello">>),
+        say([receive {'$socket', A, select, R} -> told after 5000 -> late end, socket:recv(A, 0, [], nowait), socket:recv(A, 0, [], 20)]),
+        {_, M} = spawn_monitor(fun() -> Big = binary:copy(<<"0123456789">>, 300000), ok = socket:send(C, Big), ok = socket:sendmsg(C, #{iov => [<<"a">>, <<"bc">>]}), ok = socket:close(C) end),
+        {ok, Got} = socket:recv(A, 3000003),
+        say([erlang:phash2(Got), receive {'DOWN', M, _, _, Why} -> Why end, socket:recv(A, 0), socket:close(A), socket:recv(A, 0), maps:get(rstates, socket:info(A))])
+    end || {Domain, Address} <- [{inet, here()}, {local, #{family => local, path => name()}}]].
+name() -> F = "socket" ++ os:getpid(), file:delete(F), F.
+%% Whoever has got a part keeps its turn, and the others wait behind.
+socket_that_reads_on() ->
+    {C, A} = two(inet, here()), Me = self(),
+    ok = socket:setopt(A, {otp, rcvbuf}, {3, 4}), {'$socket', S} = A,
+    ok = socket:send(C, <<"abcdefghijklmno">>), timer:sleep(20),
+    say([prim_socket:recv(S, 0, [], make_ref()), maps:get(num_readers, socket:info(A))]),
+    spawn(fun() -> Me ! prim_socket:recv(S, 0, [], make_ref()), receive {'$socket', _, What, _} -> Me ! What after 5000 -> Me ! late end end),
+    say(receive X -> X end),
+    say([prim_socket:recv(S, 0, [], make_ref()), prim_socket:recv(S, 0, [], make_ref()), receive Y -> Y end]),
+    say(try prim_socket:finalize_close(S) catch Kind:Why -> {Kind, Why} end).
+%% It is closed with its owner, and those who wait for it hear that. The other end has another owner: if both died together, whoever waits could
+%% hear of the end of the connection first.
+socket_of_the_dead() ->
+    Me = self(), P = spawn(fun() -> {C, A} = two(inet, here()), ok = socket:setopt(C, {otp, controlling_process}, Me), Me ! {C, A}, receive stop -> ok end end),
+    {C, A} = receive {_, _} = CA -> CA end,
+    {select, {select_info, _, R}} = socket:recv(A, 0, [], nowait), P ! stop,
+    say([receive {'$socket', A, abort, {R, Why}} -> Why after 5000 -> late end, socket:recv(A, 0), socket:send(C, <<"a">>), socket:monitor(A) =:= A]).
+socket_backend() ->
+    O = [{inet_backend, socket}, binary, {active, false}],
+    {ok, L} = gen_tcp:listen(0, O ++ [{packet, 2}]), {ok, N} = inet:port(L), {ok, C} = gen_tcp:connect("localhost", N, O ++ [inet, {packet, 2}]), {ok, A} = gen_tcp:accept(L),
+    say([gen_tcp:send(C, "one"), gen_tcp:send(C, binary:copy(<<"x">>, 60000)), gen_tcp:recv(A, 0), erlang:phash2(gen_tcp:recv(A, 0)), inet:setopts(A, [{active, once}]), gen_tcp:send(C, "two"),
+        receive {tcp, A, D} -> D after 5000 -> late end, gen_tcp:close(C), gen_tcp:recv(A, 0), inet:getopts(L, [packet, mode, active])]).
+file_over_socket() ->
+    F = name(), ok = file:write_file(F, binary:copy(<<"0123456789">>, 100000)), {ok, H} = file:open(F, [read, raw, binary]), {C, A} = two(inet, here()),
+    Me = self(), spawn_link(fun() -> Me ! [erlang:phash2(socket:recv(A, 1000000)), socket:recv(A, 7), socket:recv(A, 1, 20)] end),
+    say([socket:sendfile(C, H, 0, 0), socket:sendfile(C, H, 5, 7), receive X -> X end, file:close(H), socket:sendfile(C, H, 0, 5), file:delete(F)]).
+%% Whoever asks its port something goes on when the port has answered, and does not wait for a turn of all others each time.
+asks_its_port() ->
+    erlang:system_flag(schedulers_online, 1), erlang:yield(), {ok, S} = gen_udp:open(0), C = counters:new(1, []),
+    [spawn_link(fun() -> counts_turns(C) end) || _ <- lists:seq(1, 10)], timer:sleep(10),
+    Before = counters:get(C, 1), [inet:getopts(S, [active]) || _ <- lists:seq(1, 300)], After = counters:get(C, 1),
+    say([{turns_of_others, After - Before < 100}, {ran_at_all, Before > 0}]).
+counts_turns(C) -> counters:add(C, 1, 1), erlang:yield(), counts_turns(C).
+names_of_hosts() ->
+    say([net:getnameinfo(#{family => inet, addr => loopback, port => 80}, [numerichost]), net:getservbyname("https", tcp), net:getservbyport(443), net:getservbyname([300], tcp), net:getaddrinfo("127.0.0.1", "http"),
+        net:if_name2index("lo0"), net:if_name2index("nosuch"), net:gethostname() =:= inet:gethostname()]).
 
 %% ---- what goes differently by choice. run.py has both answers.
 

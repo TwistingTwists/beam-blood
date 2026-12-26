@@ -1,5 +1,5 @@
 /* Resources: memory of a library that terms lead to. Their types, the processes they watch and the files they wait for. */
-#include "library.h"
+#include "functions.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -310,3 +310,5 @@ void release(struct Resource *r)
     pthread_mutex_unlock(&types_lock);
     if (last) drop_type(t);
 }
+
+int file_behind(ErlNifEnv *env, ERL_NIF_TERM t) { return (int)ask4(env, ASK_FILE, inner(env, t), 0, 0, 0) - 2; }
