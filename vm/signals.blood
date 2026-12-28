@@ -499,22 +499,27 @@ priv fn ask(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Messa
 // ---- ending
 
 /// Tells everybody who has to know that this process is gone.
-priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {
+priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment, down: (mut Core, mut Heap, mut actor.Context<Process, Message, Fragment>, u64) -> ()) {
     if own_name(core, p) != NO_NAME { core.names.remove(p.name) }
     for l in p.links.all {
         if l.version & 1 == 0 { continue }
         let why = p.heap.blobs.another(reason)
         signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }
-    for w in p.watched {
-        let why = p.heap.blobs.another(reason)
-        signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.from, .Down { reference: w.reference, reason: move why })
-    }
     for w in p.watching { if w.target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
+    // Local monitors share one walk. A callback may send to a later watcher or cancel its watch.
+    for w in p.watched {
+        if w.from == HOST {
+            if core.library_watches.remove(w.reference).is_some() { down(mut core, mut p.heap, mut cx, w.reference) }
+        } else {
+            let why = p.heap.blobs.another(reason)
+            signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.from, .Down { reference: w.reference, reason: move why })
+        }
+    }
 }
 /// The same for a port, which can last longer than others know of it.
 priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {
-    farewell(mut core, mut p, mut cx, reason)
+    farewell(mut core, mut p, mut cx, reason) { mut core, mut h, mut cx, reference => core.library_jobs.push(.Down { reference }) }
     p.links.all.clear()
     p.watched.clear()
     p.watching.clear()
@@ -536,6 +541,10 @@ priv fn system_exit(world: World, mut core: Core, p: Process, reason: Term) {
 
 /// Ends a process whose [[Process.doom]] is set: tells everybody who has to know, and leaves nothing behind.
 priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
+    perish_by(world, mut core, mut p, mut cx) { mut core, mut h, mut cx, reference => core.library_jobs.push(.Down { reference }) }
+}
+
+priv fn perish_by(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, down: (mut Core, mut Heap, mut actor.Context<Process, Message, Fragment>, u64) -> ()) -> actor.Execution<Fragment> {
     system_exit(world, mut core, p, p.doom ?? atom(NORMAL))
     let reason = p.heap.export(p.doom ?? atom(NORMAL))
     if !core.hatching.is_empty() { hatch_done(mut core, p.me, false) }
@@ -548,11 +557,16 @@ priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         traced_end(mut core, mut p, own_name(core, p))
         send_traces(mut core, mut p.heap.blobs, mut cx)
     }
-    farewell(mut core, mut p, mut cx, reason)
+    farewell(mut core, mut p, mut cx, reason, down)
     if p.me & PORT != 0 { port_ends(mut core, mut p, mut cx) }
     for h in p.holds { signal(core.atoms.ids, mut p.heap.blobs, mut cx, h.other, if h.mine { .Resume { reference: h.reference } } else { .Down { reference: h.reference, reason: Fragment.of(atom(core.atoms.ids.id(NOPROC))) } }) }
     while cx.receive() is .Some(event) {
         if move event is .Message(m) {
+            // A monitor sent during the final turn may still be in the signal queue.
+            if m is .Monitor { from: HOST, reference } {
+                if core.library_watches.remove(reference).is_some() { down(mut core, mut p.heap, mut cx, reference) }
+                continue
+            }
             if m is .Inherit { table, .. } { drop_table(mut core, mut p.heap.blobs, table) }
             undelivered(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, move m)
         }

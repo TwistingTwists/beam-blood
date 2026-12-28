@@ -311,6 +311,15 @@ Known, and not hidden by the tests above:
 - **An older version that is accepted late becomes the current one.** This takes a version that waits for its `on_load`, a newer one without `on_load` that
   is published in the meantime, and then a yes to the older one. On the BEAM the module's exported functions are `undef` after that. OTP's code server looks for a
   waiting version before it loads another, so this too needs direct calls of internal functions, `erlang:finish_loading/1` and `erlang:finish_after_on_load/2`.
+- **Four comparisons with OTP differ because of OTP itself.** They were made on x86-64 Linux with OTP 28.5 and 29.1.2. The tests still report every one of them.
+  - A caller can appear twice in the stack trace of a `badarity` error on OTP. In 18 calls of library functions on each release this VM shows it once.
+    So do OTP's interpreter and an OTP whose JIT has [this corrected](https://github.com/erlang/otp/issues/12509), with the library modules of both releases.
+  - With an empty RC4 key OTP gives different answers from run to run, and even in one run for an equal copy of the key. This VM gave the same answer
+    each time we tried it.
+  - The test of the profilers can take longer than its 60 seconds on OTP 29.1.2, as it did there with two CPUs, while this VM finished. When both finished,
+    all 611 bytes were equal.
+  - A map with 33 or 34 atoms as keys can have another order after another start of OTP. This VM differed from OTP for atoms that existed before the test
+    started, and only in the order of `maps:keys/1`, `maps:iterator/1`, `maps:to_list/1` and `maps:fold/3`. Ordered iterators and `phash2` were equal.
 - **A native library or a driver can crash this VM**, as it can crash the BEAM. Nothing here protects from that.
 - **What a driver can tell apart**: long data may reach `outputv` in fewer or more pieces, if it had been cut out of longer binaries. The numbers of ports
   are larger, for they share them with processes. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.

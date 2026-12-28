@@ -50,7 +50,8 @@ accepted() {
     if [ "$status" = 0 ] || [ -x program ]; then
       differ "expected $symbol to be missing, but the build succeeded"
     elif ! grep -q "\"_*$symbol\", referenced from" built &&
-         ! grep -Fxq "ld.lld: error: undefined symbol: $symbol" built; then
+         ! grep -Fxq "ld.lld: error: undefined symbol: $symbol" built &&
+         ! grep -q ": undefined reference to \`$symbol'$" built; then
       differ "expected $symbol to be missing, got: $(head -3 built)"
     fi
   elif [ -x program ]; then run

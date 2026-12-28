@@ -33,6 +33,7 @@ impl actor.Engine<Process, Message, Fragment> for Vm {
     fn execute(mut me: Self, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
         if !begin_turn(mut me, mut process, mut cx) { return rest(mut me, mut process, mut cx) }
         let outcome = run(me.world, mut me.core, mut process, mut cx) { _, mut core, mut p, mut cx, entry => .Raised }
+        if outcome is .Completed { outcome = perish(me.world, mut me.core, mut process, mut cx) }
         end_turn(mut me, mut process, mut cx, move outcome)
     }
 
@@ -2029,7 +2030,8 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     p.doom = .Some(atom(NORMAL))
                     pc = PERISH
                 }
-                .Perish => return perish(world, mut core, mut p, mut cx)
+                // The caller supplies the native monitor callbacks, if it has a Gate.
+                .Perish => return .Completed
                 .Hibernate => {
                     p.stack.clear()
                     p.cp = FINISH

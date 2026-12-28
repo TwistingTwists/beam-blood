@@ -497,7 +497,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         }
         // To a process, from which nobody hears if it is gone.
         26 => {
-            let there = cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
+            let there = a.word != core.retiring && cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
             if there {
                 let message = h.export(b)
                 signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Term(move message))
@@ -523,7 +523,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                 if c.word == 1 { h.rewind(EMPTY) }
             }
         }
-        27 => core.talk[SAID] = if cx.is_alive(pid_of(a.word)) { 1 } else { 0 }
+        27 => core.talk[SAID] = if a.word != core.retiring && cx.is_alive(pid_of(a.word)) { 1 } else { 0 }
         28 => {
             let found = core.names.lookup(a.word.to_u32()) ?? 0
             core.talk[SAID] = if found != 0 && (found & PORT != 0) == (b.word == 1) { found } else { 0 }
@@ -541,7 +541,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         33 => resource_term(mut core, mut h, a.word, b.word)
         34 => {
             core.talk[SAID] = 0
-            if a.word & PORT == 0 && cx.is_alive(pid_of(a.word)) {
+            if a.word != core.retiring && a.word & PORT == 0 && cx.is_alive(pid_of(a.word)) {
                 core.unique += 1
                 core.talk[SAID] = core.unique
                 core.library_watches.insert(core.unique, a.word)
@@ -751,10 +751,28 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             }
         }
     }
+    if outcome is .Completed {
+        vm.core.retiring = p.me
+        outcome = perish_with_libraries(vm.world, mut vm.core, mut p, mut cx)
+    }
     outcome = end_turn(mut vm, mut p, mut cx, move outcome)
     // Whoever has purged a module sees that its library is gone.
     if vm.core.has_library_jobs() { vm.work_off(mut cx) }
+    vm.core.retiring = 0
     move outcome
+}
+
+priv fn perish_with_libraries(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
+    perish_by(world, mut core, mut p, mut cx) { mut core, mut heap, mut cx, reference =>
+        // Finish this watch before the next one, while the process still holds its resources.
+        while core.gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+        let h = Heap.new()
+        lend(mut h, mut heap)
+        begin_job(mut core, DO_DOWN, 0, reference, 0, 0)
+        let _ = converse(world, mut core, mut h, mut cx)
+        h.rewind(EMPTY)
+        lend(mut h, mut heap)
+    }
 }
 
 /// The version of the interface that a release of OTP has: 2.17 in OTP 28 and 2.18 in OTP 29.

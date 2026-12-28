@@ -1,0 +1,25 @@
+namespace vm
+
+/// I10, I11. Even without a Gate the VM must claim the resource monitor in
+/// the final turn. A notification in the host mailbox would wait a whole slice.
+priv fn final_watch(queued: bool) {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    p.doom = .Some(atom(NORMAL))
+    if !queued { p.watched.push(Watcher { from: HOST, reference: 7 }) }
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    rt.engine.core.library_watches.insert(7, pid.raw())
+    if queued {
+        assert rt.send(pid, .Monitor { from: HOST, reference: 7 }) is .Ok(_)
+    }
+    // A cancelled watch can still have a monitor signal in flight.
+    assert rt.send(pid, .Monitor { from: HOST, reference: 8 }) is .Ok(_)
+    assert rt.run(100) is .Idle
+    assert !rt.is_alive(pid) && rt.engine.core.library_watches.is_empty()
+    assert rt.engine.core.library_jobs.try_pop() is .Some(.Down { reference: 7 })
+    assert rt.engine.core.library_jobs.is_empty() && rt.receive().is_none()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I11 an installed native watch is claimed on exit" { final_watch(false) }
+test "I11 a native watch queued in the last turn is claimed on exit" { final_watch(true) }
