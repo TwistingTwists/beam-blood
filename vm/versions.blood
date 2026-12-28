@@ -17,9 +17,13 @@ priv struct Prepared {
     unit: u32,
     /// Its exports, and where they will lead.
     targets: Vec<(u32, u32)>,
+    /// The shared fun rows with this placement's addresses.
+    lambdas: Vec<Lambda>,
     /// The function that has to run first, by its number in [[World.functions]].
     on_load: Option<u64>,
 }
+
+priv enum PurgeStep { Prepare, Finish { unit: u32, complete: bool } }
 
 /// What a process has asked for. Whoever asks has checked that it can be done.
 priv enum CodeChange {
@@ -27,12 +31,12 @@ priv enum CodeChange {
     Prepare { module: u32, bytes: Vec<u8> },
     /// Make these reachable. One with a function that has to run first only gets ready for that.
     Finish { numbers: Vec<u64> },
-    /// The function has run. If it went well the module becomes reachable.
-    Settle { module: u32, well: bool },
+    /// Finish the exact placement selected before the yield.
+    Settle { number: u64, well: bool },
     /// The current version becomes the old one.
     Delete { module: u32 },
-    /// Nothing runs the old version any more.
-    Purge { module: u32 },
+    /// Close the old version to new fun calls, or let the callers retry.
+    Purge { module: u32, step: PurgeStep },
     /// Some functions have marks now, or have none any more: their numbers in [[Tracing.points]]. The answer is known already.
     Trace { points: Vec<u32>, answer: u64 },
     /// Nobody traces anything in this session any more.
@@ -64,7 +68,9 @@ priv fn change_code(mut core: Core, mut p: Process, move what: CodeChange) -> Op
 }
 
 /// Makes the changes that a process has asked for in the turn that just ended, and leaves it the answers.
-priv fn change_world(mut vm: Vm, mut p: Process) {
+/// Returns the processes whose calls can be tried again.
+priv fn change_world(mut vm: Vm, mut p: Process) -> Map<u64, bool> {
+    let wake: Map<u64, bool> = Map.new()
     let all = std.mem.replace(mut vm.core.changes, [])
     for c in move all {
         let t = match move c {
@@ -75,7 +81,7 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
                     new.number = vm.core.unique
                     vm.core.prepared.push(move new)
                     std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
-                    let r = p.heap.resource(vm.core.unique, PREPARED, [])
+                    let r = p.heap.numbered(vm.core.unique, PREPARED, vm.core.unique)
                     std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
                     r
                 }
@@ -90,21 +96,20 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
                     let .Some(new) = take_prepared(mut vm.core.prepared, n) else { continue }
                     if new.on_load is .Some(_) {
                         waits.push(atom(new.module))
+                        // OTP makes locals callable at finish_loading, before call_on_load_function.
+                        // A second finish also returns {on_load,[M]} and consumes its reference.
                         vm.core.settling.retain() { s => s.module != new.module }
+                        bind_lambdas(mut vm.world, new)
                         vm.core.settling.push(move new)
-                    } else { make_reachable(mut vm, new.module, new.unit, new.targets) }
+                    } else { finish_load(mut vm, new, true) }
                 }
                 if waits.is_empty() { atom(vm.core.atoms.ids.id(OK)) } else {
                     let list = p.heap.list(waits, NIL)
                     p.heap.tuple([atom(vm.core.atoms.intern("on_load")), list])
                 }
             }
-            .Settle { module, well } => {
-                for i in 0..vm.core.settling.len() {
-                    if !well || vm.core.settling[i].module != module { continue }
-                    if vm.core.settling.try_remove(i) is .Some(s) { make_reachable(mut vm, s.module, s.unit, s.targets) }
-                    break
-                }
+            .Settle { number, well } => {
+                if take_prepared(mut vm.core.settling, number) is .Some(s) { finish_load(mut vm, s, well) }
                 truth(true)
             }
             .Trace { points, answer } => {
@@ -123,16 +128,14 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
                 }
                 truth(true)
             }
-            .Purge { module } => {
-                if vm.world.old.remove(module) is .Some(unit) {
-                    drop_library(mut vm.core, unit)
-                    leave_unit(mut vm, unit)
-                }
-                truth(true)
+            .Purge { module, step } => {
+                if step is .Finish { .. } { wake = std.mem.replace(mut vm.core.purge_waiters, Map.new()) }
+                purge_step(mut vm, module, step)
             }
         }
         p.keep(0, t)
     }
+    move wake
 }
 
 priv fn take_prepared(mut all: Vec<Prepared>, number: u64) -> Option<Prepared> {
@@ -148,8 +151,38 @@ priv fn unreach(mut world: World, unit: u32) {
     }
 }
 
-/// Set in the arity of a [[Lambda]] whose code is gone, so that no call fits it.
+/// Set in the arity of a [[Lambda]] that no longer accepts calls.
 priv const GONE: u32 = 0x1_0000
+/// Like GONE this sends the plain arity comparison in fast to enter_fun.
+priv const HELD: u32 = 0x2_0000
+priv const CALL_MARKS: u32 = GONE | HELD
+
+/// A pending initializer or a published module can supply addresses.
+priv fn bind_lambdas(mut world: World, load: Prepared) {
+    let first = world.modules[load.unit.to_u64()].lambdas.to_u64()
+    for i in 0..load.lambdas.len() { world.lambdas[first + i] = load.lambdas[i] }
+}
+
+/// The caller has already removed this initializer. Keep the shared rows callable
+/// for a peer until the last decision, even if this load failed. A mere preparation
+/// cannot take over. With no peer, refusal disables even an identical current copy.
+priv fn finish_load(mut vm: Vm, load: Prepared, well: bool) {
+    if well { make_reachable(mut vm, load.module, load.unit, load.targets) }
+    if load.lambdas.is_empty() { return }
+    let flock = load.lambdas[0].flock
+    for h in vm.core.hatching {
+        if h.process != 0 && h.done.is_none() && !h.load.lambdas.is_empty() && h.load.lambdas[0].flock == flock {
+            return bind_lambdas(mut vm.world, h.load)
+        }
+    }
+    for s in vm.core.settling {
+        if !s.lambdas.is_empty() && s.lambdas[0].flock == flock { return bind_lambdas(mut vm.world, s) }
+    }
+    if well { return bind_lambdas(mut vm.world, load) }
+    // A process may still return into the refused code. Keep the room.
+    let m = vm.world.modules[load.unit.to_u64()]
+    for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { vm.world.lambdas[i].arity |= GONE }
+}
 
 /// This version is gone. Its places and its number are for others now.
 priv fn leave_unit(mut vm: Vm, unit: u32) {
@@ -237,8 +270,8 @@ priv fn act_settle(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if p.forget(0) is .Some(t) { return .Some(t) }
     let well = as_truth(a.b)?
     let module = a.a.as_atom()?
-    let _ = settling_at(core, module)?
-    change_code(mut core, mut p, .Settle { module, well })
+    let number = core.settling[settling_at(core, module)?].number
+    change_code(mut core, mut p, .Settle { number, well })
 }
 priv fn act_delete_module(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if p.forget(0) is .Some(t) { return .Some(t) }
@@ -254,29 +287,68 @@ priv fn act_delete_module(world: World, mut core: Core, mut p: Process, mut cx: 
 }
 priv fn native_check_old(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(world.old.contains(a.a.as_atom()?))) }
 
-/// Only `erts_code_purger` calls this: first to prepare, and then to complete or to abort.
-priv fn act_purge(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if p.forget(0) is .Some(t) { return .Some(t) }
-    let module = a.a.as_atom()?
-    match core.atoms.name(a.b.as_atom()?) {
-        "prepare" => .Some(truth(world.old.contains(module)))
-        // What was loaded only to run its first function, which has failed, is nowhere to be found once that has returned.
-        "prepare_on_load" => {
-            let there = settling_at(core, module)
-            core.settling.retain() { s => s.module != module }
-            .Some(truth(there.is_some() && false))
-        }
-        "abort" => .Some(truth(false))
-        "complete" => {
-            if !world.old.contains(module) { return .Some(truth(false)) }
-            change_code(mut core, mut p, .Purge { module })
-        }
-        _ => .None
+/// A pending on_load can make another unit old while the purger asks the processes.
+priv fn purge_unit(world: World, core: Core, module: u32) -> Option<u32> {
+    if core.purging is .Some((m, unit)) && m == module { return .Some(unit) }
+    world.old.lookup(module)
+}
+
+/// Identical code shares rows. A later binding belongs to the new owner.
+priv fn hold_funs(mut world: World, unit: u32, hold: bool) {
+    let m = world.modules[unit.to_u64()]
+    for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() {
+        if world.lambdas[i].unit != unit { continue }
+        if hold { world.lambdas[i].arity |= HELD } else { world.lambdas[i].arity &= ~HELD }
     }
 }
+
+/// Finish only the unit selected by prepare, even if another unit is old by now.
+priv fn purge_step(mut vm: Vm, module: u32, step: PurgeStep) -> Term {
+    match step {
+        .Prepare => {
+            let .Some(unit) = vm.world.old.lookup(module) else { return truth(false) }
+            hold_funs(mut vm.world, unit, true)
+            vm.core.purging = .Some((module, unit))
+            truth(true)
+        }
+        .Finish { unit, complete } => {
+            vm.core.purging = .None
+            hold_funs(mut vm.world, unit, false)
+            if !complete { return truth(false) }
+            if vm.world.old.lookup(module) == .Some(unit) { let _ = vm.world.old.remove(module) }
+            drop_library(mut vm.core, unit)
+            leave_unit(mut vm, unit)
+            truth(true)
+        }
+    }
+}
+
+/// Only `erts_code_purger` calls this: first to prepare, and then to complete or to abort.
+priv fn act_purge(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let purger = export_key(core.atoms.intern("erts_code_purger"), core.atoms.intern("start"), 0)
+    if p.setting(BOOT_HELPER, 0) != purger { return core.fail(atom(core.atoms.intern("notsup"))) }
+    if p.forget(0) is .Some(t) { return .Some(t) }
+    let module = a.a.as_atom()?
+    let action = core.atoms.name(a.b.as_atom()?)
+    let step: PurgeStep = match action {
+        "prepare" | "prepare_on_load" => {
+            if core.purging.is_some() { return .None }
+            // finish_after_on_load already consumed the numbered placement.
+            if action == "prepare_on_load" { return .Some(truth(false)) }
+            .Prepare
+        }
+        "abort" | "complete" => {
+            let (m, unit) = core.purging?
+            if m != module { return .None }
+            .Finish { unit, complete: action == "complete" }
+        }
+        _ => return .None
+    }
+    change_code(mut core, mut p, .Purge { module, step })
+}
 /// Whether the calling process runs the old version of a module.
-priv fn native_check_own(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(runs_old(world, p, a.a.as_atom()?))) }
-priv fn runs_old(world: World, p: Process, module: u32) -> bool { if world.old.lookup(module) is .Some(unit) { runs_unit(world, p, unit) } else { false } }
+priv fn native_check_own(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(runs_old(world, core, p, a.a.as_atom()?))) }
+priv fn runs_old(world: World, core: Core, p: Process, module: u32) -> bool { if purge_unit(world, core, module) is .Some(unit) { runs_unit(world, p, unit) } else { false } }
 
 /// The modules that were there before the first process.
 priv fn native_pre_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {

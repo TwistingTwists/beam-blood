@@ -151,7 +151,7 @@ priv fn add_watch(mut p: Process, reference: u64, target: u64, name: u32, how: W
 
 priv fn act_spawn(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth.new()) }
 priv fn act_spawn_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { link: true, ..Birth.new() }) }
-/// A process that belongs to the runtime system. Only what asks for that sees a difference.
+/// A process that belongs to the runtime system. Its end ends the system.
 priv fn act_spawn_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { settings: [Setting { name: core.atoms.ids.id(SYSTEM), value: 1 }].to_vec(), ..Birth.new() }) }
 priv fn act_spawn_opt(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let how = Birth.new()
@@ -723,7 +723,7 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
             p.limit = 0
             truth(true)
         }
-        .RunsOld(module) => truth(runs_old(world, p, module))
+        .RunsOld(module) => truth(runs_old(world, core, p, module))
     }
 }
 

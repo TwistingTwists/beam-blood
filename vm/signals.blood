@@ -520,8 +520,23 @@ priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Proces
     p.watching.clear()
 }
 
+/// The host watches [[Vm.first]] itself. The end of any other system process ends the system.
+priv fn system_exit(world: World, mut core: Core, p: Process, reason: Term) {
+    if core.halted.is_some() || p.setting(core.atoms.ids.id(SYSTEM), 0) != 1 { return }
+    if p.report && (p.me == FIRST_PROCESS || p.me == 0) { return }
+    let text = std.bytes.of_str("System process ")
+    // A host can end an actor before its first turn, when it learns its pid.
+    if p.me == 0 { text.push_bytes(b"<unknown>") } else { text.push_bytes(pid_text(p.me)) }
+    text.push_bytes(b" terminated: ")
+    text.push_bytes(show(world, core, p.heap, reason, false))
+    text.push(10)
+    core.slogan = .Some(move text)
+    core.halted = .Some(1)
+}
+
 /// Ends a process whose [[Process.doom]] is set: tells everybody who has to know, and leaves nothing behind.
 priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
+    system_exit(world, mut core, p, p.doom ?? atom(NORMAL))
     let reason = p.heap.export(p.doom ?? atom(NORMAL))
     if !core.hatching.is_empty() { hatch_done(mut core, p.me, false) }
     if !core.files.is_empty() { abandon_files(mut core, p.me, cx.self_pid()) }

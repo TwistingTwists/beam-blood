@@ -144,7 +144,11 @@ pub fn Vm.available(vm: Vm, number: u64, files: Vec<(str, str)>) -> Message {
     let all: Vec<Term> = []
     let named: Map<str, bool> = Map.new()
     let add = files.clone()
-    for m in vm.world.modules { add.push((vm.core.atoms.name(m.name).to_owned(), m.path.clone())) }
+    for m in vm.world.modules {
+        // leave_unit clears the code address. A real module can be named undefined.
+        if m.code == 0 { continue }
+        add.push((vm.core.atoms.name(m.name).to_owned(), m.path.clone()))
+    }
     for f in add {
         if named.contains(f.0) { continue }
         let _ = named.insert(f.0.clone(), true)

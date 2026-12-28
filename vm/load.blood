@@ -68,13 +68,14 @@ pub fn Vm.load(mut vm: Vm, file: [u8], path: str) -> u32 fails { LoadError } { v
 /// As [[Vm.load]], but only if the module has this name.
 pub fn Vm.load_as(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> u32 fails { LoadError } {
     let m = vm.prepare(file, path, name)?
+    let module = m.module
     if m.on_load is .Some(first) {
         let f = vm.world.functions[first]
         vm.core.hatching.push(Hatching {
-            module: m.module, unit: m.unit, entry: f.from + 1, name: export_key(f.module, f.function, f.arity), targets: m.targets, process: 0, done: .None, waiting: [],
+            load: move m, entry: f.from + 1, name: export_key(f.module, f.function, f.arity), process: 0, done: .None, waiting: [],
         })
-    } else { make_reachable(mut vm, m.module, m.unit, m.targets) }
-    m.module
+    } else { finish_load(mut vm, m, true) }
+    module
 }
 
 /// Loads a module that nobody can call yet.
@@ -212,8 +213,9 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         let by = shelf.word - there.word << 4
         for i in l.led { l.out.constants[i.to_u64()] -= by }
     }
-    if known is .Some(k) { for i in 0..funs { vm.world.lambdas[l.lambdas.to_u64() + i] = lambdas[i] } } else if funs > 0 {
-        vm.world.lambdas.append_copy(lambdas)
+    // Reserve stable identities. A prepared reference may never be finished.
+    if known.is_none() && funs > 0 {
+        for f in lambdas { vm.world.lambdas.push(Lambda { arity: f.arity | GONE, ..f }) }
         note_flock(mut vm.world, Flock { module: l.module, digest: digest.clone(), first: l.lambdas, n: funs.to_u32() })
     }
     let room = settle_pages(mut vm.world, l.base, std.mem.replace(mut l.out, Pages.new()), l.unit)
@@ -230,7 +232,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     // Without a gate the interpreter cannot suspend to bind hosted stubs.
     // Bind this module's own declarations while the loader still owns World.
     if !vm.world.has_gate && m.atoms.names[0] == "prim_tty" { load_terminal(mut vm, l.unit) }
-    Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, on_load: l.on_load }
+    Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, lambdas: move lambdas, on_load: l.on_load }
 }
 
 /// After [[place_labels]], or for another room. 0 is no place.

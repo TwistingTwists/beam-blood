@@ -1,0 +1,1561 @@
+/// Use embed.py with the same reload_candidate.beam as the public cases.
+/// I13. Fix the order explicitly. Use the real loader, rooms, BIF dispatch and
+/// saved replies, with change_world standing in for the turn boundary.
+namespace vm
+
+priv fn reload_prepare(mut vm: Vm, mut p: Process, module: u32) -> Term {
+    let bytes = reload_bytes()
+    if vm.core.atoms.name(module) == "reload_candidatf" {
+        // Same-length second module for interleaved purger requests.
+        assert std.slice.eq(bytes[26..42], b"reload_candidate")
+        bytes[41] = 102
+    }
+    reload_prepare_bytes(mut vm, mut p, module, move bytes)
+}
+
+priv fn reload_prepare_bytes(mut vm: Vm, mut p: Process, module: u32, move bytes: Vec<u8>) -> Term {
+    vm.core.changes.push(.Prepare { module, bytes: move bytes })
+    change_world(mut vm, mut p)
+    let .Some(t) = p.forget(0) else { assert false; return NIL }
+    assert p.heap.as_reference(t).is_some()
+    t
+}
+
+/// Gives `p` what [[Vm.helpers]] gives one of its processes. The first of those is the code purger.
+priv fn reload_as_helper(mut vm: Vm, mut p: Process, first: actor.Pid, which: u64) {
+    let all = vm.helpers(first)
+    for s in all[which].settings { p.set(s.name, s.value) }
+    while all.try_remove(0) is .Some(h) { process_end(mut vm.core, move h) }
+}
+
+/// A purge request that is refused at once, and asks for no change.
+priv fn reload_purge_raises(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, module: str, op: str, reason: str) {
+    let e = vm.world.named(vm.core.atoms.intern("erts_internal"), vm.core.atoms.intern("purge_module"), 2)
+    vm.core.x[0] = atom(vm.core.atoms.intern(module)).word
+    vm.core.x[1] = atom(vm.core.atoms.intern(op)).word
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let result = enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    assert result is .To(RAISE)
+    assert vm.core.failure.reason.is(vm.core.atoms.intern(reason))
+    assert !p.keeps(0) && vm.core.changes.is_empty()
+    vm.core.failure = NO_FAILURE
+}
+
+priv fn reload_call(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, name: str, a: Term, b: Term) -> Went {
+    if name == "purge_module" { reload_as_helper(mut vm, mut p, cx.self_pid(), 0) }
+    let m = vm.core.atoms.intern(if name == "purge_module" { "erts_internal" } else { "erlang" })
+    let f = vm.core.atoms.intern(name)
+    let e = vm.world.named(m, f, if is_absent(b) { 1 } else { 2 })
+    vm.core.x[0] = a.word
+    vm.core.x[1] = b.word
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let result = enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    // Prepare and abort may now cross a turn boundary. Existing completion
+    // tests drive their own boundary and inspect the saved answer.
+    if result is .Pause && name == "purge_module" && !b.is(vm.core.atoms.intern("complete")) {
+        assert !vm.core.changes.is_empty()
+        let _ = change_world(mut vm, mut p)
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        result = enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH)
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    }
+    move result
+}
+
+priv fn reload_finish(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, ref_term: Term) {
+    // Outside a turn the VM holds the resource table. Lend it to the heap for lookup.
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let index = prepared_at(vm.core, p.heap, ref_term)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let .Some(i) = index else { assert false; return }
+    let module = vm.core.prepared[i].module
+    let list = p.heap.list([ref_term], NIL)
+    assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Pause
+    change_world(mut vm, mut p)
+    assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Done
+    let t = Term { word: vm.core.x[0] }
+    assert p.heap.is_tuple(t) && p.heap.field(t, 0).is(vm.core.atoms.intern("on_load"))
+    let expected = p.heap.list([atom(module)], NIL)
+    assert p.heap.size(t) == 2 && p.heap.equal(p.heap.field(t, 1), expected, true)
+    assert !p.keeps(0) && vm.core.changes.is_empty()
+}
+
+priv fn reload_answer(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, name: str, module: u32, op: Term, answer: bool) {
+    assert reload_call(mut vm, mut p, mut cx, name, atom(module), op) is .Done
+    assert vm.core.x[0] == truth(answer).word && !p.keeps(0) && vm.core.changes.is_empty()
+}
+
+priv fn reload_owner(vm: Vm, unit: u32, code: u32) {
+    let l = vm.world.lambdas[0]
+    assert l.unit == unit && l.code == code && l.arity == 1 && l.free == 1
+    assert vm.world.module_room(code) is .Some(r) && r.unit == unit
+}
+
+test "I13 identical references finish in either order, across the purger's yield" {
+    for reverse in [false, true] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        rt.outside() { mut vm, mut cx =>
+            let m = vm.core.atoms.intern("reload_candidate")
+            let prepare = atom(vm.core.atoms.intern("prepare_on_load"))
+            let p = process_new(vm.world, mut vm.core, FINISH)
+            let q = process_new(vm.world, mut vm.core, FINISH)
+            let one = reload_prepare(mut vm, mut q, m)
+            let two = reload_prepare(mut vm, mut q, m)
+            assert vm.world.lambdas.len() == 1 && vm.world.lambdas[0].arity == (1 | GONE)
+            let loser: u64 = if reverse { 1 } else { 0 }
+            let winner: u64 = 1 - loser
+            let first = vm.core.prepared[loser].lambdas[0]
+            let second = vm.core.prepared[winner].lambdas[0]
+            let stale = vm.core.prepared[loser].number
+            let retired = vm.core.prepared[winner].number
+            assert first.unit != second.unit && first.code != second.code
+            reload_finish(mut vm, mut q, mut cx, if reverse { two } else { one })
+            reload_owner(vm, first.unit, first.code)
+            let f = q.heap.begin(KIND_FUN, 2)
+            q.heap.push(count(0))
+            q.heap.push(count(303))
+            assert enter_fun(vm.world, mut vm.core, mut q, mut cx, f, 1, FINISH) is .To(pc) && pc == first.code
+            assert vm.core.x[1] == count(303).word
+            let encoded = std.bytes.Bytes.new()
+            assert encode(vm.world, vm.core, q.heap, f, 2, false, mut encoded, mut []).is_some()
+            p.cp = first.code
+            assert reload_call(mut vm, mut p, mut cx, "finish_after_on_load", atom(m), truth(false)) is .Pause
+            change_world(mut vm, mut p)
+            assert p.keeps(0) && first_function(vm.world, vm.core, atom(m)).is_none()
+            assert runs_unit(vm.world, p, first.unit) && vm.world.free_units.is_empty()
+            assert vm.world.lambdas[0].arity == (1 | GONE)
+            let at: u64 = 0
+            let copy = decode(vm.world, mut vm.core, mut q.heap, encoded.view_of(), mut at, Reading { safe: true })
+            assert copy is .Some(g) && q.heap.equal(f, g, true) && at == encoded.len()
+            // NEW_FUN_EXT without a version byte. Change only arity or NumFree.
+            for offset in [5u64, 29u64] {
+                let bad = encoded.view_of().to_vec()
+                assert bad[0] == 112 && bad[offset] == 1
+                bad[offset] = 0
+                at = 0
+                assert decode(vm.world, mut vm.core, mut q.heap, bad, mut at, Reading { safe: true }).is_none()
+            }
+            let _ = reload_prepare(mut vm, mut q, m)
+            assert vm.world.lambdas[0].arity == (1 | GONE)
+            reload_finish(mut vm, mut q, mut cx, if reverse { one } else { two })
+            reload_owner(vm, second.unit, second.code)
+            reload_answer(mut vm, mut p, mut cx, "finish_after_on_load", m, truth(false), true)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, false)
+            for well in [false, true] {
+                vm.core.changes.push(.Settle { number: stale, well })
+                change_world(mut vm, mut p)
+                assert p.forget(0) == .Some(truth(true)) && !vm.world.module_index.contains(m)
+            }
+            assert first_function(vm.world, vm.core, atom(m)) is .Some(pc) && vm.world.module_room(pc) is .Some(r) && r.unit == second.unit
+            assert enter_fun(vm.world, mut vm.core, mut q, mut cx, f, 1, FINISH) is .To(pc) && pc == second.code
+            assert reload_call(mut vm, mut q, mut cx, "finish_after_on_load", atom(m), truth(true)) is .Pause
+            change_world(mut vm, mut q)
+            reload_answer(mut vm, mut q, mut cx, "finish_after_on_load", m, truth(true), true)
+            assert vm.world.module_index.lookup(m) == .Some(second.unit)
+            reload_owner(vm, second.unit, second.code)
+            // Only a numbered finish can discard this new load.
+            let next = reload_prepare(mut vm, mut q, m)
+            reload_owner(vm, second.unit, second.code)
+            reload_finish(mut vm, mut q, mut cx, next)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, false)
+            assert reload_call(mut vm, mut p, mut cx, "finish_after_on_load", atom(m), truth(false)) is .Pause
+            change_world(mut vm, mut p)
+            assert vm.world.lambdas[0].arity == (1 | GONE)
+            assert enter_fun(vm.world, mut vm.core, mut q, mut cx, f, 1, FINISH) is .To(RAISE)
+            assert q.heap.field(vm.core.failure.reason, 0).is(vm.core.atoms.ids.id(BADFUN))
+            assert enter_fun(vm.world, mut vm.core, mut q, mut cx, f, 0, FINISH) is .To(RAISE)
+            assert q.heap.field(vm.core.failure.reason, 0).is(BADARITY)
+            vm.core.failure = NO_FAILURE
+            // Revive and purge the old owner. A stale change after slot reuse cannot unbind it.
+            let back = reload_prepare(mut vm, mut q, m)
+            let target = vm.core.prepared[vm.core.prepared.len() - 1].lambdas[0]
+            reload_finish(mut vm, mut q, mut cx, back)
+            reload_answer(mut vm, mut p, mut cx, "finish_after_on_load", m, truth(false), true)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, false)
+            reload_owner(vm, target.unit, target.code)
+            assert first_function(vm.world, vm.core, atom(m)).is_some()
+            assert reload_call(mut vm, mut q, mut cx, "finish_after_on_load", atom(m), truth(true)) is .Pause
+            change_world(mut vm, mut q)
+            reload_answer(mut vm, mut q, mut cx, "finish_after_on_load", m, truth(true), true)
+            assert vm.world.old.lookup(m) == .Some(second.unit)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, false)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, false)
+            let normal = atom(vm.core.atoms.intern("prepare"))
+            let complete = atom(vm.core.atoms.intern("complete"))
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, normal, true)
+            assert reload_call(mut vm, mut p, mut cx, "purge_module", atom(m), complete) is .Pause
+            change_world(mut vm, mut p)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, complete, true)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, normal, false)
+            reload_owner(vm, target.unit, target.code)
+            let reuse = reload_prepare(mut vm, mut q, m)
+            assert vm.core.prepared[vm.core.prepared.len() - 1].unit == second.unit
+            reload_finish(mut vm, mut q, mut cx, reuse)
+            vm.core.changes.push(.Settle { number: retired, well: false })
+            change_world(mut vm, mut p)
+            assert p.forget(0) == .Some(truth(true))
+            assert vm.core.settling[0].unit == second.unit && vm.world.lambdas[0].unit == second.unit
+            assert vm.world.lambdas[0].arity == 1 && runs_unit(vm.world, p, first.unit)
+        }
+    }
+}
+
+test "I7 direct host refusal and crash wake both kinds of waiter in order" {
+    for decision in ["no", "crash"] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        let .Ok(module) = try rt.engine.load(reload_bytes(), "") else { assert false; return }
+        let host = rt.host()
+        assert rt.engine.answer_load(host, .None, .Ok(module)).is_none()
+        assert rt.engine.answer_load(host, .Some(37), .Ok(module)).is_none()
+        let .Some(start) = rt.engine.hatch() else { assert false; return }
+        let (i, p) = move start
+        p.dictionary.push(atom(rt.engine.core.atoms.intern("reload_decision")))
+        p.dictionary.push(atom(rt.engine.core.atoms.intern(decision)))
+        let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+        rt.engine.hatched_by(i, pid)
+        assert rt.run(10000) is .Idle
+        assert !rt.is_alive(pid) && rt.engine.core.hatching.is_empty()
+        assert !rt.engine.has(module) && rt.engine.world.missing.contains(module)
+        assert rt.engine.world.lambdas[0].arity == (1 | GONE) && rt.engine.world.free_units.is_empty()
+        assert rt.receive() is .Some(.Message(.Wake))
+        let .Some(.Message(.Answer { number, answer })) = rt.receive() else { assert false; return }
+        let h = Heap.new()
+        let t = h.import_copy(answer)
+        assert number == 37 && h.is_tuple(t) && h.field(t, 0).is(ERROR)
+        assert h.field(t, 1).is(rt.engine.core.atoms.intern("on_load_failure"))
+        assert rt.receive().is_none()
+    }
+}
+
+/// Keep the atom table and the compiled {VERSION,303,probe} match in sync.
+priv fn reload_version(tag: u8) -> Vec<u8> {
+    let bytes = reload_bytes()
+    assert bytes[208] == 16 && bytes[209] == 98
+    assert std.slice.eq(bytes[1156..1160], b"LitT")
+    assert std.slice.eq(bytes[1179..1182], [119u8, 1u8, 98u8])
+    bytes[209] = tag
+    bytes[1181] = tag
+    move bytes
+}
+
+/// Run a real initializer to its receive and keep both escaped closures.
+priv fn reload_begin(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, n: u64) -> Option<(actor.Pid, Lambda, Fragment)> {
+    reload_begin_bytes(mut rt, n, reload_bytes())
+}
+
+priv fn reload_begin_bytes(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, n: u64, move bytes: Vec<u8>) -> Option<(actor.Pid, Lambda, Fragment)> {
+    let controller = rt.engine.core.atoms.intern("reload_controller")
+    let _ = rt.engine.core.names.insert(controller, rt.host().raw())
+    let _ = (try rt.engine.load(bytes, "")).ok()?
+    let .Some(start) = rt.engine.hatch() else { return .None }
+    let (i, p) = move start
+    p.dictionary.push(atom(rt.engine.core.atoms.intern("reload_decision")))
+    p.dictionary.push(count(n))
+    let .Ok(pid) = rt.spawn(move p) else { return .None }
+    rt.engine.hatched_by(i, pid)
+    assert rt.run(10000) is .Idle && rt.is_alive(pid)
+    let .Some(.Message(.Term(body))) = rt.receive() else { return .None }
+    let h = Heap.new()
+    let t = h.import_copy(body)
+    assert h.is_tuple(t) && h.field(t, 0).is(rt.engine.core.atoms.intern("ready"))
+    assert h.as_address(h.field(t, 1)) == .Some(pid.raw())
+    assert h.field(h.field(t, 2), 1) == count(303) && h.field(h.field(t, 3), 1) == count(n)
+    .Some((pid, rt.engine.core.hatching[i].load.lambdas[0], move body))
+}
+
+priv fn reload_check(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid) {
+    let h = Heap.new()
+    let check = atom(rt.engine.core.atoms.intern("check"))
+    assert rt.post(pid, .Term(h.export_flat(check)))
+    assert rt.run(10000) is .Idle && rt.is_alive(pid)
+    let .Some(.Message(.Small { root, .. })) = rt.receive() else { assert false; return }
+    assert root == atom(rt.engine.core.atoms.intern("checked")).word
+}
+
+priv fn reload_decide(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid, well: bool) {
+    let h = Heap.new()
+    let t = h.tuple([atom(rt.engine.core.atoms.intern("decide")), atom(rt.engine.core.atoms.intern(if well { "ok" } else { "no" }))])
+    assert rt.post(pid, .Term(h.export_flat(t)))
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+}
+
+priv fn reload_purge(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, m: u32, old: bool) {
+    assert rt.engine.world.old.contains(m) == old
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_candidate")
+        let old = vm.world.old.contains(m)
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let prepare = atom(vm.core.atoms.intern("prepare"))
+        let complete = atom(vm.core.atoms.intern("complete"))
+        reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, old)
+        if old {
+            assert reload_call(mut vm, mut p, mut cx, "purge_module", atom(m), complete) is .Pause
+            change_world(mut vm, mut p)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, complete, true)
+        }
+        assert !vm.world.old.contains(m)
+        process_end(mut vm.core, move p)
+    }
+}
+
+test "I13 the surviving initializer calls its capture before publication in either order" {
+    for plain in [true, false] { for reverse in [true, false] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        if plain { rt.engine.world.ahead = 0 }
+        let .Some(a) = reload_begin(mut rt, 402) else { assert false; return }
+        let .Some(b) = reload_begin(mut rt, 403) else { assert false; return }
+        assert a.1.unit != b.1.unit && a.1.code != b.1.code
+        let survivor = if reverse { a.0 } else { b.0 }
+        let keep = if reverse { a.1 } else { b.1 }
+        reload_decide(mut rt, if reverse { b.0 } else { a.0 }, false)
+        reload_check(mut rt, survivor)
+        reload_owner(rt.engine, keep.unit, keep.code)
+        reload_decide(mut rt, survivor, true)
+        assert rt.engine.world.module_index.lookup(keep.module) == .Some(keep.unit)
+        reload_owner(rt.engine, keep.unit, keep.code)
+    } }
+}
+
+test "I13 three initializers transfer ownership until the final decision" {
+    for early in [true, false] { for well in [true, false] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
+        let .Some(b) = reload_begin(mut rt, 402) else { assert false; return }
+        let .Some(c) = reload_begin(mut rt, 403) else { assert false; return }
+        reload_decide(mut rt, c.0, early)
+        let live = if rt.engine.world.lambdas[0].unit == a.1.unit { a.1 } else { b.1 }
+        reload_owner(rt.engine, live.unit, live.code)
+        reload_check(mut rt, a.0)
+        reload_check(mut rt, b.0)
+        reload_decide(mut rt, a.0, false)
+        reload_check(mut rt, b.0)
+        reload_owner(rt.engine, b.1.unit, b.1.code)
+        reload_decide(mut rt, b.0, well)
+        if well { reload_owner(rt.engine, b.1.unit, b.1.code) } else { assert rt.engine.world.lambdas[0].arity == (1 | GONE) }
+        assert rt.engine.world.free_units.is_empty()
+    } }
+}
+
+test "I13 both publication orders survive ordinary purge" {
+    for reverse in [true, false] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        let .Some(a) = reload_begin(mut rt, 402) else { assert false; return }
+        let .Some(b) = reload_begin(mut rt, 403) else { assert false; return }
+        let m = a.1.module
+        let old = if reverse { b.1 } else { a.1 }
+        let keep = if reverse { a.1 } else { b.1 }
+        reload_decide(mut rt, if reverse { b.0 } else { a.0 }, true)
+        assert rt.engine.world.module_index.lookup(m) == .Some(old.unit)
+        reload_check(mut rt, if reverse { a.0 } else { b.0 })
+        reload_owner(rt.engine, keep.unit, keep.code)
+        reload_decide(mut rt, if reverse { a.0 } else { b.0 }, true)
+        assert rt.engine.world.module_index.lookup(m) == .Some(keep.unit)
+        assert rt.engine.world.old.lookup(m) == .Some(old.unit)
+        reload_purge(mut rt, m, true)
+        reload_owner(rt.engine, keep.unit, keep.code)
+    }
+}
+
+priv fn reload_value(h: Heap, t: Term, tag: u32, probe: u32, n: u64, live: bool, bad: u32) {
+    if !live { assert t.is(bad); return }
+    assert h.is_tuple(t) && h.size(t) == 3
+    assert h.field(t, 0).is(tag) && h.field(t, 1) == count(n) && h.field(t, 2).is(probe)
+}
+
+/// Ask the second initializer while waiting, then the public sample/1 after settlement.
+priv fn reload_sample(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pending: Option<actor.Pid>, first: Fragment, second: Fragment, live: bool) {
+    let h = Heap.new()
+    let a = h.import_copy(first)
+    let b = h.import_copy(second)
+    let fs = h.tuple([h.field(a, 2), h.field(a, 3), h.field(b, 2), h.field(b, 3)])
+    let tag = rt.engine.core.atoms.intern("b")
+    let probe = rt.engine.core.atoms.intern("probe")
+    let bad = rt.engine.core.atoms.ids.id(BADFUN)
+    let calls = if pending is .Some(pid) {
+        let request = h.tuple([atom(rt.engine.core.atoms.intern("sample")), fs])
+        assert rt.post(pid, .Term(h.export_flat(request)))
+        assert rt.run(10000) is .Idle && rt.is_alive(pid)
+        let .Some(.Message(.Term(answer))) = rt.receive() else { assert false; return }
+        h.import_copy(answer)
+    } else {
+        let p = rt.engine.start("reload_candidate", "sample", [h.export_flat(fs)])
+        let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+        assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+        let .Some(.Message(.Result(answer))) = rt.receive() else { assert false; return }
+        let result = h.import_copy(answer)
+        assert h.is_tuple(result) && h.field(result, 2).is(tag)
+        reload_value(h, h.field(result, 1), tag, probe, 404, live, bad)
+        h.field(result, 0)
+    }
+    assert h.is_tuple(calls) && h.size(calls) == 4
+    let captures = [303u64, 402u64, 303u64, 403u64]
+    for i in 0..4u64 { reload_value(h, h.field(calls, i), tag, probe, captures[i], live, bad) }
+}
+
+test "I13 accept then reject and reject then accept with no old code to purge" {
+    for plain in [true, false] { for overlap in [false, true] { for last in [false, true] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        if plain { rt.engine.world.ahead = 0 }
+        let .Some(a) = reload_begin(mut rt, 402) else { assert false; return }
+        if !overlap { reload_decide(mut rt, a.0, !last) }
+        let .Some(b) = reload_begin(mut rt, 403) else { assert false; return }
+        if overlap { reload_decide(mut rt, a.0, !last) }
+        reload_sample(mut rt, .Some(b.0), a.2, b.2, true)
+        reload_decide(mut rt, b.0, last)
+        let m = a.1.module
+        assert rt.engine.world.module_index.lookup(m) == .Some(if last { b.1.unit } else { a.1.unit })
+        reload_sample(mut rt, .None, a.2, b.2, last)
+        reload_purge(mut rt, m, false)
+        reload_sample(mut rt, .None, a.2, b.2, last)
+    } } }
+}
+
+priv fn reload_refuse(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, m: u32) {
+    assert reload_call(mut vm, mut p, mut cx, "finish_after_on_load", atom(m), truth(false)) is .Pause
+    change_world(mut vm, mut p)
+    reload_answer(mut vm, mut p, mut cx, "finish_after_on_load", m, truth(false), true)
+    assert first_function(vm.world, vm.core, atom(m)).is_none()
+}
+
+test "I3 nested skipped duplicate and stale purger requests cannot discard a successor" {
+    for skip in [false, true] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        rt.outside() { mut vm, mut cx =>
+            let m = vm.core.atoms.intern("reload_candidate")
+            let n = vm.core.atoms.intern("reload_candidatf")
+            let op = atom(vm.core.atoms.intern("prepare_on_load"))
+            let p = process_new(vm.world, mut vm.core, FINISH)
+            let q = process_new(vm.world, mut vm.core, FINISH)
+            let one = reload_prepare(mut vm, mut q, m)
+            reload_finish(mut vm, mut q, mut cx, one)
+            reload_refuse(mut vm, mut p, mut cx, m)
+            if !skip {
+                let other = reload_prepare(mut vm, mut q, n)
+                reload_finish(mut vm, mut q, mut cx, other)
+                reload_refuse(mut vm, mut p, mut cx, n)
+                reload_answer(mut vm, mut p, mut cx, "purge_module", n, op, false)
+            }
+            let two = reload_prepare(mut vm, mut q, m)
+            let next = vm.core.prepared[0].lambdas[0]
+            reload_finish(mut vm, mut q, mut cx, two)
+            if !skip {
+                for _ in 0..2u64 {
+                    reload_answer(mut vm, mut p, mut cx, "purge_module", m, op, false)
+                    assert vm.core.settling.len() == 1 && vm.core.settling[0].unit == next.unit
+                    reload_owner(vm, next.unit, next.code)
+                }
+            }
+            // A skipped follow-up cannot swallow a genuine later refusal.
+            reload_refuse(mut vm, mut p, mut cx, m)
+            assert vm.world.lambdas[0].arity == (1 | GONE)
+            let three = reload_prepare(mut vm, mut q, m)
+            reload_finish(mut vm, mut q, mut cx, three)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, op, false)
+            reload_answer(mut vm, mut p, mut cx, "purge_module", m, op, false)
+            assert vm.core.settling[0].number == (q.heap.as_reference(three) ?? 0)
+            assert first_function(vm.world, vm.core, atom(m)).is_some()
+            reload_refuse(mut vm, mut p, mut cx, m)
+        }
+    }
+}
+
+priv fn reload_collect(mut vm: Vm, mut p: Process) {
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let regs: Vec<u64> = []
+    let stack: Vec<u64> = []
+    p.heap.collect(true, mut regs[..], mut stack[..], mut p.dictionary[..], mut p.inbox[..], mut p.kept[..])
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    vm.end_resources()
+}
+
+test "I10 the last prepared reference releases its translations and reusable storage" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let m = vm.core.atoms.intern("reload_candidate")
+        let original = vm.world.extent()
+        let bytes: u64 = 0
+        let words: u64 = 0
+        for k in 0..64u64 {
+            let r = reload_prepare(mut vm, mut p, m)
+            assert vm.core.prepared.len() == 1 && vm.core.prepared[0].lambdas.len() == 1
+            std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+            let copy = p.heap.export(r)
+            std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+            reload_collect(mut vm, mut p)
+            assert vm.core.prepared.len() == 1 && vm.world.free_units.is_empty()
+            vm.core.blobs.drop(move copy)
+            vm.end_resources()
+            assert vm.core.prepared.is_empty() && vm.long_binaries() == 0
+            assert vm.world.extent() == original && vm.world.modules.len() == 1 && vm.world.free_units.len() == 1
+            assert vm.world.lambdas.len() == 1 && vm.world.lambdas[0].arity == (1 | GONE)
+            let retained = vm.world.code.cap() * std.mem.size_of<Op>() + vm.core.blobs.bytes() + vm.core.prepared.cap() * std.mem.size_of<Prepared>()
+            if k == 0 { bytes = retained; words = vm.core.literals.words.len() }
+            assert retained == bytes && vm.core.literals.words.len() == words
+        }
+        let used = reload_prepare(mut vm, mut p, m)
+        reload_finish(mut vm, mut p, mut cx, used)
+        let row = vm.world.lambdas[0]
+        reload_collect(mut vm, mut p)
+        assert vm.core.settling.len() == 1 && vm.world.free_units.is_empty()
+        reload_owner(vm, row.unit, row.code)
+        p.cp = row.code
+        reload_refuse(mut vm, mut p, mut cx, m)
+        let _ = reload_prepare(mut vm, mut p, m)
+        reload_collect(mut vm, mut p)
+        assert runs_unit(vm.world, p, row.unit) && vm.world.free_units.len() == 1 && vm.world.free_units[0] != row.unit
+        assert vm.world.lambdas[0].arity == (1 | GONE)
+    }
+}
+
+test "I3 a second direct finish returns on_load and consumes the new reference" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_candidate")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let a = reload_prepare(mut vm, mut p, m)
+        let b = reload_prepare(mut vm, mut p, m)
+        let stale = vm.core.prepared[0].number
+        let next = vm.core.prepared[1].lambdas[0]
+        reload_finish(mut vm, mut p, mut cx, a)
+        reload_finish(mut vm, mut p, mut cx, b)
+        assert vm.core.prepared.is_empty() && vm.core.settling.len() == 1
+        assert vm.core.settling[0].number == (p.heap.as_reference(b) ?? 0)
+        vm.core.changes.push(.Settle { number: stale, well: false })
+        change_world(mut vm, mut p)
+        assert p.forget(0) == .Some(truth(true))
+        reload_owner(vm, next.unit, next.code)
+        let again = p.heap.list([b], NIL)
+        assert reload_call(mut vm, mut p, mut cx, "finish_loading", again, ABSENT) is .To(RAISE)
+        assert vm.core.failure.reason.is(BADARG)
+        vm.core.failure = NO_FAILURE
+        reload_refuse(mut vm, mut p, mut cx, m)
+        assert vm.world.lambdas[0].arity == (1 | GONE)
+    }
+}
+
+priv fn reload_listing(vm: Vm, names: [str]) {
+    let .Answer { number, answer } = vm.available(37, []) else { assert false; return }
+    let h = Heap.new()
+    let t = h.import_copy(answer)
+    let .Some(items) = h.items(t) else { assert false; return }
+    assert number == 37 && items.len() == names.len()
+    for i in 0..items.len() {
+        let name = h.string(std.bytes.of_str(names[i]), NIL)
+        let path = if names[i] == "undefined" { h.string(b"real.beam", NIL) } else { NIL }
+        let expected = h.tuple([name, path, truth(true)])
+        assert h.equal(items[i], expected, true)
+    }
+}
+
+test "I10 available skips swept and purged slots and lists the real undefined module" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let m = vm.core.atoms.intern("reload_candidate")
+        reload_listing(vm, [])
+        let _ = reload_prepare(mut vm, mut p, m)
+        reload_collect(mut vm, mut p)
+        assert vm.core.prepared.is_empty() && vm.world.free_units.len() == 1
+        reload_listing(vm, [])
+    }
+    let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
+    reload_decide(mut rt, a.0, true)
+    let .Some(b) = reload_begin(mut rt, 402) else { assert false; return }
+    reload_decide(mut rt, b.0, true)
+    reload_purge(mut rt, a.1.module, true)
+    assert rt.engine.world.free_units.len() == 1
+    reload_listing(rt.engine, ["reload_candidate"])
+    let .Ok(m) = try rt.engine.load(undefined_bytes(), "real.beam") else { assert false; return }
+    assert m == UNDEFINED && rt.engine.core.hatching[0].load.lambdas.is_empty()
+    let .Some(start) = rt.engine.hatch() else { assert false; return }
+    let (i, p) = move start
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    rt.engine.hatched_by(i, pid)
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+    reload_listing(rt.engine, ["undefined", "reload_candidate"])
+    reload_owner(rt.engine, b.1.unit, b.1.code)
+}
+
+test "I7 a killed initializer leaves its identical peer running" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
+    let .Some(b) = reload_begin(mut rt, 402) else { assert false; return }
+    let from = rt.host().raw()
+    let reason = Fragment.of(atom(rt.engine.core.atoms.ids.id(KILL)))
+    assert rt.post(b.0, .Exit { from, link: false, alias: 0, urgent: false, reason: move reason })
+    assert rt.run(10000) is .Idle && !rt.is_alive(b.0) && rt.is_alive(a.0)
+    assert rt.engine.core.hatching.len() == 1 && !rt.engine.world.missing.contains(a.1.module)
+    assert !rt.engine.world.module_index.contains(a.1.module)
+    reload_owner(rt.engine, a.1.unit, a.1.code)
+    reload_check(mut rt, a.0)
+    reload_decide(mut rt, a.0, true)
+    assert rt.engine.world.module_index.lookup(a.1.module) == .Some(a.1.unit)
+}
+
+test "I13 overlapping code changes for one name keep the two flocks independent" {
+    for reverse in [false, true] { for accept_b in [false, true] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        let .Some(b) = reload_begin(mut rt, 401) else { assert false; return }
+        let bytes = reload_version(99)
+        let .Some(c) = reload_begin_bytes(mut rt, 402, move bytes) else { assert false; return }
+        assert b.1.module == c.1.module && b.1.flock != c.1.flock && rt.engine.world.lambdas.len() == 2
+        reload_decide(mut rt, if reverse { c.0 } else { b.0 }, if reverse { !accept_b } else { accept_b })
+        let peer = if reverse { b.1 } else { c.1 }
+        let live = rt.engine.world.lambdas[if reverse { 0 } else { 1 }]
+        assert live.unit == peer.unit && live.code == peer.code && live.arity == 1
+        let first = rt.engine.world.lambdas[if reverse { 1 } else { 0 }]
+        assert first.arity == (if reverse != accept_b { 1 } else { 1 | GONE })
+        reload_check(mut rt, if reverse { b.0 } else { c.0 })
+        reload_decide(mut rt, if reverse { b.0 } else { c.0 }, if reverse { accept_b } else { !accept_b })
+        let winner = if accept_b { b.1 } else { c.1 }
+        let row = rt.engine.world.lambdas[if accept_b { 0 } else { 1 }]
+        assert row.unit == winner.unit && row.code == winner.code && row.arity == 1
+        assert rt.engine.world.lambdas[if accept_b { 1u64 } else { 0u64 }].arity == (1u32 | GONE)
+        assert rt.engine.world.module_index.lookup(winner.module) == .Some(winner.unit)
+    } }
+}
+
+priv fn reload_accept(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, m: u32) {
+    assert reload_call(mut vm, mut p, mut cx, "finish_after_on_load", atom(m), truth(true)) is .Pause
+    change_world(mut vm, mut p)
+    reload_answer(mut vm, mut p, mut cx, "finish_after_on_load", m, truth(true), true)
+    assert first_function(vm.world, vm.core, atom(m)).is_none()
+}
+
+test "I13 declining a module without local funs leaves its previous version current" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let first = reload_prepare_bytes(mut vm, mut p, UNDEFINED, undefined_bytes())
+        let unit = vm.core.prepared[0].unit
+        assert vm.core.prepared[0].lambdas.is_empty()
+        reload_finish(mut vm, mut p, mut cx, first)
+        reload_accept(mut vm, mut p, mut cx, UNDEFINED)
+        assert vm.world.module_index.lookup(UNDEFINED) == .Some(unit)
+        let again = reload_prepare_bytes(mut vm, mut p, UNDEFINED, undefined_bytes())
+        assert vm.core.prepared[0].unit != unit
+        reload_finish(mut vm, mut p, mut cx, again)
+        reload_refuse(mut vm, mut p, mut cx, UNDEFINED)
+        assert vm.world.module_index.lookup(UNDEFINED) == .Some(unit)
+        assert vm.world.lambdas.is_empty() && !vm.world.old.contains(UNDEFINED)
+        process_end(mut vm.core, move p)
+    }
+}
+
+test "I13 refusal disables all three local funs and acceptance revives each arity" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_many")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let first = reload_prepare_bytes(mut vm, mut p, m, reload_many_bytes())
+        reload_finish(mut vm, mut p, mut cx, first)
+        reload_accept(mut vm, mut p, mut cx, m)
+        assert vm.world.lambdas.len() == 3
+        process_end(mut vm.core, move p)
+    }
+    // make/1 returns the funs in arity order, independent of their FunT order.
+    let maker = rt.engine.start("reload_many", "make", [Fragment.of(count(73))])
+    let .Ok(pid) = rt.spawn(move maker) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+    let .Some(.Message(.Result(body))) = rt.receive() else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_many")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let fs = p.heap.import_copy(body)
+        assert p.heap.is_tuple(fs) && p.heap.size(fs) == 3
+        let current = vm.world.module_index.lookup(m)
+        for well in [false, true] {
+            let r = reload_prepare_bytes(mut vm, mut p, m, reload_many_bytes())
+            let unit = vm.core.prepared[0].unit
+            reload_finish(mut vm, mut p, mut cx, r)
+            if well {
+                reload_accept(mut vm, mut p, mut cx, m)
+                assert vm.world.module_index.lookup(m) == .Some(unit) && vm.world.old.lookup(m) == current
+            } else {
+                reload_refuse(mut vm, mut p, mut cx, m)
+                assert vm.world.module_index.lookup(m) == current && !vm.world.old.contains(m)
+            }
+            assert vm.world.lambdas.len() == 3
+            for arity in 0..3u64 {
+                let f = p.heap.field(fs, arity)
+                assert p.heap.is_kind(f, KIND_FUN)
+                let .Some(i) = lambda_of(vm.world, p.heap, f) else { assert false; return }
+                let row = vm.world.lambdas[i]
+                assert row.free == 1 && row.unit == unit
+                vm.core.x[0] = count(11).word
+                vm.core.x[1] = count(22).word
+                if well {
+                    assert row.arity == arity.to_u32()
+                    assert enter_fun(vm.world, mut vm.core, mut p, mut cx, f, arity, FINISH) is .To(pc) && pc == row.code
+                    assert vm.world.module_room(row.code) is .Some(room) && room.unit == unit
+                    assert vm.core.x[arity] == count(73).word
+                } else {
+                    assert row.arity == (arity.to_u32() | GONE)
+                    assert enter_fun(vm.world, mut vm.core, mut p, mut cx, f, arity, FINISH) is .To(RAISE)
+                    assert p.heap.field(vm.core.failure.reason, 0).is(vm.core.atoms.ids.id(BADFUN))
+                    vm.core.failure = NO_FAILURE
+                }
+            }
+        }
+        process_end(mut vm.core, move p)
+    }
+}
+
+priv fn reload_wrong_arity(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, f: Term) {
+    assert enter_fun(vm.world, mut vm.core, mut p, mut cx, f, 0, FINISH) is .To(RAISE)
+    let why = vm.core.failure.reason
+    assert p.heap.field(why, 0).is(BADARITY)
+    let call = p.heap.field(why, 1)
+    assert p.heap.field(call, 0) == f && p.heap.field(call, 1) == NIL
+    vm.core.failure = NO_FAILURE
+}
+
+test "I13 a fun encoded and decoded after refusal revives with its capture and arity" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
+    reload_decide(mut rt, a.0, true)
+    let .Some(b) = reload_begin(mut rt, 402) else { assert false; return }
+    reload_decide(mut rt, b.0, false)
+    assert rt.engine.world.module_index.lookup(a.1.module) == .Some(a.1.unit)
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let m = vm.core.atoms.intern("reload_candidate")
+        let ready = p.heap.import_copy(b.2)
+        let f = p.heap.field(ready, 3)
+        assert vm.world.lambdas[0].arity == (1u32 | GONE)
+        let encoded = std.bytes.Bytes.new()
+        assert encode(vm.world, vm.core, p.heap, f, 2, false, mut encoded, mut []).is_some()
+        let at: u64 = 0
+        let .Some(g) = decode(vm.world, mut vm.core, mut p.heap, encoded.view_of(), mut at, Reading { safe: true }) else { assert false; return }
+        assert at == encoded.len() && p.heap.equal(f, g, true)
+        vm.core.x[0] = count(11).word
+        assert enter_fun(vm.world, mut vm.core, mut p, mut cx, g, 1, FINISH) is .To(RAISE)
+        assert p.heap.field(vm.core.failure.reason, 0).is(vm.core.atoms.ids.id(BADFUN))
+        assert p.heap.field(vm.core.failure.reason, 1) == g
+        vm.core.failure = NO_FAILURE
+        reload_wrong_arity(mut vm, mut p, mut cx, g)
+        let r = reload_prepare(mut vm, mut p, m)
+        let next = vm.core.prepared[0].lambdas[0]
+        reload_finish(mut vm, mut p, mut cx, r)
+        reload_accept(mut vm, mut p, mut cx, m)
+        assert vm.world.module_index.lookup(m) == .Some(next.unit)
+        vm.core.x[0] = count(11).word
+        assert enter_fun(vm.world, mut vm.core, mut p, mut cx, g, 1, FINISH) is .To(pc) && pc == next.code
+        assert vm.core.x[0] == count(11).word && vm.core.x[1] == count(402).word
+        reload_wrong_arity(mut vm, mut p, mut cx, g)
+        process_end(mut vm.core, move p)
+    }
+}
+
+priv fn reload_server_begin(mut rt: actor.Runtime<Vm, Process, Message, Fragment>) {
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let m = vm.core.atoms.intern("reload_candidate")
+        let r = reload_prepare(mut vm, mut p, m)
+        reload_finish(mut vm, mut p, mut cx, r)
+        process_end(mut vm.core, move p)
+    }
+}
+
+priv fn reload_server_survives(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, body: Fragment, server: Lambda) {
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let m = vm.core.atoms.intern("reload_candidate")
+        assert !vm.world.module_index.contains(m) && first_function(vm.world, vm.core, atom(m)).is_some()
+        let ready = p.heap.import_copy(body)
+        let f = p.heap.field(ready, 3)
+        vm.core.x[0] = count(11).word
+        assert enter_fun(vm.world, mut vm.core, mut p, mut cx, f, 1, FINISH) is .To(pc) && pc == server.code
+        assert vm.core.x[1] == count(402).word
+        reload_owner(vm, server.unit, server.code)
+        reload_accept(mut vm, mut p, mut cx, m)
+        process_end(mut vm.core, move p)
+    }
+}
+
+test "I13 a host and a code server keep the surviving initializer callable in either order" {
+    for host_first in [false, true] { for refuse_host in [false, true] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        if !host_first { reload_server_begin(mut rt) }
+        let .Some(host) = reload_begin(mut rt, 402) else { assert false; return }
+        if host_first { reload_server_begin(mut rt) }
+        assert rt.engine.core.hatching.len() == 1 && rt.engine.core.settling.len() == 1
+        let server = rt.engine.core.settling[0].lambdas[0]
+        assert server.flock == host.1.flock && server.unit != host.1.unit && server.code != host.1.code
+        if refuse_host {
+            reload_decide(mut rt, host.0, false)
+            assert reload_run_pending(mut rt, true).is_some()
+            reload_server_survives(mut rt, host.2, server)
+        } else {
+            rt.outside() { mut vm, mut cx =>
+                let p = process_new(vm.world, mut vm.core, FINISH)
+                let m = vm.core.atoms.intern("reload_candidate")
+                reload_refuse(mut vm, mut p, mut cx, m)
+                assert !vm.world.module_index.contains(m)
+                process_end(mut vm.core, move p)
+            }
+            reload_check(mut rt, host.0)
+            reload_owner(rt.engine, host.1.unit, host.1.code)
+            reload_decide(mut rt, host.0, true)
+        }
+        let keep = if refuse_host { server } else { host.1 }
+        assert rt.engine.core.hatching.is_empty() && rt.engine.core.settling.is_empty()
+        assert rt.engine.world.module_index.lookup(keep.module) == .Some(keep.unit)
+        reload_owner(rt.engine, keep.unit, keep.code)
+    } }
+}
+
+/// Run the pending initializer through the BIF and leave the decision to the caller.
+priv fn reload_run_pending(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, well: bool) -> Option<Fragment> {
+    let m = rt.engine.core.atoms.intern("reload_candidate")
+    let p = rt.engine.start("erlang", "call_on_load_function", [Fragment.of(atom(m))])
+    p.dictionary.push(atom(rt.engine.core.atoms.intern("reload_decision")))
+    p.dictionary.push(count(403))
+    let .Ok(pid) = rt.spawn(move p) else { return .None }
+    assert rt.run(10000) is .Idle && rt.is_alive(pid)
+    let .Some(.Message(.Term(body))) = rt.receive() else { return .None }
+    let h = Heap.new()
+    let ready = h.import_copy(body)
+    assert h.field(ready, 0).is(rt.engine.core.atoms.intern("ready"))
+    assert h.as_address(h.field(ready, 1)) == .Some(pid.raw())
+    reload_check(mut rt, pid)
+    reload_decide(mut rt, pid, well)
+    let .Some(.Message(.Result(answer))) = rt.receive() else { return .None }
+    assert h.import_copy(answer).is(rt.engine.core.atoms.intern(if well { "ok" } else { "no" }))
+    .Some(move body)
+}
+
+priv fn reload_plain_bytes() -> Vec<u8> {
+    let bytes = reload_version(100) // d
+    // Remove the one-byte on_load instruction. The last byte becomes chunk padding.
+    assert std.slice.eq(bytes[256..260], b"Code") && bytes[262] == 2 && bytes[263] == 168
+    assert bytes[294] == 149 && std.slice.eq(bytes[944..948], b"StrT")
+    bytes[263] = 167
+    for i in 294u64..943u64 { bytes[i] = bytes[i + 1] }
+    bytes[943] = 0
+    move bytes
+}
+
+priv fn reload_public_tag(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, tag: str) {
+    let p = rt.engine.start("reload_candidate", "tag", [])
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+    let .Some(.Message(.Result(answer))) = rt.receive() else { assert false; return }
+    let h = Heap.new()
+    assert h.import_copy(answer).is(rt.engine.core.atoms.intern(tag))
+}
+
+priv fn reload_saved_b(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, body: Fragment, capture: u64, live: bool) {
+    let h = Heap.new()
+    let ready = h.import_copy(body)
+    let saved = h.field(ready, 3)
+    assert h.is_kind(saved, KIND_FUN) && h.field(saved, 1) == count(capture)
+    if !live {
+        // Pass the saved fun through the host mailbox so outside borrows no caller data.
+        let host = rt.host()
+        assert rt.post(host, .Term(h.export_flat(saved)))
+        rt.outside() { mut vm, mut cx =>
+            let .Some(.Message(.Term(fun))) = cx.receive() else { assert false; return }
+            let p = process_new(vm.world, mut vm.core, FINISH)
+            let f = p.heap.import_copy(fun)
+            vm.core.x[0] = atom(vm.core.atoms.intern("probe")).word
+            assert enter_fun(vm.world, mut vm.core, mut p, mut cx, f, 1, FINISH) is .To(RAISE)
+            assert p.heap.field(vm.core.failure.reason, 0).is(vm.core.atoms.ids.id(BADFUN))
+            assert p.heap.field(vm.core.failure.reason, 1) == f
+            vm.core.failure = NO_FAILURE
+            process_end(mut vm.core, move p)
+        }
+    } else {
+        let probe = rt.engine.core.atoms.intern("probe")
+        let args = h.list([atom(probe)], NIL)
+        let p = rt.engine.start("erlang", "apply", [h.export_flat(saved), h.export_flat(args)])
+        let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+        assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+        let .Some(.Message(.Result(answer))) = rt.receive() else { assert false; return }
+        let result = h.import_copy(answer)
+        reload_value(h, result, rt.engine.core.atoms.intern("b"), probe, capture, true, rt.engine.core.atoms.ids.id(BADFUN))
+    }
+}
+
+test "I3 a plain finish publishes D while B remains pending" {
+    for well in [false, true] {
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+        let .Some(a) = reload_begin_bytes(mut rt, 401, reload_version(97)) else { assert false; return }
+        reload_decide(mut rt, a.0, true)
+        let .Some(b) = reload_begin(mut rt, 402) else { assert false; return }
+        reload_decide(mut rt, b.0, false)
+        let m = a.1.module
+        assert rt.engine.world.module_index.lookup(m) == .Some(a.1.unit) && !rt.engine.world.old.contains(m)
+        reload_public_tag(mut rt, "a")
+        reload_saved_b(mut rt, b.2, 402, false)
+        rt.outside() { mut vm, mut cx =>
+            let m = vm.core.atoms.intern("reload_candidate")
+            let p = process_new(vm.world, mut vm.core, FINISH)
+            let again = reload_prepare(mut vm, mut p, m)
+            let plain = reload_prepare_bytes(mut vm, mut p, m, reload_plain_bytes())
+            let pending = vm.core.prepared[0].unit
+            let d = vm.core.prepared[1].unit
+            assert vm.core.prepared[1].on_load.is_none()
+            reload_finish(mut vm, mut p, mut cx, again)
+            let list = p.heap.list([plain], NIL)
+            let result = reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT)
+            if result is .Pause {
+                change_world(mut vm, mut p)
+                assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Done
+            } else { assert result is .Done }
+            assert (Term { word: vm.core.x[0] }).is(vm.core.atoms.ids.id(OK))
+            assert vm.world.module_index.lookup(m) == .Some(d)
+            assert vm.core.settling.len() == 1 && vm.core.settling[0].unit == pending
+            assert first_function(vm.world, vm.core, atom(m)) is .Some(pc) && vm.world.module_room(pc) is .Some(r) && r.unit == pending
+            process_end(mut vm.core, move p)
+        }
+        assert rt.engine.world.old.lookup(m) == .Some(a.1.unit)
+        reload_public_tag(mut rt, "d")
+        reload_saved_b(mut rt, b.2, 402, true)
+        let .Some(second) = reload_run_pending(mut rt, well) else { assert false; return }
+        reload_public_tag(mut rt, "d")
+        if well {
+            rt.outside() { mut vm, mut cx =>
+                let m = vm.core.atoms.intern("reload_candidate")
+                let p = process_new(vm.world, mut vm.core, FINISH)
+                reload_accept(mut vm, mut p, mut cx, m)
+                process_end(mut vm.core, move p)
+            }
+        } else {
+            rt.outside() { mut vm, mut cx =>
+                let m = vm.core.atoms.intern("reload_candidate")
+                let p = process_new(vm.world, mut vm.core, FINISH)
+                reload_refuse(mut vm, mut p, mut cx, m)
+                process_end(mut vm.core, move p)
+            }
+        }
+        assert rt.engine.core.settling.is_empty()
+        // After acceptance OTP raises undef for exports and Bloom publishes B.
+        // Leave that difference open. Only refusal must keep D public.
+        if !well { reload_public_tag(mut rt, "d") }
+        reload_saved_b(mut rt, b.2, 402, well)
+        reload_saved_b(mut rt, second, 403, well)
+    }
+}
+
+/// Finish D while B is waiting, then let the purger find A.
+priv fn reload_prepare_purge(mut rt: actor.Runtime<Vm, Process, Message, Fragment>) {
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_candidate")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let first = reload_prepare_bytes(mut vm, mut p, m, reload_version(97))
+        let a = vm.core.prepared[0].lambdas[0]
+        reload_finish(mut vm, mut p, mut cx, first)
+        reload_accept(mut vm, mut p, mut cx, m)
+        let pending = reload_prepare(mut vm, mut p, m)
+        let b = vm.core.prepared[0].lambdas[0]
+        reload_finish(mut vm, mut p, mut cx, pending)
+        let plain = reload_prepare_bytes(mut vm, mut p, m, reload_plain_bytes())
+        let d = vm.core.prepared[0].lambdas[0]
+        let list = p.heap.list([plain], NIL)
+        assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Pause
+        change_world(mut vm, mut p)
+        assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Done
+        assert (Term { word: vm.core.x[0] }).is(vm.core.atoms.ids.id(OK))
+        assert vm.world.module_index.lookup(m) == .Some(d.unit) && vm.world.old.lookup(m) == .Some(a.unit)
+        assert vm.core.settling.len() == 1 && vm.core.settling[0].unit == b.unit
+        assert vm.world.lambdas.len() == 3 && vm.world.lambdas[0].unit == a.unit
+        assert vm.world.lambdas[1].unit == b.unit && vm.world.lambdas[2].unit == d.unit
+        let prepare = atom(vm.core.atoms.intern("prepare"))
+        reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, true)
+        assert answer_here(vm.world, mut vm.core, mut p, .RunsOld(m)) == truth(false)
+        process_end(mut vm.core, move p)
+    }
+}
+
+priv fn reload_complete(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, m: u32) {
+    let complete = atom(vm.core.atoms.intern("complete"))
+    assert reload_call(mut vm, mut p, mut cx, "purge_module", atom(m), complete) is .Pause
+    change_world(mut vm, mut p)
+    reload_answer(mut vm, mut p, mut cx, "purge_module", m, complete, true)
+}
+
+test "purge completes on A and leaves D callable after B is accepted" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    reload_prepare_purge(mut rt)
+    let maker = rt.engine.start("reload_candidate", "make", [Fragment.of(count(404))])
+    let .Ok(pid) = rt.spawn(move maker) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+    let .Some(.Message(.Result(saved))) = rt.receive() else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let a = vm.world.lambdas[0]
+        let b = vm.world.lambdas[1]
+        let d = vm.world.lambdas[2]
+        let m = a.module
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        reload_accept(mut vm, mut p, mut cx, m)
+        assert vm.world.old.lookup(m) == .Some(d.unit)
+        reload_complete(mut vm, mut p, mut cx, m)
+        assert vm.world.module_room(a.code).is_none()
+        assert vm.world.free_units.len() == 1 && vm.world.free_units[0] == a.unit
+        assert vm.world.module_index.lookup(m) == .Some(b.unit) && vm.world.old.lookup(m) == .Some(d.unit)
+        assert vm.world.module_room(d.code) is .Some(room) && room.unit == d.unit
+        p.cp = d.code
+        assert answer_here(vm.world, mut vm.core, mut p, .RunsOld(m)) == truth(true)
+        process_end(mut vm.core, move p)
+    }
+    reload_public_tag(mut rt, "b")
+    let h = Heap.new()
+    let probe = rt.engine.core.atoms.intern("probe")
+    let args = h.list([atom(probe)], NIL)
+    let call = rt.engine.start("erlang", "apply", [move saved, h.export_flat(args)])
+    let .Ok(who) = rt.spawn(move call) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(who)
+    let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+    let result = h.import_copy(reply)
+    reload_value(h, result, rt.engine.core.atoms.intern("d"), probe, 404, true, rt.engine.core.atoms.ids.id(BADFUN))
+    let d = rt.engine.world.lambdas[2]
+    reload_purge(mut rt, d.module, true)
+    assert rt.engine.world.module_room(d.code).is_none() && rt.engine.world.free_units[1] == d.unit
+    reload_public_tag(mut rt, "b")
+}
+
+test "purge asks about saved positions in A and not D after B is accepted" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    reload_prepare_purge(mut rt)
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_candidate")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let q = process_new(vm.world, mut vm.core, FINISH)
+        reload_accept(mut vm, mut p, mut cx, m)
+        p.cp = vm.world.lambdas[0].code
+        q.cp = vm.world.lambdas[2].code
+        let in_a = answer_here(vm.world, mut vm.core, mut p, .RunsOld(m))
+        let in_d = answer_here(vm.world, mut vm.core, mut q, .RunsOld(m))
+        assert in_a == truth(true) && in_d == truth(false)
+        let args = Args { a: atom(m), b: ABSENT, c: ABSENT, d: ABSENT }
+        assert native_check_own(vm.world, mut vm.core, mut p, args) == .Some(truth(true))
+        assert native_check_own(vm.world, mut vm.core, mut q, args) == .Some(truth(false))
+        process_end(mut vm.core, move p)
+        process_end(mut vm.core, move q)
+    }
+}
+
+test "aborting the purge of A leaves both rooms and the next purge removes D" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    reload_prepare_purge(mut rt)
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_candidate")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        reload_accept(mut vm, mut p, mut cx, m)
+        let abort = atom(vm.core.atoms.intern("abort"))
+        reload_answer(mut vm, mut p, mut cx, "purge_module", m, abort, false)
+        let a = vm.world.lambdas[0]
+        let d = vm.world.lambdas[2]
+        assert vm.world.free_units.is_empty() && vm.world.old.lookup(m) == .Some(d.unit)
+        assert vm.world.module_room(a.code) is .Some(r) && r.unit == a.unit
+        assert vm.world.module_room(d.code) is .Some(r) && r.unit == d.unit
+        p.cp = a.code
+        assert answer_here(vm.world, mut vm.core, mut p, .RunsOld(m)) == truth(false)
+        p.cp = d.code
+        assert answer_here(vm.world, mut vm.core, mut p, .RunsOld(m)) == truth(true)
+        process_end(mut vm.core, move p)
+    }
+    let a = rt.engine.world.lambdas[0]
+    let d = rt.engine.world.lambdas[2]
+    reload_purge(mut rt, d.module, true)
+    assert rt.engine.world.module_room(a.code).is_some() && rt.engine.world.module_room(d.code).is_none()
+    reload_public_tag(mut rt, "b")
+}
+
+test "a fresh prepare waits for the recorded purge to end, even if it finds no old code" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    reload_prepare_purge(mut rt)
+    rt.outside() { mut vm, mut cx =>
+        let m = vm.core.atoms.intern("reload_candidate")
+        let other = vm.core.atoms.intern("reload_candidatf")
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        reload_accept(mut vm, mut p, mut cx, m)
+        let prepare = atom(vm.core.atoms.intern("prepare"))
+        let complete = atom(vm.core.atoms.intern("complete"))
+        let abort = atom(vm.core.atoms.intern("abort"))
+        reload_as_helper(mut vm, mut p, cx.self_pid(), 0)
+        reload_purge_raises(mut vm, mut p, mut cx, "reload_candidatf", "prepare", "badarg")
+        reload_answer(mut vm, mut p, mut cx, "purge_module", m, abort, false)
+        reload_answer(mut vm, mut p, mut cx, "purge_module", other, prepare, false)
+        let d = vm.world.lambdas[2]
+        p.cp = d.code
+        assert answer_here(vm.world, mut vm.core, mut p, .RunsOld(m)) == truth(true)
+        p.cp = FINISH
+        reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, true)
+        reload_complete(mut vm, mut p, mut cx, m)
+        assert vm.world.module_room(d.code).is_none() && vm.world.module_room(vm.world.lambdas[0].code).is_some()
+        reload_purge_raises(mut vm, mut p, mut cx, "reload_candidate", "complete", "badarg")
+        process_end(mut vm.core, move p)
+    }
+}
+
+/// An escaped local fun of A, with D current. Return just the fun, not the
+/// initializer's ready message, so the caller has no saved positions in A.
+priv fn hold_old(mut rt: actor.Runtime<Vm, Process, Message, Fragment>) -> Option<Fragment> {
+    let a = reload_begin_bytes(mut rt, 407, reload_version(97))?
+    reload_decide(mut rt, a.0, true)
+    let m = (try rt.engine.load(reload_plain_bytes(), "")).ok()?
+    assert rt.engine.world.old.lookup(m) == .Some(a.1.unit)
+    let h = Heap.new()
+    let ready = h.import_copy(a.2)
+    let f = h.field(ready, 3)
+    .Some(h.export_flat(f))
+}
+
+priv fn reload_system_exit(vm: Vm, who: actor.Pid, reason: [u8]) {
+    assert vm.core.halted == .Some(1)
+    let expected = std.bytes.of_str("System process ")
+    expected.push_bytes(pid_text(who.raw()))
+    expected.push_bytes(b" terminated: ")
+    expected.push_bytes(reason)
+    expected.push(10)
+    if vm.core.slogan is .Some(why) { assert std.slice.eq(why[..], expected[..]) } else { assert false }
+}
+
+/// Use the scheduler for the purger too. Its first turn either finishes the
+/// request immediately or saves the answer before any awakened caller runs.
+priv fn hold_request(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, name: str, op: str, expected: bool) -> Option<actor.Pid> {
+    let m = rt.engine.core.atoms.intern(name)
+    let action = rt.engine.core.atoms.intern(op)
+    let p = rt.engine.start("erts_internal", "purge_module", [Fragment.of(atom(m)), Fragment.of(atom(action))])
+    let host = rt.host()
+    reload_as_helper(mut rt.engine, mut p, host, 0)
+    // Only request a host message for the initial prepare. On release the
+    // host mailbox belongs to the callers and their monitors.
+    let report = op == "prepare" && expected
+    p.report = report
+    let .Ok(pid) = rt.spawn(move p) else { return .None }
+    let _ = rt.run(1)
+    if rt.peek(pid) is .Some(q) { assert q.recall(0) == .Some(truth(expected)) }
+    .Some(pid)
+}
+
+priv fn hold_step(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, name: str, op: str, expected: bool) {
+    let .Some(pid) = hold_request(mut rt, name, op, expected) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+    // Each step has its own purger. Only its normal return lets the test go on.
+    reload_system_exit(rt.engine, pid, b"normal")
+    rt.engine.core.halted = .None
+    rt.engine.core.slogan = .None
+    if op == "prepare" && expected {
+        let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+        assert reply.root == truth(expected)
+    }
+}
+
+priv fn hold_wait(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, f: Fragment) -> Option<actor.Pid> {
+    let h = Heap.new()
+    let args = h.list([atom(rt.engine.core.atoms.intern("probe"))], NIL)
+    let p = rt.engine.start("erlang", "apply", [f.clone(), h.export_flat(args)])
+    let .Ok(pid) = rt.spawn(move p) else { return .None }
+    assert rt.run(10000) is .Idle && rt.is_alive(pid) && rt.receive().is_none()
+    assert rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
+    .Some(pid)
+}
+
+priv fn hold_value(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid) {
+    assert !rt.is_alive(pid)
+    let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+    let h = Heap.new()
+    let value = h.import_copy(reply)
+    reload_value(h, value, rt.engine.core.atoms.intern("a"), rt.engine.core.atoms.intern("probe"), 407, true, rt.engine.core.atoms.ids.id(BADFUN))
+}
+
+priv fn hold_complete(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid, f: Fragment) {
+    let .Ok(watch) = try rt.monitor(pid) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "complete", true)
+    assert !rt.is_alive(pid) && !rt.engine.world.old.contains(rt.engine.core.atoms.intern("reload_candidate"))
+    let .Some(.Down { pid: ended, monitor, exit }) = rt.receive() else { assert false; return }
+    assert ended == pid && monitor == watch
+    let .Raised { class: .Error, reason } = exit else { assert false; return }
+    let h = Heap.new()
+    let original = h.import_copy(f)
+    let error = h.import_copy(reason)
+    assert h.is_tuple(error) && h.size(error) == 2
+    let bad = h.field(error, 0)
+    assert h.is_tuple(bad) && h.size(bad) == 2 && h.field(bad, 0).is(rt.engine.core.atoms.ids.id(BADFUN))
+    assert h.equal(h.field(bad, 1), original, true) && rt.receive().is_none()
+}
+
+test "I13 a held call raises badfun with the saved fun after complete" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    hold_complete(mut rt, pid, f)
+}
+
+test "I13 abort retries the local call with its arguments and capture" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    // sample/1 uses call_fun in the current version, not the apply/2 entry.
+    let h = Heap.new()
+    let saved = h.import_copy(f)
+    let fs = h.tuple([saved, saved, saved, saved])
+    let p = rt.engine.start("reload_candidate", "sample", [h.export_flat(fs)])
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    assert rt.run(10000) is .Idle && rt.is_alive(pid) && rt.receive().is_none()
+    hold_step(mut rt, "reload_candidate", "abort", false)
+    assert !rt.is_alive(pid)
+    let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+    let result = h.import_copy(reply)
+    let calls = h.field(result, 0)
+    assert h.is_tuple(calls) && h.size(calls) == 4
+    for i in 0..4u64 {
+        reload_value(h, h.field(calls, i), rt.engine.core.atoms.intern("a"), rt.engine.core.atoms.intern("probe"), 407, true, rt.engine.core.atoms.ids.id(BADFUN))
+    }
+}
+
+test "I13 a caller asked while waiting answers false and allows complete" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    let from = rt.host().raw()
+    let m = rt.engine.core.atoms.intern("reload_candidate")
+    assert rt.post(pid, .Ask { from, number: 81, what: .RunsOld(m) })
+    assert rt.run(10000) is .Idle && rt.is_alive(pid)
+    let .Some(.Message(.Answer { number, answer })) = rt.receive() else { assert false; return }
+    assert number == 81 && answer.root == truth(false) && rt.receive().is_none()
+    hold_complete(mut rt, pid, f)
+}
+
+test "I13 a child spawned with the old fun waits until abort" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let h = Heap.new()
+    let saved = h.import_copy(f)
+    let args = h.list([atom(rt.engine.core.atoms.intern("probe"))], NIL)
+    let call = h.list([saved, args], NIL)
+    let erlang = rt.engine.core.atoms.ids.id(ERLANG)
+    let p = rt.engine.start("erlang", "spawn", [Fragment.of(atom(erlang)), Fragment.of(atom(APPLY)), h.export_flat(call)])
+    let .Ok(parent) = rt.spawn(move p) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(parent)
+    let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+    let child = h.import_copy(reply)
+    let .Some(raw) = h.as_address(child) else { assert false; return }
+    let pid = pid_of(raw)
+    assert rt.is_alive(pid) && rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
+    let .Ok(_) = try rt.monitor(pid) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "abort", false)
+    assert !rt.is_alive(pid) && rt.receive() is .Some(.Down { exit: .Normal, .. })
+}
+
+test "I7 a message leaves the caller waiting but an exit ends it" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    assert rt.post(pid, .Term(Fragment.of(count(19))))
+    assert rt.run(10000) is .Idle && rt.is_alive(pid) && rt.receive().is_none()
+    assert rt.peek(pid) is .Some(q) && q.waits && q.waiting() == 1 && q.inbox[q.first] == count(19)
+    let .Ok(_) = try rt.monitor(pid) else { assert false; return }
+    let from = rt.host().raw()
+    let reason = Fragment.of(atom(rt.engine.core.atoms.ids.id(KILL)))
+    assert rt.post(pid, .Exit { from, link: false, alias: 0, urgent: false, reason: move reason })
+    assert rt.run(10000) is .Idle && !rt.is_alive(pid)
+    let .Some(.Down { exit: .Exited(why), .. }) = rt.receive() else { assert false; return }
+    assert why.root.is(rt.engine.core.atoms.ids.id(KILLED))
+    hold_step(mut rt, "reload_candidate", "complete", true)
+    assert rt.receive().is_none()
+}
+
+test "I13 fun_info and external fun bytes survive prepare unchanged" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(saved) = hold_old(mut rt) else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let f = p.heap.import_copy(saved)
+        let m = vm.core.atoms.intern("reload_candidate")
+        let fields = [ARITY, vm.core.atoms.ids.id(NAME), vm.core.atoms.ids.id(MODULE), vm.core.atoms.ids.id(ENV)]
+        let before: Vec<Term> = []
+        for key in fields {
+            assert reload_call(mut vm, mut p, mut cx, "fun_info", f, atom(key)) is .Done
+            before.push(Term { word: vm.core.x[0] })
+        }
+        assert p.heap.field(before[0], 1) == count(1)
+        let bytes = std.bytes.Bytes.new()
+        assert encode(vm.world, vm.core, p.heap, f, 2, false, mut bytes, mut []).is_some()
+        let prepare = atom(vm.core.atoms.intern("prepare"))
+        reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, true)
+        let at: u64 = 0
+        let .Some(g) = decode(vm.world, mut vm.core, mut p.heap, bytes.view_of(), mut at, Reading { safe: true }) else { assert false; return }
+        assert at == bytes.len() && p.heap.equal(f, g, true)
+        let after = std.bytes.Bytes.new()
+        assert encode(vm.world, vm.core, p.heap, g, 2, false, mut after, mut []).is_some()
+        assert std.slice.eq(bytes.view_of(), after.view_of())
+        for i in 0..fields.len() {
+            assert reload_call(mut vm, mut p, mut cx, "fun_info", g, atom(fields[i])) is .Done
+            assert p.heap.equal(before[i], Term { word: vm.core.x[0] }, true)
+        }
+        process_end(mut vm.core, move p)
+    }
+}
+
+test "I13 a wrong arity raises badarity immediately during prepare" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(saved) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let f = p.heap.import_copy(saved)
+        reload_wrong_arity(mut vm, mut p, mut cx, f)
+        process_end(mut vm.core, move p)
+    }
+}
+
+test "I13 a second prepare raises badarg and all callers wait until abort" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(one) = hold_wait(mut rt, f) else { assert false; return }
+    let .Some(two) = hold_wait(mut rt, f) else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        reload_as_helper(mut vm, mut p, cx.self_pid(), 0)
+        reload_purge_raises(mut vm, mut p, mut cx, "reload_candidatf", "prepare", "badarg")
+        process_end(mut vm.core, move p)
+    }
+    assert rt.run(10000) is .Idle && rt.is_alive(one) && rt.is_alive(two) && rt.receive().is_none()
+    hold_step(mut rt, "reload_candidate", "abort", false)
+    hold_value(mut rt, one)
+    hold_value(mut rt, two)
+    assert rt.receive().is_none()
+}
+
+test "I13 rebinding the held rows lets new calls enter the new unit" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    let .Some(next) = reload_begin_bytes(mut rt, 408, reload_version(97)) else { assert false; return }
+    reload_owner(rt.engine, next.1.unit, next.1.code)
+    reload_check(mut rt, next.0)
+    hold_step(mut rt, "reload_candidate", "complete", true)
+    hold_value(mut rt, pid)
+    reload_owner(rt.engine, next.1.unit, next.1.code)
+    reload_decide(mut rt, next.0, true)
+}
+
+test "I13 prepare does not turn a gone row into a waiting call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    let .Some(next) = reload_begin_bytes(mut rt, 408, reload_version(97)) else { assert false; return }
+    reload_decide(mut rt, next.0, false)
+    // Make the refused unit old for this check, preserving its GONE rows.
+    let _ = rt.engine.world.old.insert(next.1.module, next.1.unit)
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let saved = p.heap.import_copy(f)
+        assert enter_fun(vm.world, mut vm.core, mut p, mut cx, saved, 1, FINISH) is .To(RAISE)
+        assert p.heap.field(vm.core.failure.reason, 0).is(vm.core.atoms.ids.id(BADFUN))
+        assert p.heap.field(vm.core.failure.reason, 1) == saved
+        vm.core.failure = NO_FAILURE
+        process_end(mut vm.core, move p)
+    }
+}
+
+/// The first purge of `reload_candidate` is as it was: the record, the marks and the waiting caller.
+priv fn hold_intact(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid) {
+    let m = rt.engine.core.atoms.intern("reload_candidate")
+    let .Some(unit) = rt.engine.world.old.lookup(m) else { assert false; return }
+    if rt.engine.core.purging is .Some((module, recorded)) { assert module == m && recorded == unit } else { assert false }
+    let marked: u64 = 0
+    for i in 0..rt.engine.world.lambdas.len() {
+        let l = rt.engine.world.lambdas[i]
+        if l.unit == unit {
+            assert l.arity & HELD != 0
+            marked += 1
+        } else { assert l.arity & HELD == 0 }
+    }
+    assert marked > 0 && rt.engine.core.purge_waiters.contains(pid.raw()) && rt.engine.core.changes.is_empty()
+    assert rt.run(10000) is .Idle && rt.is_alive(pid) && rt.receive().is_none()
+    assert rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
+}
+
+test "purge_module raises notsup for any other caller and changes nothing" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    hold_intact(mut rt, pid)
+    rt.outside() { mut vm, mut cx =>
+        // An ordinary process, and then another of the helpers.
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        let q = process_new(vm.world, mut vm.core, FINISH)
+        reload_as_helper(mut vm, mut q, cx.self_pid(), 1)
+        for op in ["prepare", "prepare_on_load", "abort", "complete"] {
+            reload_purge_raises(mut vm, mut p, mut cx, "reload_candidate", op, "notsup")
+            reload_purge_raises(mut vm, mut p, mut cx, "reload_candidatf", op, "notsup")
+            reload_purge_raises(mut vm, mut q, mut cx, "reload_candidate", op, "notsup")
+        }
+        process_end(mut vm.core, move p)
+        process_end(mut vm.core, move q)
+    }
+    hold_intact(mut rt, pid)
+    hold_step(mut rt, "reload_candidate", "abort", false)
+    hold_value(mut rt, pid)
+}
+
+/// With nothing prepared there is nothing to abort or to complete.
+priv fn hold_nothing(mut rt: actor.Runtime<Vm, Process, Message, Fragment>) {
+    assert rt.engine.core.purging.is_none()
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        reload_as_helper(mut vm, mut p, cx.self_pid(), 0)
+        for op in ["abort", "complete"] {
+            reload_purge_raises(mut vm, mut p, mut cx, "reload_candidate", op, "badarg")
+            reload_purge_raises(mut vm, mut p, mut cx, "reload_candidatf", op, "badarg")
+        }
+        process_end(mut vm.core, move p)
+    }
+}
+
+test "a second prepare and a finish of another module raise badarg and keep the first purge" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_nothing(mut rt)
+    assert rt.engine.world.old.contains(rt.engine.core.atoms.intern("reload_candidate"))
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        reload_as_helper(mut vm, mut p, cx.self_pid(), 0)
+        for op in ["prepare", "prepare_on_load"] {
+            reload_purge_raises(mut vm, mut p, mut cx, "reload_candidate", op, "badarg")
+            reload_purge_raises(mut vm, mut p, mut cx, "reload_candidatf", op, "badarg")
+        }
+        for op in ["abort", "complete"] { reload_purge_raises(mut vm, mut p, mut cx, "reload_candidatf", op, "badarg") }
+        process_end(mut vm.core, move p)
+    }
+    hold_intact(mut rt, pid)
+    hold_step(mut rt, "reload_candidate", "abort", false)
+    hold_value(mut rt, pid)
+    hold_nothing(mut rt)
+}
+
+test "I7 the end of the code purger while a caller waits halts the system" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    hold_step(mut rt, "reload_candidate", "prepare", true)
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    assert rt.engine.core.halted.is_none() && rt.engine.core.slogan.is_none()
+    let host = rt.host()
+    let all = rt.engine.helpers(host)
+    let .Some(purger) = all.try_remove(0) else { assert false; return }
+    while all.try_remove(0) is .Some(h) { process_end(mut rt.engine.core, move h) }
+    let .Ok(who) = rt.spawn(move purger) else { assert false; return }
+    // It hears of this before its first instruction.
+    let reason = Fragment.of(atom(rt.engine.core.atoms.ids.id(KILL)))
+    assert rt.post(who, .Exit { from: host.raw(), link: false, alias: 0, urgent: false, reason: move reason })
+    let _ = rt.run(10000)
+    assert !rt.is_alive(who)
+    reload_system_exit(rt.engine, who, b"killed")
+    assert rt.is_alive(pid) && rt.receive().is_none()
+    assert rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
+}
+
+test "I7 even a normal return from spawn_system_process ends the system" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let m = rt.engine.core.atoms.ids.id(ERLANG)
+    let f = rt.engine.core.atoms.intern("self")
+    let p = rt.engine.start("erts_internal", "spawn_system_process", [Fragment.of(atom(m)), Fragment.of(atom(f)), Fragment.of(NIL)])
+    let .Ok(parent) = rt.spawn(move p) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(parent)
+    let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+    let h = Heap.new()
+    let t = h.import_copy(reply)
+    let .Some(child) = h.as_address(t) else { assert false; return }
+    assert !rt.is_alive(pid_of(child))
+    reload_system_exit(rt.engine, pid_of(child), b"normal")
+}
+
+test "I7 the host ends the purger while a caller waits" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(f) = hold_old(mut rt) else { assert false; return }
+    let .Some(who) = hold_request(mut rt, "reload_candidate", "prepare", true) else { assert false; return }
+    // Stop it between preparing the purge and returning the answer.
+    let host = rt.host()
+    assert rt.post(who, .Suspend { from: host.raw(), reference: 42 })
+    assert rt.run(10000) is .Idle && rt.is_alive(who)
+    assert rt.receive() is .Some(.Message(.Suspended { reference: 42 }))
+    let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
+    hold_intact(mut rt, pid)
+    assert rt.engine.core.halted.is_none() && rt.engine.core.slogan.is_none()
+    assert rt.kill(who) && !rt.is_alive(who)
+    reload_system_exit(rt.engine, who, b"killed")
+    assert rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
+}
+
+test "I7 an ordinary process can return or be killed by the host" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    for kill in [false, true] {
+        let p = rt.engine.start("erlang", "self", [])
+        let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+        if kill { assert rt.kill(pid) } else { assert rt.run(10000) is .Idle }
+        assert !rt.is_alive(pid) && rt.engine.core.halted.is_none() && rt.engine.core.slogan.is_none()
+    }
+}
+
+test "I7 an interpreter fault ends the system and a later kill leaves the status alone" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let host = rt.host()
+    let all = rt.engine.helpers(host)
+    let .Some(p) = all.try_remove(0) else { assert false; return }
+    p.pc = rt.engine.world.code.len().to_u32()
+    rt.engine.world.code.push(.Nothing)
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    assert rt.run(10000) is .Idle && rt.counters().faults == 1
+    reload_system_exit(rt.engine, pid, b"killed")
+    for q in move all {
+        let .Ok(other) = rt.spawn(move q) else { assert false; return }
+        assert rt.kill(other)
+        reload_system_exit(rt.engine, pid, b"killed")
+    }
+}
+
+/// Calls `retry_apply:Way(erlang, apply, Fun)` with a held fun, and aborts.
+priv fn reload_retry_apply(way: str) {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Ok(_) = try rt.engine.load(retry_old(), "") else { assert false; return }
+    let maker = rt.engine.start("retry_apply", "make", [])
+    let .Ok(made) = rt.spawn(move maker) else { assert false; return }
+    assert rt.run(10000) is .Idle && !rt.is_alive(made)
+    let .Some(.Message(.Result(saved))) = rt.receive() else { assert false; return }
+    let .Ok(m) = try rt.engine.load(retry_new(), "") else { assert false; return }
+    hold_step(mut rt, "retry_apply", "prepare", true)
+    let erlang = rt.engine.core.atoms.ids.id(ERLANG)
+    let p = rt.engine.start("retry_apply", way, [Fragment.of(atom(erlang)), Fragment.of(atom(APPLY)), saved.clone()])
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    assert rt.run(10000) is .Idle && rt.is_alive(pid) && rt.receive().is_none()
+    assert rt.peek(pid) is .Some(q) && q.waits
+    hold_step(mut rt, "retry_apply", "abort", false)
+    assert !rt.is_alive(pid)
+    let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
+    let h = Heap.new()
+    let value = h.import_copy(reply)
+    if way == "three" {
+        assert h.is_tuple(value) && h.size(value) == 1
+        value = h.field(value, 0)
+    }
+    assert h.is_tuple(value) && h.size(value) == 6 && h.field(value, 0).is(rt.engine.core.atoms.intern("old"))
+    for i in 1..6u64 { assert h.field(value, i) == count(i) }
+    assert rt.receive().is_none()
+}
+
+test "I13 abort retries a dynamic erlang:apply/2 that had paused" {
+    reload_retry_apply("two")
+    reload_retry_apply("two_body")
+}
+
+test "I13 abort retries a dynamic erlang:apply/3 that had paused" {
+    reload_retry_apply("three")
+    reload_retry_apply("three_last")
+}

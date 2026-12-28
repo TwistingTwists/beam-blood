@@ -1,0 +1,36 @@
+namespace vm
+
+test "I7 disposing of a runtime with unstarted helpers is quiet" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let first = rt.engine.first([])
+    let .Ok(init) = rt.spawn(move first) else { assert false; return }
+    let all = rt.engine.helpers(init)
+    for p in move all {
+        let .Ok(_) = rt.spawn(move p) else { assert false; return }
+    }
+    assert actor.Runtime.shutdown(move rt).exited == 7
+}
+
+test "I7 a host kill cannot change an earlier zero status" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let host = rt.host()
+    let all = rt.engine.helpers(host)
+    rt.engine.core.halted = .Some(0)
+    for p in move all {
+        let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+        assert rt.kill(pid)
+        assert rt.engine.core.halted == .Some(0) && rt.engine.core.slogan.is_none()
+    }
+}
+
+test "I7 the host can end a helper before its first turn" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let host = rt.host()
+    let all = rt.engine.helpers(host)
+    let .Some(p) = all.try_remove(0) else { assert false; return }
+    while all.try_remove(0) is .Some(h) { process_end(mut rt.engine.core, move h) }
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    assert rt.kill(pid) && rt.engine.core.halted == .Some(1)
+    let .Some(why) = rt.engine.core.slogan else { assert false; return }
+    assert std.slice.eq(why[..], b"System process <unknown> terminated: killed\n")
+}

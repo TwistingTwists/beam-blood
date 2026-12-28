@@ -36,7 +36,7 @@ priv fn identity(world: World, h: Heap, f: Term) -> Identity {
     let free = h.size(f).to_u32() - 1
     if lambda_of(world, h, f) is .Some(i) {
         let l = world.lambdas[i]
-        return Identity { module: l.module, function: if l.arity & GONE == 0 { .Some(l.function) } else { .None }, arity: l.arity & ~GONE, free, index: l.index, old_index: count(l.index.to_u64()), uniq: count(l.uniq), digest: world.flocks[l.flock.to_u64()].digest.clone() }
+        return Identity { module: l.module, function: if l.arity & GONE == 0 { .Some(l.function) } else { .None }, arity: l.arity & ~CALL_MARKS, free, index: l.index, old_index: count(l.index.to_u64()), uniq: count(l.uniq), digest: world.flocks[l.flock.to_u64()].digest.clone() }
     }
     let id = h.field(f, 0)
     Identity {

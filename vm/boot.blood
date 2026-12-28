@@ -42,6 +42,9 @@ pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {
     move p
 }
 
+/// Initial call of a boot helper. Unlike SYSTEM, spawn_system_process cannot set this.
+priv const BOOT_HELPER: u32 = 4_294_967_292
+
 /// The processes of the runtime system itself. They come right after the first one, in this order.
 pub fn Vm.helpers(mut vm: Vm, first: actor.Pid) -> Vec<Process> {
     let all: Vec<Process> = []
@@ -54,6 +57,7 @@ pub fn Vm.helpers(mut vm: Vm, first: actor.Pid) -> Vec<Process> {
         p.priority = priority
         p.settings.push(Setting { name: vm.core.atoms.ids.id(SYSTEM), value: 1 })
         call_first(mut vm.core, mut p, m, [])
+        p.set(BOOT_HELPER, p.initial)
         all.push(move p)
     }
     all

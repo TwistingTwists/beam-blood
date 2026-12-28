@@ -189,7 +189,7 @@ priv fn decode_fun(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
     if arity > 255 || free > 255 { return .None }
     let id = if lambda_like(world, module, index, version) is .Some(i) {
         let l = world.lambdas[i]
-        if l.arity != arity || l.free.to_u64() != free { return .None }
+        if (l.arity & ~CALL_MARKS) != arity || l.free.to_u64() != free { return .None }
         count(i)
     } else { stranger(mut h, module, index, arity, old[0], old[1], version) }
     let f = h.begin(KIND_FUN, free + 1)

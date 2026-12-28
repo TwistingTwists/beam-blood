@@ -36,7 +36,11 @@ impl actor.Engine<Process, Message, Fragment> for Vm {
         end_turn(mut me, mut process, mut cx, move outcome)
     }
 
-    fn terminate(mut me: Self, move process: Process) { process_end(mut me.core, move process) }
+    fn terminate(mut me: Self, move process: Process) {
+        // A kill by the host or a fault of the interpreter goes straight here, without [[perish]].
+        system_exit(me.world, mut me.core, process, atom(me.core.atoms.ids.id(KILLED)))
+        process_end(mut me.core, move process)
+    }
 }
 
 /// Gives the process what it needs from the scheduler.
@@ -109,7 +113,8 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
     std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
     if !me.core.hatching.is_empty() { hatch_out(mut me, mut cx) }
     if !me.core.changes.is_empty() {
-        change_world(mut me, mut process)
+        let wake = change_world(mut me, mut process)
+        for who in wake.keys_view() { signal(me.core.atoms.ids, mut me.core.blobs, mut cx, who, .Wake) }
         return .Yielded
     }
     if !me.core.brought.is_empty() {
@@ -342,14 +347,15 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
             }
             .Apply2 => {
                 let f = Term { word: core.x[0] }
-                // If this was itself called as a fun, the one behind its arguments may be that fun.
-                let behind = core.x[2]
+                // Behind the arguments are the fun or, for a dynamic call, both names.
+                let behind = (core.x[2], core.x[3])
                 if spread(world, mut core, mut p, Term { word: core.x[1] }) is .Some(n) {
                     return match enter_fun(world, mut core, mut p, mut cx, f, n, from) {
                         .Pause => {
                             core.x[1] = relisted(core, mut p.heap, n).word
                             core.x[0] = f.word
-                            core.x[2] = behind
+                            core.x[2] = behind.0
+                            core.x[3] = behind.1
                             .Pause
                         }
                         other => other
@@ -361,14 +367,15 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
             .Apply3 => {
                 let m = Term { word: core.x[0] }
                 let f = Term { word: core.x[1] }
-                let behind = core.x[3]
+                let behind = (core.x[3], core.x[4])
                 if m.as_atom() is .Some(module) && f.as_atom() is .Some(function) && spread(world, mut core, mut p, Term { word: core.x[2] }) is .Some(n) {
                     return match enter_export(world, mut core, mut p, mut cx, world.applied(module, function, n.to_u32()), from) {
                         .Pause => {
                             core.x[2] = relisted(core, mut p.heap, n).word
                             core.x[0] = m.word
                             core.x[1] = f.word
-                            core.x[3] = behind
+                            core.x[3] = behind.0
+                            core.x[4] = behind.1
                             .Pause
                         }
                         other => other
@@ -437,7 +444,11 @@ priv fn enter_fun(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                 for i in 0..l.free.to_u64() { core.x[arity + i] = p.heap.field(f, i + 1).word }
                 return .To(l.code)
             }
-            if l.arity == arity.to_u32() | GONE { return enter_stranger(world, mut core, mut p, cx.self_pid(), f, l.module, arity, from) }
+            if (l.arity & ~CALL_MARKS) == arity.to_u32() {
+                if l.arity & GONE != 0 { return enter_stranger(world, mut core, mut p, cx.self_pid(), f, l.module, arity, from) }
+                let _ = core.purge_waiters.insert(p.me, true)
+                return .Pause
+            }
         } else {
             let it = identity(world, p.heap, f)
             if it.arity.to_u64() == arity { return enter_stranger(world, mut core, mut p, cx.self_pid(), f, it.module, arity, from) }
