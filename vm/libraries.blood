@@ -541,12 +541,20 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         33 => resource_term(mut core, mut h, a.word, b.word)
         34 => {
             core.talk[SAID] = 0
-            if a.word != core.retiring && a.word & PORT == 0 && cx.is_alive(pid_of(a.word)) {
+            // A resource takes the number first, to have its own list right before anything can come of it.
+            if c.word == std.u64.MAX {
                 core.unique += 1
                 core.talk[SAID] = core.unique
-                core.library_watches.insert(core.unique, a.word)
+            } else if a.word != core.retiring && a.word & PORT == 0 && cx.is_alive(pid_of(a.word)) {
+                let number = c.word
+                if number == 0 {
+                    core.unique += 1
+                    number = core.unique
+                }
+                core.talk[SAID] = number
+                core.library_watches.insert(number, a.word)
                 // For a driver, its port hears of it.
-                signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Monitor { from: if b.word != 0 { b.word } else { HOST }, reference: core.unique })
+                signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Monitor { from: if b.word != 0 { b.word } else { HOST }, reference: number })
             }
         }
         35 => {

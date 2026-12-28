@@ -506,7 +506,6 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
         let why = p.heap.blobs.another(reason)
         signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }
-    for w in p.watching { if w.target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
     // Local monitors share one walk. A callback may send to a later watcher or cancel its watch.
     for w in p.watched {
         if w.from == HOST {
@@ -516,6 +515,8 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
             signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.from, .Down { reference: w.reference, reason: move why })
         }
     }
+    // After the DOWN messages: where a mailbox is small, those must not find it full of these.
+    for w in p.watching { if w.target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
 }
 /// The same for a port, which can last longer than others know of it.
 priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {

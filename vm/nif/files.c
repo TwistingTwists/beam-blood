@@ -333,12 +333,6 @@ static void stop_waiting(struct Driver *driver, int fd)
     add(&t, "Driver does not implement stop_select callback (event=%d, private=%p)!\n", fd, NULL);
     log_and_free(&t);
 }
-static void stop_object(struct Resource *r, int fd, bool direct)
-{
-    struct enif_environment_t *env = callback_environment(r->type->library);
-    r->type->does.stop(env, r->bytes, fd, direct);
-    enif_free_env(env);
-}
 
 /* What has happened to a file, and to whom that has to be said. */
 struct Ready { struct File file; enum { STOPPED, CLOSED, LEFT, READY } what; };
@@ -487,7 +481,7 @@ EXPORT int enif_select_x(ErlNifEnv *env, ErlNifEvent fd, int flags, void *at, co
     bool stop = flags & ERL_NIF_SELECT_STOP, on = !(flags & (ERL_NIF_SELECT_STOP | ERL_NIF_SELECT_CANCEL));
     if (fd < 0) return IMPOSSIBLE | ERL_NIF_SELECT_INVALID_EVENT;
     if (too_large(fd)) return log_too_large(object_selects(r, fd, flags, message), fd), IMPOSSIBLE | ERL_NIF_SELECT_INVALID_EVENT;
-    if (!r->type->does.stop) return IMPOSSIBLE | ERL_NIF_SELECT_FAILED;
+    if (!can_stop(r)) return IMPOSSIBLE | ERL_NIF_SELECT_FAILED;
     /* Made without the lock, because that may have to wait for the engine. */
     struct File new = {0};
     if (on) {

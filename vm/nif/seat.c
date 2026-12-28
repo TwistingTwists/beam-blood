@@ -566,8 +566,10 @@ Word vm_nif_open(const char *path, unsigned char *why, size_t room, Word *about,
     l->handle = handle;
     l->entry = entry;
     l->users = 1;
+    lock_registry();
     l->next = libraries;
     libraries = l;
+    unlock_registry();
     about[0] = (Word)entry->major;
     about[1] = (Word)entry->minor;
     about[2] = (Word)(entry->num_of_funcs < 0 ? 0 : entry->num_of_funcs);
@@ -593,15 +595,22 @@ Word vm_nif_function(Word library, Word i, unsigned char *to, size_t room, Word 
 /* Whose module it is now. */
 void vm_nif_adopt(Word library, Word module) { ((struct Library *)library)->module = module; }
 
+void library_keep(struct Library *l) { __atomic_add_fetch(&l->users, 1, __ATOMIC_RELAXED); }
+
 /* Nobody needs the library any more, except perhaps its own resources and threads. */
 void library_done(struct Library *l)
 {
-    if (__atomic_sub_fetch(&l->users, 1, __ATOMIC_ACQ_REL) > 0) return;
+    lock_registry();
+    if (__atomic_sub_fetch(&l->users, 1, __ATOMIC_ACQ_REL) > 0) {
+        unlock_registry();
+        return;
+    }
     for (struct Library **at = &libraries; *at; at = &(*at)->next)
         if (*at == l) {
             *at = l->next;
             break;
         }
+    unlock_registry();
     if (l->begun) {
         if (l->on_unload_thread) l->on_unload_thread(l->data);
         struct enif_environment_t *env = callback_environment(l);
@@ -616,7 +625,9 @@ void vm_nif_close(Word library) { library_done((struct Library *)library); }
 /* The next library after `library`, from 0 on, that wants to be told when everything ends. */
 Word vm_nif_last_words(Word library)
 {
+    lock_registry();
     struct Library *l = library ? ((struct Library *)library)->next : libraries;
     while (l && !l->on_halt) l = l->next;
+    unlock_registry();
     return (Word)l;
 }

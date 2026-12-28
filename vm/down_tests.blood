@@ -23,3 +23,30 @@ priv fn final_watch(queued: bool) {
 
 test "I11 an installed native watch is claimed on exit" { final_watch(false) }
 test "I11 a native watch queued in the last turn is claimed on exit" { final_watch(true) }
+
+/// Two processes monitor each other, and an embedder lets a mailbox hold one message. When one ends, the DOWN message has to
+/// get that place, not the message that ends its monitor of the other.
+test "I11 a DOWN goes before the end of a monitor when a mailbox is small" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100, mailbox_capacity: 1 })
+    let watcher = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    // Whom it watches only shows in the message, so any number does.
+    watcher.watching.push(Watch { reference: 5, target: 1, name: NO_NAME, is_alias: false, urgent: false })
+    let .Ok(there) = rt.spawn(move watcher) else { assert false; return }
+    let ending = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    ending.doom = .Some(atom(NORMAL))
+    ending.watched.push(Watcher { from: there.raw(), reference: 5 })
+    ending.watching.push(Watch { reference: 9, target: there.raw(), name: NO_NAME, is_alias: false, urgent: false })
+    let .Ok(_) = rt.spawn(move ending) else { assert false; return }
+    // What the first one has at the end of its turn, after it has taken in everything.
+    assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        if p.doom.is_some() { perish(vm.world, mut vm.core, mut p, mut cx) } else {
+            p.me = cx.self_pid().raw()
+            hear(vm.world, mut vm.core, mut p, mut cx)
+            vm.core.output.clear()
+            vm.core.output.push(p.inbox.len().to_u8())
+            .Waiting
+        }
+    } is .Idle
+    assert rt.engine.core.output.len() == 1 && rt.engine.core.output[0] == 1
+    let _ = actor.Runtime.shutdown(move rt)
+}

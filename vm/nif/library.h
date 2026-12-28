@@ -151,6 +151,8 @@ enum {
 enum { DO_CALL = 1, DO_LOAD, DO_UPGRADE, DO_UNLOAD, DO_RELEASE, DO_DOWN, DO_HALT, DO_DRIVE };
 
 #define QUESTION 8
+/* As the third argument of `ASK_MONITOR`: only the number for one is wanted. */
+#define ONLY_NUMBER (~(Word)0)
 struct Question {
     int what;
     struct enif_environment_t *env;
@@ -211,6 +213,7 @@ struct enif_resource_type_t {
     int users;
     /* Whether it has functions, which need the code of the library. */
     bool holds;
+    bool retired;
 };
 struct Resource {
     struct enif_resource_type_t *type;
@@ -226,7 +229,12 @@ struct Resource {
 static inline struct Resource *resource_of(void *at) { return (struct Resource *)((char *)at - offsetof(struct Resource, bytes)); }
 void release(struct Resource *r);
 void watch_ended(Word number, ERL_NIF_TERM pid);
+void library_keep(struct Library *l);
 void library_done(struct Library *l);
+void lock_registry(void);
+void unlock_registry(void);
+bool can_stop(struct Resource *r);
+void stop_object(struct Resource *r, int fd, bool direct);
 /* The module of the library is gone. Its types end with their last resource. */
 void end_types(struct Library *l);
 void settle_types(struct Library *l, bool worked);

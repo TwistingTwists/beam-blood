@@ -74,9 +74,9 @@ for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
   release=$(otp_info 'erlang:system_info(otp_release)')
   run "otp-$release" "$root/compat/otp/boot.py"
-  run "native-$release" "$root/compat/otp/compare.py" native drivers programs secrets encodings
-  run "native-collecting-$release" env HEAP=0 ROOM=60 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings
-  run "native-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings
+  run "native-$release" "$root/compat/otp/compare.py" native drivers programs secrets encodings down_order notices
+  run "native-collecting-$release" env HEAP=0 ROOM=60 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings down_order notices
+  run "native-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings down_order notices
   run "otp-compiler-$release" "$root/compat/otp/compile.py"
   run "otp-tests-$release" env LIBRARIES=otp "$root/compat/atomvm/run.py"
   run "otp-tests-short-turns-$release" env LIBRARIES=otp BUDGET=7 "$root/compat/atomvm/run.py"

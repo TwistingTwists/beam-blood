@@ -30,7 +30,11 @@ LIBRARY = ["lists", "maps", "string", "binary", "trees", "small", "rand", "more"
 STATEFUL = ["tables", "streams", "disk", "cells", "packets", "expressions", "mistakes", "ram", "traces", "native", "drivers", "programs", "frames"]
 # Those need applications of OTP that have libraries, `crypto` and `asn1`, so they run in a system that has booted.
 BOOTED = ["secrets", "encodings", "sockets", "bare_sockets"]
-PARTS = ["one", "two", "three", "operators", "text", "terms", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED]
+# Programs with libraries of their own, which say with `start` what they have seen.
+PROGRAMS = ["down_order", "notices"]
+# Those of them that load code while they run, so they run in a system that has booted, too.
+BOOTED_PROGRAMS = ["notices"]
+PARTS = ["one", "two", "three", "operators", "text", "terms", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED, *PROGRAMS]
 OF_PROCESSES = {"cases", "random", "binaries"}
 # OTP reports there about processes that crash, too.
 QUIET = ["-noshell", "-kernel", "logger_level", "none"]
@@ -79,7 +83,12 @@ def main():
             # One that is locked as a whole and never unloaded, and one that is not called what its file is.
             library_of("driver.c", "locked", "-DNAME=locked", "-DFLAGS=0")
             library_of("driver.c", "misnamed", "-DNAME=other")
-        if "native" in (sys.argv[1:] or PARTS): library_of("native.c", "library")
+        if {"native", "down_order"} & set(sys.argv[1:] or PARTS): library_of("native.c", "library")
+        if "notices" in (sys.argv[1:] or PARTS):
+            ENV["NOTICES"] = work
+            library_of("notices.c", "notices")
+            for name, *flags in [("churn_a", "-DCHURN"), ("churn_b", "-DCHURN"), ("churn_nodown", "-DCHURN", "-DNO_DOWN"), ("false", "-DOF_FALSE")]:
+                library_of("notices.c", name, *flags)
         if {"native", "drivers"} & set(sys.argv[1:] or PARTS):
             # And what the header here says about memory has to be what that one says.
             said = []
@@ -97,7 +106,7 @@ def main():
             """The command that runs a function of a module in a system that has booted, or on the VM alone."""
             call = [*QUIET, "-pa", work, "-s", module, function, "-s", "init", "stop"]
             if side == "otp": return ["erl", *call]
-            if module in BOOTED: return [vm, *flags, "--", "-root", root, "-bindir", ENV["BINDIR"], "-progname", "erl", "--", "-home", os.environ["HOME"], "--", *call]
+            if module in BOOTED + BOOTED_PROGRAMS: return [vm, *flags, "--", "-root", root, "-bindir", ENV["BINDIR"], "-progname", "erl", "--", "-home", os.environ["HOME"], "--", *call]
             return [vm, "-pa", work, *paths, "--otp", release, version, *flags, *(["--stats"] if function == "binaries" else []), module, function]
 
         def place(side):
@@ -111,14 +120,16 @@ def main():
                 yield subprocess.run(started(side, module, "again"), cwd=place("again"), env=chosen, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode("utf8", "replace").split("\n")
 
         def run(part, own):
-            module = "processes" if part in OF_PROCESSES else "library" if part in LIBRARY else part if part in STATEFUL + BOOTED else "calls"
+            module = "processes" if part in OF_PROCESSES else "library" if part in LIBRARY else part if part in STATEFUL + BOOTED + PROGRAMS else "calls"
             # What the VM says there about processes that crash is not part of the answer, and what programs say there comes at any time.
-            done = subprocess.run(started("own" if own else "otp", module, part), cwd=place("own" if own else "otp"), env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE if own and part in OF_PROCESSES | set(STATEFUL + BOOTED) or part == "programs" else subprocess.STDOUT)
+            done = subprocess.run(started("own" if own else "otp", module, "start" if part in PROGRAMS else part), cwd=place("own" if own else "otp"), env=ENV if own or part not in BOOTED_PROGRAMS else {**ENV, "STOCK": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE if own and part in OF_PROCESSES | set(STATEFUL + BOOTED + PROGRAMS) or part == "programs" else subprocess.STDOUT)
             lines = done.stdout.decode("utf8", "replace").replace("\r", "").rstrip("\n").split("\n")
-            if own and part in BOOTED:
+            if own and part in BOOTED + BOOTED_PROGRAMS:
                 if done.returncode: sys.stderr.write(f"the VM did not finish '{part}': status {done.returncode}\n")
             elif own and lines.pop() != "result ok": sys.stderr.write(f"the VM did not finish '{part}': status {done.returncode}\n" + "\n".join(lines[-2:]) + "\n")
             if own and part == "binaries" and b" 0 long binaries left" not in done.stderr: lines.append(done.stderr.decode().rstrip().split("\n")[-1])
+            # Stock OTP may warn on the same output about libraries that the computer lacks.
+            if part in PROGRAMS: lines = [l for l in lines if l.startswith("{")]
             return lines
 
         parts = sys.argv[1:] or PARTS
