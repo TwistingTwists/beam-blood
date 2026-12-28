@@ -305,6 +305,12 @@ Known, and not hidden by the tests above:
   every row, where the BEAM looks at a range.
 - **The constants of a purged module stay**, those that do not fit in a word, unless a module with the same ones is loaded later. So does every value that
   `persistent_term` ever had. The BEAM looks for whoever still uses one of them. The code itself makes room for other modules.
+- **Refusing an `on_load` takes effect at once.** After `erlang:finish_after_on_load(M, false)` every function that the refused code has handed out
+  raises `badfun`, or `undef` if no version of the module is loaded. On the BEAM they work until the code purger has cleaned up. OTP's `erts_code_purger`
+  does that right after this call, so only a program that calls this internal function itself can tell.
+- **An older version that is accepted late becomes the current one.** This takes a version that waits for its `on_load`, a newer one without `on_load` that
+  is published in the meantime, and then a yes to the older one. On the BEAM the module's exported functions are `undef` after that. OTP's code server looks for a
+  waiting version before it loads another, so this too needs direct calls of internal functions, `erlang:finish_loading/1` and `erlang:finish_after_on_load/2`.
 - **A native library or a driver can crash this VM**, as it can crash the BEAM. Nothing here protects from that.
 - **What a driver can tell apart**: long data may reach `outputv` in fewer or more pieces, if it had been cut out of longer binaries. The numbers of ports
   are larger, for they share them with processes. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
