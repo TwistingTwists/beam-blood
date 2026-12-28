@@ -274,3 +274,14 @@ test "full map hash collisions survive insertion, replacement, deletion and one-
     for k in [a, b, near] { m = map_remove(vm.world, vm.core, mut h, m, k) }
     assert h.equal(m, start, true)
 }
+
+test "a later key in a full hash collision goes between its neighbours" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let node = h.tuple([count(0), count(1), count(10), count(3), count(30)])
+    let added = false
+    let result = tree_put(vm.world, vm.core, mut h, node, CROWD, 0, count(2), count(20), mut added)
+    assert added
+    let expected = h.tuple([count(0), count(1), count(10), count(2), count(20), count(3), count(30)])
+    assert h.equal(result, expected, true)
+}
