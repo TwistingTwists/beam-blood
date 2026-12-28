@@ -96,6 +96,7 @@ for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
   release=$(otp_info 'erlang:system_info(otp_release)')
   run "sockets-$release" "$root/compat/otp/compare.py" sockets
+  if [ "$(uname -s)" = Linux ]; then run "interfaces-$release" "$root/compat/otp/interfaces.py"; fi
   run "secure-$release" "$root/compat/otp/secure.py"
   run "sockets-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" sockets
   run "sockets-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" sockets

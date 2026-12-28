@@ -11,9 +11,12 @@ print(Module, Rounds) ->
 
 %% The steps in the environment variable AGAIN: the hash, and what it is of. The whole round is done for each.
 again(Module) ->
+    %% compare.py sets BUMP to ask once more with another number of reductions left.
+    Bump = list_to_integer(os:getenv("BUMP", "0")),
     [begin
         [_, Number] = string:lexemes(Step, " "),
         N = list_to_integer(Number),
+        Bump > 0 andalso erlang:bump_reductions(Bump),
         erlang:display(hd([{erlang:phash2(Said, 1 bsl 32), F, Said} || {F, M, Said} <- Module:one_round(N div 100), M =:= N]))
     end || Step <- string:lexemes(os:getenv("AGAIN"), ",")],
     ok.

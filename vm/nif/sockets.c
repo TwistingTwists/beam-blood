@@ -1895,7 +1895,7 @@ enum { I_ADDRESS = 1, I_BROADCAST, I_DESTINATION, I_MTU, I_NETMASK, I_FLAGS, I_H
 #define GOES_DOWN 0x100u
 static uint32_t interface_flags(unsigned f)
 {
-    return (f & IFF_UP ? 1u : 0) | (f & IFF_BROADCAST ? 2u : 0) | (f & IFF_LOOPBACK ? 4u : 0) | (f & IFF_POINTOPOINT ? 8u : 0) | (f & IFF_RUNNING ? 16u : 0)
+    return (f & IFF_UP ? 1u : 0) | (f & IFF_BROADCAST ? 2u : 0) | (f & IFF_LOOPBACK ? 4u : 0) | (f & IFF_POINTOPOINT ? 8u : 0) | (f & IFF_UP ? 16u : 0) /* as OTP has it: running is what is up */
         | (f & IFF_MULTICAST ? 32u : 0);
 }
 static void put_interface_address(struct Bytes *b, int code, const struct sockaddr *a)
@@ -1940,8 +1940,32 @@ static ssize_t all_interfaces(char **to)
     freeifaddrs(all);
     return say_ok(&b, to, 64);
 }
-static ssize_t list_interfaces(char **to)
+static ssize_t list_interfaces(struct Socket *s, char **to)
 {
+#ifdef __linux__
+    /* As OTP asks: Linux answers once for each IPv4 address, with its label, so an interface without one is not named. prim_inet
+     * leaves out what comes twice. It is the socket that knows which network namespace it is in. */
+    struct ifconf c = {0};
+    char *at = NULL;
+    for (int size = 4096;; size *= 2) {
+        char *more = realloc(at, (size_t)size);
+        if (!more) return free(at), refuse(ENOMEM, to);
+        c.ifc_buf = at = more, c.ifc_len = size;
+        if (ioctl(s->fd, SIOCGIFCONF, &c) < 0) {
+            int code = errno;
+            return free(at), refuse(code, to);
+        }
+        if (c.ifc_len < size / 2) break;
+    }
+    struct Bytes b = {0};
+    for (size_t i = 0; i < (size_t)c.ifc_len / sizeof(struct ifreq); i++) {
+        const char *name = c.ifc_req[i].ifr_name;
+        put(&b, name, strnlen(name, IFNAMSIZ)), put1(&b, 0);
+    }
+    free(at);
+    return say_ok(&b, to, 64);
+#else
+    (void)s;
     struct ifaddrs *all;
     if (getifaddrs(&all)) return refuse(errno, to);
     struct Bytes b = {0};
@@ -1954,6 +1978,7 @@ static ssize_t list_interfaces(char **to)
     }
     freeifaddrs(all);
     return say_ok(&b, to, 64);
+#endif
 }
 /* The name of an interface. What is too long is the name of none, but of no use to the system either. */
 static bool take_interface(struct Input *in, struct ifreq *about)
@@ -2030,7 +2055,7 @@ static ssize_t get_interface(struct Socket *s, struct Input in, char **to)
         case I_FLAGS:
             put1(&b, I_FLAGS);
             if (ioctl(s->fd, SIOCGIFFLAGS, &r)) put4(&b, 0);
-            else put4(&b, interface_flags((unsigned short)r.ifr_flags) | (r.ifr_flags & IFF_UP ? 0 : GOES_DOWN));
+            else put4(&b, interface_flags((unsigned short)r.ifr_flags));
             continue;
         case I_HARDWARE: {
 #ifdef __linux__
@@ -2125,7 +2150,7 @@ static ssize_t control(ErlDrvData data, unsigned command, char *from, size_t siz
     case SERVICE_NAMED: return find_service(in, true, to);
     case SERVICE_AT: return find_service(in, false, to);
     case ALL_INTERFACES: return all_interfaces(to);
-    case LIST_INTERFACES: return list_interfaces(to);
+    case LIST_INTERFACES: return list_interfaces(s, to);
     case GET_INTERFACE: return get_interface(s, in, to);
     case SET_INTERFACE: return set_interface(s, in, to);
     }

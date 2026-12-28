@@ -57,6 +57,13 @@ def unequal(work, part, otp, own):
             left, right = [], []
 
 
+def only_later_lines(otp, own):
+    """Whether two answers in full differ in nothing but their hashes and source lines that OTP names later than the VM.
+    OTP ends what it displays with a carriage return."""
+    a, b = (re.split(r"\{line,(\d+)\}", x.rstrip("\r").partition(",")[2]) for x in (otp, own))
+    return len(a) == len(b) and a[::2] == b[::2] and all(int(x) >= int(y) for x, y in zip(a[1::2], b[1::2]))
+
+
 def main():
     work = tempfile.mkdtemp(prefix="otp-compare-")
     try:
@@ -113,11 +120,18 @@ def main():
             """A directory of its own for this side, which files are written to."""
             return tempfile.mkdtemp(prefix=side, dir=work)
 
-        def in_full(calls, module):
-            """What both sides say in full about these calls."""
-            chosen = {**ENV, "AGAIN": ",".join(calls)}
-            for side in ("otp", "own"):
+        def in_full(calls, module, sides=("otp", "own"), **more):
+            """What these sides say in full about these calls."""
+            chosen = {**ENV, "AGAIN": ",".join(calls), **more}
+            for side in sides:
                 yield subprocess.run(started(side, module, "again"), cwd=place("again"), env=chosen, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode("utf8", "replace").split("\n")
+
+        def said_by_otp(module, name, otp, own, first):
+            """Whether OTP itself gives the VM's whole answer with another number of reductions left. A built-in function that
+            gives up its turn and then fails is said to have failed on the line of the next call: `iolist_to_binary` does with
+            100 of 4000 reductions or fewer left (`IOL2B_RESCHED_REDS` in `erl_iolist.c`)."""
+            if not own.startswith("{" + first + ",") or not only_later_lines(otp, own): return False
+            return any(next(in_full([name], module, ("otp",), BUMP=str(n)))[0].rstrip("\r") == own.rstrip("\r") for n in range(150, 4000, 350))
 
         def run(part, own):
             module = "processes" if part in OF_PROCESSES else "library" if part in LIBRARY else part if part in STATEFUL + BOOTED + PROGRAMS else "calls"
@@ -160,6 +174,10 @@ def main():
                         if w[0].startswith("{" + first[w[2]] + ",") or w[2] in waits and w[0] == w[1]: again += 1
                         else: wrong.append(w)
                 wrong += [(name, name, name) for name in names[1000:]]
+                for w in [w for w in wrong if len(w) == 3 and part in STATEFUL + BOOTED]:
+                    if said_by_otp(part, w[2], w[0], w[1], first[w[2]]):
+                        wrong.remove(w)
+                        again += 1
             for line, here, *name in wrong: different[name[0].split(" ")[0] if name else re.match(r"\{(\{[^}]*\}|[^,]*)", line)[1] if line[:1] == "{" else "?"].append((line, here))
         for what, found in sorted(different.items(), key=lambda d: -len(d[1])):
             print(f"{what}: {len(found)}")

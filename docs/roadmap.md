@@ -78,18 +78,25 @@ of that case with OTP that runs in `vm/check.sh` from then on. A gap that stays 
 
 **Finished when** the first three hold, the fourth compiles, boots and has its list, and the gate is passed.
 
+**Where it stands.** Stage 2 is done, on Linux on x86-64 as well as on macOS. Stage 1 works, measured on macOS: of the tests of Elixir's own
+suites 456 of 456 of `ex_unit`, 278 of 278 of `iex`, 7,444 of 7,445 of `elixir` and 925 of 928 of `mix` have the same result as on OTP. The one
+of `elixir` needs the native records of OTP 29, the three of `mix` depend on the order in which a table is walked. Stages 3 and 4 are under way.
+
+**What comes after it, in this order:** a compiler from `.beam` code to x86-64, a first part of 0.7 that exists as a patch, then several cores
+(0.5), then other nodes and OTP's own suites (0.6). The compiler moved to the front because the final test needs speed first.
+
 ### The gate of 0.4
 
 One core on both sides: the BEAM runs with one scheduler.
 
-| Measured | To pass |
-| --- | --- |
-| Processes, messages and sequential code, the 28 programs of 0.2 | At most 10% slower than in 0.3, each of the two means |
-| Compiling Elixir's own application `elixir` with Elixir | At most 2.5 times the BEAM without JIT |
-| The memory that takes at its highest point | At most 2 times the BEAM |
-| Making, calling and purging a module, 20,000 times | The last 1,000 take no more memory than the first 1,000 |
-| 100 bytes there and back through `gen_tcp` on one computer, and 1 GB in one direction | At most 1.5 times the BEAM without JIT, each |
-| A page of a Phoenix application over HTTP, without a database | At most 2 times the BEAM without JIT |
+| Measured | To pass | Result |
+| --- | --- | --- |
+| Processes, messages and sequential code, the 28 programs of 0.2 | At most 10% slower than in 0.3, each of the two means | Not measured yet |
+| Compiling Elixir's own application `elixir` with Elixir | At most 2.5 times the BEAM without JIT | Not measured yet |
+| The memory that takes at its highest point | At most 2 times the BEAM | Not measured yet |
+| Making, calling and purging a module, 20,000 times | The last 1,000 take no more memory than the first 1,000 | They do not |
+| 100 bytes there and back through `gen_tcp` on one computer, and 1 GB in one direction | At most 1.5 times the BEAM without JIT, each | There and back 1.2. One direction **1.7: missed so far** |
+| A page of a Phoenix application over HTTP, without a database | At most 2 times the BEAM without JIT | Not measured yet |
 
 **Would stop the project** if the memory that Elixir's compiler needs here did not fit where the BEAM's fits, or if one core turned out so slow that
 the application cannot be compiled within a day.

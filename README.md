@@ -26,7 +26,8 @@ scripts/verify.sh                             # everything, ten minutes or more;
 bench/run.sh                                  # about 10 minutes, on a quiet machine
 ```
 
-macOS on Apple silicon is the only platform it has been run on.
+It runs on macOS on Apple silicon and on Linux on x86-64 with glibc. On Linux [a few comparisons](vm/README.md) with OTP differ because of OTP
+itself.
 
 **The comparison with Erlang/OTP** is `vm/check.sh`. It runs unmodified `.beam` files on this VM and on the installed OTP and fails if an answer
 differs. It wants `erl` of OTP 28 or 29 and `elixir` on `PATH`, and the two setup lines above to have run once:
