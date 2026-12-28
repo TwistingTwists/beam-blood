@@ -3,16 +3,24 @@
 #define VM_NIF_ADDRESSES_H
 
 #include "functions.h"
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+
+/* Both the flag table and prim_net's interface mask use this BSD flag. */
+#ifndef IFF_SIMPLEX
+#define IFF_SIMPLEX 0
+#endif
 
 struct Address { union { struct sockaddr any; struct sockaddr_in v4; struct sockaddr_in6 v6; struct sockaddr_storage room; } at; socklen_t size; };
 
 /* Reads an address in which `prim_socket` has already filled in what was left out. */
 bool read_address(ErlNifEnv *env, ERL_NIF_TERM t, struct Address *to);
 bool read_v4(ErlNifEnv *env, ERL_NIF_TERM t, struct in_addr *to);
+bool read_v6(ErlNifEnv *env, ERL_NIF_TERM t, struct in6_addr *to);
 ERL_NIF_TERM write_address(ErlNifEnv *env, const struct sockaddr *a, size_t size);
 ERL_NIF_TERM write_v4(ErlNifEnv *env, const struct in_addr *a);
+ERL_NIF_TERM write_v6(ErlNifEnv *env, const struct in6_addr *a);
 /* The family is an atom, if it is one that OTP has a name for. */
 bool read_family(ErlNifEnv *env, ERL_NIF_TERM t, int *to);
 ERL_NIF_TERM write_family(ErlNifEnv *env, int family);

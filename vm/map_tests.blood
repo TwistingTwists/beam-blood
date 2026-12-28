@@ -41,23 +41,27 @@ priv fn check_map(vm: Vm, mut h: Heap, m: Term, model: [Entry], mut seed: u64) {
     assert h.equal(m, other, true) && h.equal(m, other, false)
     assert compare(vm.world, vm.core.atoms, h, m, other, true) is .Equal
     assert term_hash(h, m) == term_hash(h, other)
+    assert map_hash(vm.world, vm.core.limits, h, m) == map_hash(vm.world, vm.core.limits, h, other)
     let first = h.export_flat(m)
     assert first == h.export_flat(other)
     let sorted = sorted_entries(vm.world, vm.core.atoms, h, m, 0)
     for i in 1..sorted.len() { assert compare(vm.world, vm.core.atoms, h, sorted[i - 1].key, sorted[i].key, true) is .Less }
     if !h.is_tree(m) { return }
     // In portions, each from where the last one ended.
-    let least: u64 = 0
+    let path: u64 = 0
     let i: u64 = 0
     let more = true
     while more {
         let some: Vec<Entry> = []
-        more = !gather(h, h.field(m, 1), FIRST_SHIFT, least, 1 + next(mut seed) % 9, mut some)
+        match page(h, h.field(m, 1), FIRST_SHIFT, path, false, 1 + next(mut seed) % 9, mut some) {
+            .Invalid => assert false
+            .Done => more = false
+            .More(rest) => path = rest
+        }
         for e in some {
             assert e.key.word == all[i].key.word && e.value.word == all[i].value.word
             i += 1
         }
-        if more { least = term_hash(h, some[some.len() - 1].key) + 1 }
     }
     assert i == all.len()
 }
@@ -69,7 +73,7 @@ test "a map has what was put and not removed, whichever way it got there" {
         let vm = Vm.new()
         let h = Heap.new()
         let keys: Vec<Term> = []
-        // Some that no level of the tree can tell apart, and some that only the last levels can.
+        // Include groups of keys that collide under the separate 56-bit NIF hash.
         let hash = next(mut seed) >> 8
         for t in with_hash(hash) { keys.push(t) }
         for t in with_hash(hash ^ 1 + round % 7) { keys.push(t) }
@@ -217,4 +221,56 @@ test "a key has one hash, however deep the calls go that find it" {
         assert hash_parts(h, t, 77, HASH_NESTED) == hash_listed(h, t, 77)
         if is_pointer(t.word) { assert term_hash(h, t) == listed >> 64 - HASH_BITS }
     }
+}
+
+test "full map hash collisions survive insertion, replacement, deletion and one-entry pages" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    // The x64 OTP internal hash of {19,20} is also that of this small integer.
+    let a = small(423_851_029_670_764_506)
+    let b = h.tuple([count(19), count(20)])
+    let near = small(43_598_437_084_729_107)
+    let hash = map_hash(vm.world, vm.core.limits, h, a)
+    assert hash == map_hash(vm.world, vm.core.limits, h, b)
+    assert hash != map_hash(vm.world, vm.core.limits, h, near)
+    assert hash >> 4 == map_hash(vm.world, vm.core.limits, h, near) >> 4
+    let entries: Vec<Entry> = []
+    for i in 0..40u64 { entries.push(Entry { key: count(i), value: count(i) }) }
+    let unique = true
+    let start = map_of(vm.world, vm.core, mut h, entries.clone(), mut unique)
+    let m = start
+    for k in [b, near, a] {
+        entries.push(Entry { key: k, value: k })
+        m = map_put(vm.world, vm.core, mut h, m, k, k)
+    }
+    let other = map_of(vm.world, vm.core, mut h, move entries, mut unique)
+    assert unique && h.equal(m, other, true)
+    let root = h.field(m, 1)
+    for backwards in [false, true] {
+        let path: u64 = 0
+        let seen: u64 = 0
+        let buckets: u64 = 0
+        loop {
+            let part: Vec<Entry> = []
+            let result = page(h, root, FIRST_SHIFT, path, backwards, 1, mut part)
+            seen += part.len()
+            if part.len() > 1 {
+                buckets += 1
+                assert part.len() == 2
+                assert part[0].key == (if backwards { b } else { a })
+                assert part[1].key == (if backwards { a } else { b })
+            }
+            match result {
+                .Done => break
+                .More(rest) => path = rest
+                .Invalid => assert false
+            }
+        }
+        assert seen == 43 && buckets == 1
+    }
+    let changed = map_put(vm.world, vm.core, mut h, m, b, count(7))
+    assert map_get(vm.world, vm.core, h, changed, b) is .Some(v) && v == count(7)
+    assert map_get(vm.world, vm.core, h, m, b) is .Some(v) && v == b
+    for k in [a, b, near] { m = map_remove(vm.world, vm.core, mut h, m, k) }
+    assert h.equal(m, start, true)
 }

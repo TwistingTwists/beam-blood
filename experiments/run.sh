@@ -43,9 +43,16 @@ run() {
 accepted() {
   enter accepted
   limit "$blood" build "$name.main" -o ./program > built 2>&1
+  status=$?
   symbol=$(want unlinked)
   if [ -n "$symbol" ]; then
-    grep -q "\"_*$symbol\", referenced from" built || differ "expected $symbol to be missing, got: $(head -3 built)"
+    # The linker may report other missing symbols first. Require this one, on a failed link.
+    if [ "$status" = 0 ] || [ -x program ]; then
+      differ "expected $symbol to be missing, but the build succeeded"
+    elif ! grep -q "\"_*$symbol\", referenced from" built &&
+         ! grep -Fxq "ld.lld: error: undefined symbol: $symbol" built; then
+      differ "expected $symbol to be missing, got: $(head -3 built)"
+    fi
   elif [ -x program ]; then run
   else differ "accepted.blood does not build: $(head -3 built)"
   fi

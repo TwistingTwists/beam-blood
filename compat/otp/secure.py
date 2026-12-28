@@ -24,7 +24,7 @@ def main():
             vm = os.path.join(work, "vm")
             built = subprocess.run([os.path.join(ROOT, "scripts", "blood"), "--db", os.path.join(work, "db"), "build", "vm.cli.main", "-o", vm], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if built.returncode: sys.exit(built.stdout.decode())
-        there, release = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s", [code:root_dir(), erlang:system_info(otp_release)]), halt().'], env=ENV, stdout=subprocess.PIPE, check=True).stdout.decode().rsplit(" ", 1)
+        there, release = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s", [code:root_dir(), erlang:system_info(otp_release)]), halt().'], env=ENV, stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()[-1].rsplit(" ", 1)
         subprocess.run([os.path.join(ROOT, "scripts", "otp.sh"), there, vm, os.path.join(work, "otp")], check=True)
         subprocess.run(["erlc", "-o", work, os.path.join(HERE, "secure.erl")], env=ENV, check=True)
         for kind in ("ec", "rsa"): subprocess.run(["erl", "-noshell", "-pa", work, "-s", "secure", "make", "-s", "init", "stop", "-extra", f"certificates-{kind}", kind], cwd=work, env=ENV, stdin=subprocess.DEVNULL, check=True)

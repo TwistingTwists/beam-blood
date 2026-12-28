@@ -261,9 +261,9 @@ priv fn table_info(core: Core, mut h: Heap, cx: actor.Context<Process, Message, 
         "size" => count(t.count)
         "node" => atom(core.atoms.node)
         "named_table" => truth(t.named)
-        "type" => atom(match t.kind { .Set => SET_TYPE, .OrderedSet => ORDERED_SET, .Bag => BAG, .DuplicateBag => DUPLICATE_BAG })
+        "type" => atom(match t.kind { .Set => core.atoms.ids.id(SET_TYPE), .OrderedSet => core.atoms.ids.id(ORDERED_SET), .Bag => core.atoms.ids.id(BAG), .DuplicateBag => core.atoms.ids.id(DUPLICATE_BAG) })
         "keypos" => count(t.key + 1)
-        "protection" => atom(match t.access { .Public => PUBLIC, .Protected => PROTECTED, .Private => PRIVATE })
+        "protection" => atom(match t.access { .Public => core.atoms.ids.id(PUBLIC), .Protected => core.atoms.ids.id(PROTECTED), .Private => core.atoms.ids.id(PRIVATE) })
         // Of each long binary in a row its number, its size and how many refer to it.
         "binary" => {
             let all: Vec<Term> = []
@@ -321,15 +321,15 @@ priv fn act_ets_setopts(world: World, mut core: Core, mut p: Process, mut cx: ac
     for o in options {
         if !p.heap.is_tuple(o) || p.heap.size(o) < 2 { return .None }
         let what = p.heap.field(o, 0)
-        if what.is(HEIR) && heir.is_none() {
+        if what.is(core.atoms.ids.id(HEIR)) && heir.is_none() {
             let who = p.heap.field(o, 1)
             if p.heap.size(o) > 3 || !(p.heap.size(o) == 2 && who.is(NONE)) && !p.heap.is_kind(who, KIND_PID) { return .None }
             heir = .Some(o)
         } else if core.atoms.name(what.as_atom()?) == "protection" && p.heap.size(o) == 2 && access.is_none() {
             access = .Some(match p.heap.field(o, 1).as_atom()? {
-                PUBLIC => .Public
-                PROTECTED => .Protected
-                PRIVATE => .Private
+                key_id if key_id == core.atoms.ids.id(PUBLIC) => .Public
+                key_id if key_id == core.atoms.ids.id(PROTECTED) => .Protected
+                key_id if key_id == core.atoms.ids.id(PRIVATE) => .Private
                 _ => return .None
             })
         } else { return .None }
@@ -572,11 +572,11 @@ priv fn simple_spec(mut h: Heap, pattern: Term, result: u32) -> Term {
     h.list([clause], NIL)
 }
 priv fn act_ets_match(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let spec = simple_spec(mut p.heap, a.b, ALL_VARIABLES)
+    let spec = simple_spec(mut p.heap, a.b, core.atoms.ids.id(ALL_VARIABLES))
     select_rows(world, mut core, mut p, mut cx, a.a, spec, a.c, false)
 }
 priv fn act_ets_match_object(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let spec = simple_spec(mut p.heap, a.b, WHOLE_ROW)
+    let spec = simple_spec(mut p.heap, a.b, core.atoms.ids.id(WHOLE_ROW))
     select_rows(world, mut core, mut p, mut cx, a.a, spec, a.c, false)
 }
 
@@ -612,7 +612,7 @@ priv fn act_ets_select_replace(world: World, mut core: Core, mut p: Process, mut
 priv fn keeps_key(atoms: Atoms, h: Heap, key: u64, head: Term, body: Term) -> bool {
     if !body.is_cons() || !h.tail(body).is_nil() { return false }
     let result = h.head(body)
-    if result.is(WHOLE_ROW) { return true }
+    if result.is(atoms.ids.id(WHOLE_ROW)) { return true }
     if !h.is_tuple(result) || !h.is_tuple(head) || h.size(head) <= key { return false }
     let fixed = is_const(atoms, h, result)
     if !fixed && h.size(result) != 1 { return false }
@@ -621,13 +621,13 @@ priv fn keeps_key(atoms: Atoms, h: Heap, key: u64, head: Term, body: Term) -> bo
     let x = h.field(new, key)
     if makes_same(atoms, h, h.field(head, key), x, fixed) { return true }
     // `{element, KeyPos, '$_'}`
-    !fixed && h.is_tuple(x) && h.size(x) == 3 && h.field(x, 0).as_atom() is .Some(f) && atoms.name(f) == "element" && h.field(x, 1).as_count() == .Some(key + 1) && h.field(x, 2).is(WHOLE_ROW)
+    !fixed && h.is_tuple(x) && h.size(x) == 3 && h.field(x, 0).as_atom() is .Some(f) && atoms.name(f) == "element" && h.field(x, 1).as_count() == .Some(key + 1) && h.field(x, 2).is(atoms.ids.id(WHOLE_ROW))
 }
 priv fn is_const(atoms: Atoms, h: Heap, t: Term) -> bool { h.size(t) == 2 && h.field(t, 0).as_atom() is .Some(f) && atoms.name(f) == "const" }
 /// Whether the expression `b` always makes the term that the pattern `a` has matched.
 priv fn makes_same(atoms: Atoms, h: Heap, a: Term, b: Term, fixed: bool) -> bool {
     if b.is_cons() { return a.is_cons() && makes_same(atoms, h, h.head(a), h.head(b), fixed) && makes_same(atoms, h, h.tail(a), h.tail(b), fixed) }
-    if !is_pointer(b.word) { return a.word == b.word && !a.is(ANY) && !a.is(ALL_VARIABLES) && !a.is(WHOLE_ROW) && !(fixed && variable_number(atoms, a) is .Some(_)) }
+    if !is_pointer(b.word) { return a.word == b.word && !a.is(ANY) && !a.is(atoms.ids.id(ALL_VARIABLES)) && !a.is(atoms.ids.id(WHOLE_ROW)) && !(fixed && variable_number(atoms, a) is .Some(_)) }
     if h.is_map(b) { return false }
     if !h.is_tuple(b) { return h.equal(a, b, true) }
     let b = b

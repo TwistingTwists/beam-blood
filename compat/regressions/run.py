@@ -8,7 +8,9 @@ Then does the same with booted.erl, for what needs a whole system, on an install
     HEAP=0 python3 compat/regressions/run.py      with a collection at every chance
     BUDGET=7 python3 compat/regressions/run.py    with turns of 7 reductions
 
-With OTHER_OTP=/path/to/bin of another release it does the same with that one. Exits 1 if a line differs.
+With OTHER_OTP=/path/to/bin of another release it does the same with that one.
+For first_port's driver list, SCTP_OTP names the space-separated major releases built with SCTP.
+Exits 1 if a line differs.
 """
 import collections, concurrent.futures, itertools, os, re, subprocess, sys, tempfile
 
@@ -31,7 +33,7 @@ def compare(vm, bin, work):
     out = tempfile.mkdtemp(dir=work)
     # Without the types of the compiler, which a VM may miss but must not demand.
     subprocess.run([tool("erlc"), "-W0", "+strip_types", "-o", out, os.path.join(HERE, "regressions.erl")], env=ENV, check=True)
-    library, release, version = subprocess.run([tool("erl"), "-noshell", "-eval", ABOUT], env=ENV, stdout=subprocess.PIPE, check=True).stdout.decode().rsplit(" ", 2)
+    library, release, version = subprocess.run([tool("erl"), "-noshell", "-eval", ABOUT], env=ENV, stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()[-1].rsplit(" ", 2)
     paths = [a for app in sorted(os.listdir(library)) if app.split("-")[0] in ("erts", "stdlib", "kernel") for a in ("-pa", os.path.join(library, app, "ebin"))]
     flags = [x for name in ("HEAP", "BUDGET") if name in os.environ for x in (f"--{name.lower()}", os.environ[name])]
     otp = subprocess.Popen([tool("erl"), "-noshell", "-pa", out, "-eval", "regressions:start(), halt()."], env=ENV, stdout=subprocess.PIPE)
@@ -61,7 +63,8 @@ def compare(vm, bin, work):
 def booted(vm, tool, library, release, work):
     """How many systems have been started with booted.erl, and what there is to say about those that went differently."""
     own = os.path.join(work, f"otp{release}")
-    subprocess.run([os.path.join(ROOT, "scripts", "otp.sh"), os.path.dirname(library), vm, own], check=True)
+    options = ["--with-sctp"] if release in os.environ.get("SCTP_OTP", "").split() else []
+    subprocess.run([os.path.join(ROOT, "scripts", "otp.sh"), os.path.dirname(library), vm, own, *options], check=True)
     out = tempfile.mkdtemp(dir=work)
     subprocess.run([tool("erlc"), "-o", out, os.path.join(HERE, "booted.erl")], env=ENV, check=True)
     with open(os.path.join(HERE, "booted.erl")) as f: names = re.findall(r"(\w+)/0", re.search(r"-export\(\[(.*)\]\)", f.read())[1])

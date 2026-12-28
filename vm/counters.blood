@@ -24,12 +24,12 @@ priv const SIGNED_COUNTERS: u64 = 1
 
 /// How many counters are wanted. More than fit in a small number are too many for any computer.
 priv fn array_size(mut core: Core, h: Heap, t: Term) -> Option<u64> {
-    if h.is_kind(t, KIND_POSITIVE) { let _ = core.fail(atom(SYSTEM_LIMIT)) }
+    if h.is_kind(t, KIND_POSITIVE) { let _ = core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     t.as_count()
 }
 priv fn new_counters(mut core: Core, mut h: Heap, n: u64, how: u64) -> Option<Term> {
     if n == 0 { return .None }
-    if n > 0x1000_0000 { return core.fail(atom(SYSTEM_LIMIT)) }
+    if n > 0x1000_0000 { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     let bytes: Vec<u8> = Vec.with_capacity(8 + n * 8)
     bytes.push_u64_le(how)
     push_zeros(mut bytes, n * 8)
@@ -68,7 +68,7 @@ priv fn counters_new(world: World, mut core: Core, mut p: Process, move a: Args)
 priv fn atomics_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let c = counter(p.heap, a.a, a.b)?
     set_counter(mut p.heap, c, counter_word(p.heap, a.c, c.signed)?)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn atomics_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let c = counter(p.heap, a.a, a.b)?
@@ -84,7 +84,7 @@ priv fn add_to(mut h: Heap, a: Args) -> Option<(Counter, u64)> {
 }
 priv fn atomics_add(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = add_to(mut p.heap, a)?
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn atomics_add_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let r = add_to(mut p.heap, a)?
@@ -101,7 +101,7 @@ priv fn atomics_compare_exchange(world: World, mut core: Core, mut p: Process, m
     let new = counter_word(p.heap, a.d, c.signed)?
     if c.value != expected { return .Some(counter_term(mut p.heap, c, c.value)) }
     set_counter(mut p.heap, c, new)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn atomics_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.blobs.all[p.heap.as_resource(a.a, COUNTERS)?].bytes

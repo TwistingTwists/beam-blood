@@ -5,6 +5,10 @@ programs write and how they end.
     compat/otp/boot.py            all of them, and exits 1 if one differs
     compat/otp/boot.py NAME...    only these
     VM=path HEAP=0 BUDGET=7       as for compare.py
+    compat/otp/windows-xvfb.sh    force a private Xvfb display for windows on Linux
+
+On Linux without DISPLAY or WAYLAND_DISPLAY, windows uses windows-xvfb.sh automatically.
+It needs Xvfb, bash and unshare with user and network namespaces.
 
 `erl` starts the emulator through `erlexec`, which finds it by its name in the directory BINDIR. So each program runs with a
 directory of links to the programs of the installation, of which only `beam.smp` is another one. Nothing else is different, and no file
@@ -162,7 +166,7 @@ def main():
     try:
         vm = os.environ.get("VM") or os.path.join(work, "vm")
         if "VM" not in os.environ and subprocess.run([os.path.join(ROOT, "scripts", "blood"), "build", "vm.cli.main", "-o", vm], cwd=ROOT).returncode: sys.exit("the VM cannot be built")
-        about = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s ~s", [code:root_dir(), erlang:system_info(otp_release), erlang:system_info(version)]), halt().'], stdout=subprocess.PIPE).stdout.decode()
+        about = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s ~s", [code:root_dir(), erlang:system_info(otp_release), erlang:system_info(version)]), halt().'], stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()[-1]
         root, release, version = about.rsplit(" ", 2)
         programs = os.path.join(work, "bin")
         os.mkdir(programs)
@@ -198,10 +202,21 @@ def main():
             for pattern, instead in VARYING: text = pattern.sub(instead, text)
             return text
 
+        def matches(name, otp, here):
+            # Even identical GTK failures or two installations without wx prove nothing.
+            if otp != here: return False
+            if name != "windows": return True
+            output = otp.partition("\nstderr: ")[0]
+            return otp.endswith("\nstatus 0") and "the end: {ok,ok}" in output.splitlines()
+
         names = [n for n in PROGRAMS if not only or n in only]
+        # Keep the other programs on the host network (trace_ip needs loopback).
+        # The wrapper sets DISPLAY and calls this same comparison for windows alone.
+        private_wx = "windows" in names and sys.platform == "linux" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
+        local = [n for n in names if not (private_wx and n == "windows")]
         with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-            jobs = [(n, pool.submit(run, n, False), pool.submit(run, n, True)) for n in names]
-            differs = [(n, a.result(), b.result()) for n, a, b in jobs if a.result() != b.result()]
+            jobs = [(n, pool.submit(run, n, False), pool.submit(run, n, True)) for n in local]
+            differs = [(n, a.result(), b.result()) for n, a, b in jobs if not matches(n, a.result(), b.result())]
         # Then both say the same, but nothing has been compared.
         for n, a, _ in jobs:
             if "erl_parse" in a.result() and n != "syntax_error": sys.exit(f"{n} is no program:\n{a.result()[-600:]}")
@@ -209,10 +224,16 @@ def main():
         wrong = []
         for n, a, b in differs:
             shutil.rmtree(os.path.join(work, n + "-otp"))
-            if run(n, False) != b: wrong.append((n, a, b))
+            if not matches(n, run(n, False), b): wrong.append((n, a, b))
         for n, a, b in wrong: print(f"---- {n}\nOTP: {a[:2000]}\nhere: {b[:2000]}")
-        print(f"{len(names) - len(wrong)} of {len(names)} programs behave as on OTP {release}, erts {version}" + (f", which was asked again {len(differs)} times" if differs else ""))
-        sys.exit(1 if wrong or not names else 0)
+        failures = len(wrong)
+        if private_wx:
+            wrapper = os.path.join(HERE, "windows-xvfb.sh")
+            if subprocess.run([wrapper], env={**os.environ, "VM": vm}).returncode:
+                print("---- windows comparison under Xvfb failed")
+                failures += 1
+        print(f"{len(names) - failures} of {len(names)} programs behave as on OTP {release}, erts {version}" + (f", which was asked again {len(differs)} times" if differs else ""))
+        sys.exit(1 if failures or not names else 0)
     finally: shutil.rmtree(work)
 
 

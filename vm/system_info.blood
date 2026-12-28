@@ -8,6 +8,10 @@ pub struct Machine {
     /// Of the operating system.
     pub version: [u64; 3],
     pub processors: u64,
+    /// Zero means that the host could not tell.
+    pub cpu_quota: u64,
+    /// Logical CPU and one-based group, in the order OTP reports them.
+    pub counter_groups: Vec<(u64, u64)>,
     /// Of this program.
     pub process: u64,
 }
@@ -106,7 +110,12 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "smp_support" | "threads" | "kernel_poll" | "eager_check_io" | "constant_pool_support" | "port_tasks" => truth(true)
         "debug_compiled" | "port_parallelism" | "async_dist" | "dynamic_trace_probes" | "ets_realloc_moves" | "ets_always_compress" | "lock_checking" | "lock_counting" | "io_thread"
         | "beam_jump_table" | "break_ignored" => truth(false)
-        "cpu_quota" => atom(core.atoms.intern("unknown"))
+        "cpu_quota" => if core.machine.cpu_quota == 0 { atom(core.atoms.intern("unknown")) } else { count(core.machine.cpu_quota) }
+        "decentralized_counter_groups_map" => {
+            let all: Vec<Term> = []
+            for pair in core.machine.counter_groups { all.push(p.heap.tuple([count(pair.0), count(pair.1)])) }
+            p.heap.list(all, NIL)
+        }
         "process_count" => count(core.processes)
         "process_limit" => count(core.limits.processes)
         "port_count" => count(core.doors.len())
@@ -127,7 +136,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list([clock, time], NIL)
         }
         "multi_scheduling" => atom(core.atoms.intern("disabled"))
-        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "decentralized_counter_groups_map" | "compile_info" => NIL
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "compile_info" => NIL
         "allocated_areas" => allocated_areas(world, mut core, mut p.heap)
         "alloc_util_allocators" => allocators(mut core, mut p.heap)
         "allocator" => {
@@ -221,7 +230,7 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
     }
 }
 
-priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else { core.because(BADOPT) } }
+priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else { core.because(core.atoms.ids.id(BADOPT)) } }
 priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -> Option<Term> {
     let what = a.a.as_atom()?
     let name = core.atoms.name(what).to_owned()
@@ -312,7 +321,7 @@ priv fn native_halt(world: World, mut core: Core, mut p: Process, move a: Args) 
     let flush = true
     let limit = ENDLESS
     for o in p.heap.items(a.b) ?? [NIL] {
-        if !p.heap.is_tuple(o) || p.heap.size(o) != 2 { return core.because(BADOPT) }
+        if !p.heap.is_tuple(o) || p.heap.size(o) != 2 { return core.because(core.atoms.ids.id(BADOPT)) }
         let value = p.heap.field(o, 1)
         let good = match core.atoms.name(p.heap.field(o, 0).as_atom() ?? NONODE) {
             "flush" => {
@@ -325,7 +334,7 @@ priv fn native_halt(world: World, mut core: Core, mut p: Process, move a: Args) 
             }
             _ => false
         }
-        if !good { return core.because(BADOPT) }
+        if !good { return core.because(core.atoms.ids.id(BADOPT)) }
     }
     if p.heap.is_integer(a.a) {
         let n = p.heap.big_value(a.a)
@@ -373,12 +382,12 @@ priv fn act_set_signal(world: World, mut core: Core, mut p: Process, mut cx: act
         "default" => .Default
         "ignore" => .Ignore
         "handle" => .Tell
-        _ => return core.because(BADOPT)
+        _ => return core.because(core.atoms.ids.id(BADOPT))
     }
     let wanted = core.atoms.name(name?)
     for i in 0..SIGNALS.len() {
         if SIGNALS[i] != wanted { continue }
-        if !world.has_gate { return .Some(atom(OK)) }
+        if !world.has_gate { return .Some(atom(core.atoms.ids.id(OK))) }
         core.outside = .Signal { which: i.to_u32(), how }
         p.pause = true
         return .None
@@ -396,7 +405,7 @@ fn Core.tell_of_signals(mut core: Core, mut cx: actor.Context<Process, Message, 
         let h = Heap.new()
         let t = h.tuple([atom(notify), atom(name)])
         let message = h.export(t)
-        signal(mut core.blobs, mut cx, server, .Term(move message))
+        signal(core.atoms.ids, mut core.blobs, mut cx, server, .Term(move message))
     }
 }
 
@@ -484,16 +493,16 @@ priv fn native_set_internal(world: World, mut core: Core, mut p: Process, move a
         core.internal = on
         return .Some(truth(before))
     }
-    if !core.internal { return core.fail(atom(UNDEF)) }
+    if !core.internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         // Nothing is put off here.
-        "wait" => match core.atoms.name(a.b.as_atom() ?? UNDEFINED) { "deallocations" | "timer_cancellations" | "aux_work" | "thread_progress" => .Some(atom(OK)), _ => .None }
+        "wait" => match core.atoms.name(a.b.as_atom() ?? UNDEFINED) { "deallocations" | "timer_cancellations" | "aux_work" | "thread_progress" => .Some(atom(core.atoms.ids.id(OK))), _ => .None }
         _ => .None
     }
 }
 /// `erts_debug:get_internal_state/1`. What is asked here is counted when it is asked.
 priv fn act_get_internal(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if !core.internal { return core.fail(atom(UNDEF)) }
+    if !core.internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         "available_internal_state" => .Some(truth(true))
         "check_io_debug" => count_files(world, mut core, mut p, true)

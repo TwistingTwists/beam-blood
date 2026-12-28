@@ -429,25 +429,25 @@ priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.
     for o in p.heap.items(a.b)? {
         if o.as_atom() is .Some(x) {
             match x {
-                SET_TYPE => {}
-                ORDERED_SET => {
+                key_id if key_id == core.atoms.ids.id(SET_TYPE) => {}
+                key_id if key_id == core.atoms.ids.id(ORDERED_SET) => {
                     t.kind = .OrderedSet
                     t.spread_counters = true
                 }
-                BAG => t.kind = .Bag
-                DUPLICATE_BAG => t.kind = .DuplicateBag
-                PUBLIC => t.access = .Public
-                PROTECTED => {}
-                PRIVATE => t.access = .Private
-                NAMED_TABLE => t.named = true
-                COMPRESSED => t.compressed = true
+                key_id if key_id == core.atoms.ids.id(BAG) => t.kind = .Bag
+                key_id if key_id == core.atoms.ids.id(DUPLICATE_BAG) => t.kind = .DuplicateBag
+                key_id if key_id == core.atoms.ids.id(PUBLIC) => t.access = .Public
+                key_id if key_id == core.atoms.ids.id(PROTECTED) => {}
+                key_id if key_id == core.atoms.ids.id(PRIVATE) => t.access = .Private
+                key_id if key_id == core.atoms.ids.id(NAMED_TABLE) => t.named = true
+                key_id if key_id == core.atoms.ids.id(COMPRESSED) => t.compressed = true
                 _ => return .None
             }
             continue
         }
         if !p.heap.is_tuple(o) || p.heap.size(o) < 2 { return .None }
         let what = p.heap.field(o, 0)
-        if what.is(HEIR) {
+        if what.is(core.atoms.ids.id(HEIR)) {
             set_heir(mut core, mut p, cx, mut t, o)?
             continue
         }
@@ -766,7 +766,7 @@ priv fn move_table(mut core: Core, mut p: Process, mut cx: actor.Context<Process
         let m = p.heap.tuple([atom(core.atoms.intern("ETS-TRANSFER")), who, me, data])
         message = p.heap.export(m)
     }
-    signal(mut p.heap.blobs, mut cx, to, .Inherit { table: id, message: move message })
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Inherit { table: id, message: move message })
 }
 
 /// The table has arrived.

@@ -69,7 +69,7 @@ priv fn act_session_destroy(world: World, mut core: Core, mut p: Process, mut cx
         return change_code(mut core, mut p, .EndSession { session })
     }
     if p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && p.heap.as_resource(p.heap.field(a.a, 0), SESSION) is .Some(_) { return .Some(truth(false)) }
-    core.because(BADOPT)
+    core.because(core.atoms.ids.id(BADOPT))
 }
 /// Forgets all that a session wanted to know. Between turns.
 priv fn end_session(mut vm: Vm, session: u64) {
@@ -115,9 +115,9 @@ priv fn act_trace_in(world: World, mut core: Core, mut p: Process, mut cx: actor
 /// Sets flags for processes, or takes them away, and answers for how many.
 priv fn trace(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, session: u64, who: Term, how: Term, list: Term) -> Option<Term> {
     let on = as_truth(how)?
-    let .Some(f) = flags_in(core, p.heap, list) else { return core.because(BADOPT) }
+    let .Some(f) = flags_in(core, p.heap, list) else { return core.because(core.atoms.ids.id(BADOPT)) }
     let i = core.tracing.session_at(session)?
-    if f.tracer != 0 && session != 0 { return core.because(BADOPT) }
+    if f.tracer != 0 && session != 0 { return core.because(core.atoms.ids.id(BADOPT)) }
     // To take flags away nobody has to be named. But who is named gets the rest of them.
     let tracer = if !on || f.tracer != 0 { f.tracer } else if session != 0 { core.tracing.sessions[i].tracer } else { p.me }
     if who.as_atom() is .None {
@@ -187,7 +187,7 @@ priv fn act_trace_delivered(world: World, mut core: Core, mut p: Process, mut cx
     let r = p.heap.raw(KIND_REFERENCE, core.unique)
     let m = p.heap.tuple([atom(core.atoms.intern("trace_delivered")), a.a, r])
     let packed = pack(mut core, mut p.heap, mut cx, m)
-    signal(mut p.heap.blobs, mut cx, p.me, move packed)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, move packed)
     .Some(r)
 }
 
@@ -308,13 +308,13 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
         let name = core.atoms.name(event)
         let sends = name == "send"
         if sends || name == "receive" {
-            if !list.is_nil() { return core.because(if session == 0 { NONE } else { BADOPT }) }
+            if !list.is_nil() { return core.because(if session == 0 { NONE } else { core.atoms.ids.id(BADOPT) }) }
             let .Some(.Set(rule)) = order_in(world, mut core, mut p, spec, if sends { .Sends } else { .Receives }) else { return core.because(bad_rule) }
             if sends { put_rule(mut p.heap.blobs, mut core.tracing.sessions[i].sends, move rule) } else { put_rule(mut p.heap.blobs, mut core.tracing.sessions[i].receives, move rule) }
             return .Some(count(1))
         }
     }
-    let .Some(k) = kinds_in(core, p, list, session, if session == 0 { p.me } else { core.tracing.sessions[i].tracer }) else { return core.because(BADOPT) }
+    let .Some(k) = kinds_in(core, p, list, session, if session == 0 { p.me } else { core.tracing.sessions[i].tracer }) else { return core.because(core.atoms.ids.id(BADOPT)) }
     let .Some(order) = order_in(world, mut core, mut p, spec, .Calls) else { return core.because(bad_rule) }
     // To count and to measure there are no rules.
     if order is .Set(.If(_)) && !k.inner && !k.meta && (k.count || k.time || k.memory) {
@@ -522,7 +522,7 @@ priv fn sessions_about(world: World, mut core: Core, mut p: Process, cx: actor.C
                 "new" | "new_processes" => s.born.flags != 0
                 "new_ports" => s.opened.flags != 0
                 "on_load" => !s.loaded.is_empty()
-                _ => return core.because(BADOPT)
+                _ => return core.because(core.atoms.ids.id(BADOPT))
             }
             if it { found.push(s.number) }
         }
@@ -538,7 +538,7 @@ priv fn sessions_about(world: World, mut core: Core, mut p: Process, cx: actor.C
         }
         in_order = .Some(p.heap.list(list, NIL))
     } else {
-        if !p.heap.is_tuple(what) { return core.because(BADOPT) }
+        if !p.heap.is_tuple(what) { return core.because(core.atoms.ids.id(BADOPT)) }
         let f = function_in(p.heap, what)?
         if !is_loaded(world, f) { return .Some(atom(UNDEFINED)) }
         let list: Vec<Term> = []
@@ -589,14 +589,14 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             return .Some(p.heap.tuple([item, t]))
         }
         if about == "on_load" {
-            let words = [atom(core.atoms.intern("global")), atom(LOCAL)]
+            let words = [atom(core.atoms.intern("global")), atom(core.atoms.ids.id(LOCAL))]
             if core.tracing.sessions[i].loaded.is_empty() { return .Some(p.heap.tuple([item, truth(false)])) }
             let values = mark_values(mut p.heap, core.tracing.sessions[i].loaded, words)
             // Nothing has been counted or measured there yet.
             for k in 4u64..7 { if !values[k].is(FALSE) { values[k] = truth(true) } }
             return mark_answer(mut core, mut p.heap, item, values, true, true)
         }
-        if about != "new" && about != "new_processes" && about != "new_ports" { return core.because(BADOPT) }
+        if about != "new" && about != "new_processes" && about != "new_ports" { return core.because(core.atoms.ids.id(BADOPT)) }
         return tracee_item(mut core, mut p.heap, item, if about == "new_ports" { core.tracing.sessions[i].opened } else { core.tracing.sessions[i].born })
     }
     if p.heap.as_address(what) is .Some(who) {
@@ -609,12 +609,12 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         }
         return tracee_item(mut core, mut p.heap, item, t)
     }
-    if !p.heap.is_tuple(what) { return core.because(BADOPT) }
+    if !p.heap.is_tuple(what) { return core.because(core.atoms.ids.id(BADOPT)) }
     let key = function_in(p.heap, what)?
     let is_meta = name == "meta"
     let is_known = is_mark_item(name)
     if !is_loaded(world, key) { return if is_known || world.release == "28" { .Some(p.heap.tuple([item, atom(UNDEFINED)])) } else { .None } }
-    let words = [atom(core.atoms.intern("global")), atom(LOCAL)]
+    let words = [atom(core.atoms.intern("global")), atom(core.atoms.ids.id(LOCAL))]
     if core.tracing.by_name.lookup(key) is .Some(at) {
         for k in 0..core.tracing.points[at.to_u64()].marks.len() {
             if core.tracing.points[at.to_u64()].marks[k].session != session { continue }

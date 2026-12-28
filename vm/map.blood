@@ -9,9 +9,10 @@
 namespace vm
 
 priv const FLAT_MOST: u64 = 32
-/// Bits of a hash, and of those that one level of the tree uses. Keys with the same hash share a node below the last level.
+/// Width of the separate NIF hash.
 priv const HASH_BITS: u64 = 56
-priv const FIRST_SHIFT: u64 = 52
+/// Map paths use all sixteen nibbles. Equal hashes share a bucket below the last level.
+priv const FIRST_SHIFT: u64 = 60
 /// Stands for the level below the last one.
 priv const CROWD: u64 = 0xffff_ffff_ffff_fffc
 
@@ -33,7 +34,7 @@ fn Heap.entries(h: Heap, m: Term) -> Vec<Entry> {
     let n = h.map_size(m)
     let all: Vec<Entry> = Vec.with_capacity(n)
     if h.is_tree(m) {
-        let _ = gather(h, h.field(m, 1), FIRST_SHIFT, 0, std.u64.MAX, mut all)
+        let _ = page(h, h.field(m, 1), FIRST_SHIFT, 0, false, std.u64.MAX, mut all)
     } else {
         for i in 0..n { all.push(Entry { key: flat_key(h, m, i), value: h.field(m, i + 1) }) }
     }
@@ -55,7 +56,7 @@ priv fn key_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term) -> std.
 }
 
 priv fn map_get(world: World, core: Core, h: Heap, m: Term, key: Term) -> Option<Term> {
-    if h.is_tree(m) { return tree_get(h, h.field(m, 1), key) }
+    if h.is_tree(m) { return tree_get(world, core.limits, h, h.field(m, 1), key) }
     let keys = h.field(m, 0)
     let high = h.size(keys)
     // An atom or a small number is only equal to the same word, so no order is needed to see that it is missing.
@@ -82,7 +83,7 @@ priv fn map_put(world: World, core: Core, mut h: Heap, m: Term, key: Term, value
     if h.is_tree(m) {
         let root = h.field(m, 1)
         let added = false
-        let new = tree_put(mut h, root, FIRST_SHIFT, term_hash(h, key), key, value, mut added)
+        let new = tree_put(world, core, mut h, root, FIRST_SHIFT, map_hash(world, core.limits, h, key), key, value, mut added)
         return if new.word == root.word { m } else { tree(mut h, h.map_size(m) + (if added { 1 } else { 0 }), new) }
     }
     let n = h.map_size(m)
@@ -119,14 +120,14 @@ priv fn map_put(world: World, core: Core, mut h: Heap, m: Term, key: Term, value
 priv fn map_remove(world: World, core: Core, mut h: Heap, m: Term, key: Term) -> Term {
     let n = h.map_size(m)
     if h.is_tree(m) {
-        match tree_remove(mut h, h.field(m, 1), FIRST_SHIFT, term_hash(h, key), key) {
+        match tree_remove(mut h, h.field(m, 1), FIRST_SHIFT, map_hash(world, core.limits, h, key), key) {
             .Absent => return m
             // The root of a tree is never this small.
             .Single(_) => return m
             .Node(root) => {
                 if n - 1 > FLAT_MOST { return tree(mut h, n - 1, root) }
                 let all: Vec<Entry> = Vec.with_capacity(n)
-                let _ = gather(h, root, FIRST_SHIFT, 0, std.u64.MAX, mut all)
+                let _ = page(h, root, FIRST_SHIFT, 0, false, std.u64.MAX, mut all)
                 all.sort_by { x, y => key_order(world, core.atoms, h, x.key, y.key) }
                 return flat(mut h, all)
             }
@@ -204,7 +205,7 @@ priv fn map_of(world: World, core: Core, mut h: Heap, move entries: Vec<Entry>, 
     let all = entries
     if all.len() > FLAT_MOST {
         let before = all.len()
-        let hashed = distinct(h, all)
+        let hashed = distinct(world, core.limits, h, all)
         if hashed.len() != before { unique = false }
         if hashed.len() > FLAT_MOST {
             let n = hashed.len()
@@ -439,8 +440,8 @@ priv fn tree(mut h: Heap, n: u64, root: Term) -> Term {
     m
 }
 
-priv fn tree_get(h: Heap, root: Term, key: Term) -> Option<Term> {
-    let hash = term_hash(h, key)
+priv fn tree_get(world: World, limits: Limits, h: Heap, root: Term, key: Term) -> Option<Term> {
+    let hash = map_hash(world, limits, h, key)
     let node = root
     let shift = FIRST_SHIFT
     while shift != CROWD {
@@ -474,7 +475,7 @@ priv fn edited(mut h: Heap, node: Term, map: u64, at: u64, gone: u64, new: [Term
 }
 
 /// The node with one more key or another value, or the same one if nothing changes.
-priv fn tree_put(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, value: Term, mut added: bool) -> Term {
+priv fn tree_put(world: World, core: Core, mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, value: Term, mut added: bool) -> Term {
     let map = h.field(node, 0).word >> 4
     if shift == CROWD {
         let n = h.size(node)
@@ -482,9 +483,8 @@ priv fn tree_put(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, valu
         while at < n && !is_key(h, h.field(node, at), key) { at += 2 }
         if at < n { return if h.field(node, at + 1).word == value.word { node } else { edited(mut h, node, map, at + 1, 1, [value]) } }
         added = true
-        // Any order will do that depends only on the keys. Those who are here have no other difference that is quick to find.
         at = 1
-        while at < n && crowd_before(h, h.field(node, at), key) { at += 2 }
+        while at < n && crowd_before(world, core, h, h.field(node, at), key) { at += 2 }
         return edited(mut h, node, map, at, 0, [key, value])
     }
     let bit: u64 = 1 << (hash >> shift & 15)
@@ -496,7 +496,7 @@ priv fn tree_put(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, valu
         if is_key(h, k, key) { return if v.word == value.word { node } else { edited(mut h, node, map, at + 1, 1, [value]) } }
         added = true
         // Two keys belong here now, so they get a node of their own.
-        let below = pair(mut h, shift.wrapping_sub(4), Hashed { hash: term_hash(h, k), entry: Entry { key: k, value: v } }, Hashed { hash, entry: Entry { key, value } })
+        let below = pair(world, core, mut h, shift.wrapping_sub(4), Hashed { hash: map_hash(world, core.limits, h, k), entry: Entry { key: k, value: v } }, Hashed { hash, entry: Entry { key, value } })
         let where = keys - 1 + ones(map >> 16 & bit - 1)
         // First the node behind the keys, then the key goes.
         let n = h.size(node)
@@ -511,7 +511,7 @@ priv fn tree_put(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, valu
     if map & bit << 16 != 0 {
         let child = 1 + keys + ones(map >> 16 & bit - 1)
         let old = h.field(node, child)
-        let new = tree_put(mut h, old, shift.wrapping_sub(4), hash, key, value, mut added)
+        let new = tree_put(world, core, mut h, old, shift.wrapping_sub(4), hash, key, value, mut added)
         return if new.word == old.word { node } else { edited(mut h, node, map, child, 1, [new]) }
     }
     added = true
@@ -519,15 +519,15 @@ priv fn tree_put(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, valu
 }
 
 /// A node with two different keys.
-priv fn pair(mut h: Heap, shift: u64, a: Hashed, b: Hashed) -> Term {
+priv fn pair(world: World, core: Core, mut h: Heap, shift: u64, a: Hashed, b: Hashed) -> Term {
     if shift == CROWD {
-        let (x, y) = if crowd_before(h, a.entry.key, b.entry.key) { (a, b) } else { (b, a) }
+        let (x, y) = if crowd_before(world, core, h, a.entry.key, b.entry.key) { (a, b) } else { (b, a) }
         return h.tuple([count(0), x.entry.key, x.entry.value, y.entry.key, y.entry.value])
     }
     let i = a.hash >> shift & 15
     let k = b.hash >> shift & 15
     if i == k {
-        let below = pair(mut h, shift.wrapping_sub(4), a, b)
+        let below = pair(world, core, mut h, shift.wrapping_sub(4), a, b)
         return h.tuple([count(1 << 16 + i), below])
     }
     let (x, y) = if i < k { (a, b) } else { (b, a) }
@@ -576,43 +576,18 @@ priv fn tree_remove(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term) -
     }
 }
 
-/// The order of two keys with the same hash. It is the same whichever came first, which is all that is asked of it.
-priv fn crowd_before(h: Heap, a: Term, b: Term) -> bool {
-    let todo: Vec<Pair> = [Pair { a, b, exact: true }]
-    while todo.try_pop() is .Some(p) {
-        if p.a.word == p.b.word { continue }
-        if !is_pointer(p.a.word) || !is_pointer(p.b.word) { return plain(p.a) < plain(p.b) }
-        if p.a.is_cons() || p.b.is_cons() {
-            if !p.a.is_cons() || !p.b.is_cons() { return p.a.is_cons() }
-            todo.push(Pair { a: h.tail(p.a), b: h.tail(p.b), exact: true })
-            todo.push(Pair { a: h.head(p.a), b: h.head(p.b), exact: true })
-            continue
-        }
-        let first = h.word(p.a, 0)
-        let second = h.word(p.b, 0)
-        if first != second { return first < second }
-        let kind = h.kind(p.a)
-        let n = h.size(p.a)
-        if kind == KIND_BITS {
-            match h.compare_bits(h.span(p.a), h.span(p.b)) { .Less => return true, .Greater => return false, .Equal => {} }
-        } else if kind < KIND_RAW {
-            for i in 0..n { todo.push(Pair { a: h.field(p.a, i), b: h.field(p.b, i), exact: true }) }
-        } else {
-            for i in 1..(if kind == KIND_EXPORT { 2 } else { n + 1 }) { if h.word(p.a, i) != h.word(p.b, i) { return h.word(p.a, i) < h.word(p.b, i) } }
-        }
-    }
-    false
+/// Collision buckets use exact term order, both on insertion and in a bulk build.
+priv fn crowd_before(world: World, core: Core, h: Heap, a: Term, b: Term) -> bool {
+    compare(world, core.atoms, h, a, b, true) is .Less
 }
-/// A word that does not say where something is.
-priv fn plain(t: Term) -> u64 { if is_pointer(t.word) { t.word & 7 } else { t.word } }
 
 @derive(Copy)
 priv struct Hashed { hash: u64, entry: Entry }
 
 /// The entries in the order of their hashes, and of those with one key only the last.
-priv fn distinct(h: Heap, all: [Entry]) -> Vec<Hashed> {
+priv fn distinct(world: World, limits: Limits, h: Heap, all: [Entry]) -> Vec<Hashed> {
     let hashed: Vec<Hashed> = Vec.with_capacity(all.len())
-    for e in all { hashed.push(Hashed { hash: term_hash(h, e.key), entry: e }) }
+    for e in all { hashed.push(Hashed { hash: map_hash(world, limits, h, e.key), entry: e }) }
     hashed.sort_by { x, y => x.hash.cmp(y.hash) }
     let n: u64 = 0
     // Where those with the hash of the last one start.
@@ -630,7 +605,7 @@ priv fn distinct(h: Heap, all: [Entry]) -> Vec<Hashed> {
 }
 
 priv fn tree_of(world: World, core: Core, mut h: Heap, all: [Entry]) -> Term {
-    let hashed = distinct(h, all)
+    let hashed = distinct(world, core.limits, h, all)
     let n = hashed.len()
     let root = tree_from(world, core, mut h, mut hashed, 0, n, FIRST_SHIFT)
     tree(mut h, n, root)
@@ -641,7 +616,7 @@ priv fn tree_from(world: World, core: Core, mut h: Heap, mut all: [Hashed], from
     if shift == CROWD {
         for i in from + 1..to {
             let k = i
-            while k > from && crowd_before(h, all[k].entry.key, all[k - 1].entry.key) {
+            while k > from && crowd_before(world, core, h, all[k].entry.key, all[k - 1].entry.key) {
                 let x = all[k]
                 all[k] = all[k - 1]
                 all[k - 1] = x
@@ -685,86 +660,52 @@ priv fn tree_from(world: World, core: Core, mut h: Heap, mut all: [Hashed], from
     t
 }
 
-/// The least hash that can be at the end of a path through a tree: which of its keys and nodes to take at each level, four bits each,
-/// the root's lowest. What is left of the path at a key does not matter. `None` if a node has too few. The BEAM's paths are made the same way.
-priv fn hash_at(h: Heap, root: Term, path: u64) -> Option<u64> {
-    let node = root
-    let left = path
-    let hash: u64 = 0
-    let shift = FIRST_SHIFT
-    while shift != CROWD {
-        let map = h.field(node, 0).word >> 4
-        let keys = map & 0xffff
-        let nodes = map >> 16 & 0xffff
-        let which = left & 15
-        let place: u64 = 0
-        while place < 16 && (((keys | nodes) >> place & 1) == 0 || ones((keys | nodes) & (1 << place) - 1) != which) { place += 1 }
-        if place == 16 { return .None }
-        hash |= place << shift
-        if keys >> place & 1 != 0 { return .Some(hash) }
-        node = h.field(node, 1 + 2 * ones(keys) + ones(nodes & (1 << place) - 1))
-        left = left >> 4
-        shift = shift.wrapping_sub(4)
-    }
-    // Keys with the same hash stay together.
-    if left & 15 == 0 { .Some(hash) } else { .None }
-}
+/// A path holds one four-bit rank per level, root first in the least significant bits.
+/// Ranks are among populated slots, from the end for OTP 29 list mode. Return the
+/// rank path of the first unconsumed entry, without incrementing a full-width hash.
+@derive(Copy)
+priv enum Page { Invalid, Done, More(u64) }
 
-/// The path to the first key whose hash is at least `least`. There has to be one.
-priv fn path_to(h: Heap, root: Term, least: u64) -> u64 {
-    let next: Vec<Entry> = []
-    let _ = gather(h, root, FIRST_SHIFT, least, 1, mut next)
-    let hash = term_hash(h, next[0].key)
-    let node = root
-    let path: u64 = 0
-    let shift = FIRST_SHIFT
-    while shift != CROWD {
-        let map = h.field(node, 0).word >> 4
-        let place = hash >> shift & 15
-        path |= ones((map | map >> 16) & (1 << place) - 1) << FIRST_SHIFT - shift
-        if map >> place & 1 != 0 { return path }
-        node = h.field(node, 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & (1 << place) - 1))
-        shift = shift.wrapping_sub(4)
-    }
-    path
-}
-
-/// Adds the entries whose hash is at least `least` to `out`, in the order of their hashes. Once there are `most` it stops
-/// and answers false if there are more. It does not stop between keys with the same hash.
-priv fn gather(h: Heap, node: Term, shift: u64, least: u64, most: u64, mut out: Vec<Entry>) -> bool {
+priv fn page(h: Heap, node: Term, shift: u64, path: u64, backwards: bool, limit: u64, mut out: Vec<Entry>) -> Page {
     if shift == CROWD {
-        if out.len() >= most { return false }
-        for i in 0..h.size(node) / 2 { out.push(Entry { key: h.field(node, 1 + 2 * i), value: h.field(node, 2 + 2 * i) }) }
-        return true
-    }
-    let words = if node.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
-    let at = (node.word >> 4) + 1
-    let map = words[at] >> 4
-    let first = least >> shift & 15
-    let before = (1 << first) - 1
-    let key = at + 1 + 2 * ones(map & before)
-    let child = at + 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & before)
-    // The places from `first` on where something is.
-    let left = (map | map >> 16) & 0xffff & ~before
-    while left != 0 {
-        let rest = left & left - 1
-        let bit = left ^ rest
-        left = rest
-        // Only the first place has some that come before `least`.
-        let from = if bit == 1 << first { least } else { 0 }
-        if map & bit != 0 {
-            let k = Term { word: words[key] }
-            if from & (1 << shift) - 1 == 0 || term_hash(h, k) & (1 << shift + 4) - 1 >= from & (1 << shift + 4) - 1 {
-                if out.len() >= most { return false }
-                out.push(Entry { key: k, value: Term { word: words[key + 1] } })
-            }
-            key += 2
-        } else {
-            if !gather(h, Term { word: words[child] }, shift.wrapping_sub(4), from, most, mut out) { return false }
-            child += 1
+        // No continuation inside a collision bucket, even if it is larger than a page.
+        let n = h.size(node) / 2
+        for j in 0..n {
+            let i = if backwards { n - 1 - j } else { j }
+            out.push(Entry { key: h.field(node, 1 + 2 * i), value: h.field(node, 2 + 2 * i) })
         }
+        return .Done
     }
-    true
+    let map = h.field(node, 0).word >> 4
+    let keys = map & 0xffff
+    let nodes = map >> 16
+    let slots = keys | nodes
+    let n = ones(slots)
+    let first = path & 15
+    if first >= n { return .Invalid }
+    let rank: u64 = 0
+    for j in 0..16u64 {
+        let i = if backwards { 15 - j } else { j }
+        let bit: u64 = 1 << i
+        if slots & bit == 0 { continue }
+        if rank >= first {
+            if out.len() >= limit { return .More(rank) }
+            if keys & bit != 0 {
+                let at = 1 + 2 * ones(keys & bit - 1)
+                out.push(Entry { key: h.field(node, at), value: h.field(node, at + 1) })
+            } else {
+                let at = 1 + 2 * ones(keys) + ones(nodes & bit - 1)
+                let rest = if rank == first { path >> 4 } else { 0 }
+                match page(h, h.field(node, at), shift.wrapping_sub(4), rest, backwards, limit, mut out) {
+                    .Invalid => return .Invalid
+                    .Done => {}
+                    .More(child) => return .More(child << 4 | rank)
+                }
+            }
+        }
+        rank += 1
+    }
+    .Done
 }
 
 /// Compares two trees with equally many keys place by place, as [[equal_parts]] compares terms.

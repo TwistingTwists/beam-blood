@@ -196,7 +196,7 @@ priv fn trace_message(mut core: Core, mut h: Heap, who: u64, t: Tracee, what: [T
     // Nobody hears of what they do themselves.
     if t.tracer == who || t.tracer == 0 { return }
     let timed = t.flags & (TIMESTAMP | STRICT | MONOTONIC_TIMESTAMP) != 0
-    let items: Vec<Term> = [atom(if timed { core.atoms.intern("trace_ts") } else { TRACE }), h.address(who)]
+    let items: Vec<Term> = [atom(if timed { core.atoms.intern("trace_ts") } else { core.atoms.ids.id(TRACE) }), h.address(who)]
     for x in what { items.push(x) }
     if t.flags & SCHEDULER_ID != 0 { items.push(count(1)) }
     if said.word != ABSENT.word { items.push(said) }
@@ -239,7 +239,7 @@ priv fn send_traces(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Proc
         if dead.contains(to) || !is_there(core, cx, to) {
             if !dead.contains(to) { dead.push(to) }
             blobs.drop(move body)
-        } else if to & PORT != 0 { signal(mut blobs, mut cx, to, .Do { from: 0, reference: 0, work: TRACED, data: body }) } else { signal(mut blobs, mut cx, to, .Term(move body)) }
+        } else if to & PORT != 0 { signal(core.atoms.ids, mut blobs, mut cx, to, .Do { from: 0, reference: 0, work: TRACED, data: body }) } else { signal(core.atoms.ids, mut blobs, mut cx, to, .Term(move body)) }
     }
     for tracer in dead { forget_tracer(mut core, tracer) }
 }

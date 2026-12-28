@@ -85,8 +85,8 @@ priv fn reached_by(e: Export) -> Reached { match e.target { .Control(.Apply3) =>
 priv fn forget_caller(mut core: Core, h: Heap, how: Reached) {
     let f = core.failure
     if f.trace.is_some() || f.top.is_nil() && !f.own { return }
-    if !f.top.is_nil() && h.field(f.top, 0).is(ERLANG) && h.field(f.top, 1).is(APPLY) { return }
-    if how == .Fun || !f.own && (how == .Name || f.reason.is(UNDEF)) { core.failure.from = 0 }
+    if !f.top.is_nil() && h.field(f.top, 0).is(core.atoms.ids.id(ERLANG)) && h.field(f.top, 1).is(APPLY) { return }
+    if how == .Fun || !f.own && (how == .Name || f.reason.is(core.atoms.ids.id(UNDEF))) { core.failure.from = 0 }
 }
 
 /// Takes back what belongs to the scheduler, and does what had to wait until the turn was over.
@@ -104,7 +104,7 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
         if outcome is .Waiting { outcome = .Yielded }
     }
     process.waits = outcome is .Waiting
-    if !process.holds.is_empty() && outcome is .Waiting | .Yielded { tell_holders(mut process, mut cx) }
+    if !process.holds.is_empty() && outcome is .Waiting | .Yielded { tell_holders(me.core.atoms.ids, mut process, mut cx) }
     std.mem.swap(mut me.core.literals, mut process.heap.literals)
     std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
     if !me.core.hatching.is_empty() { hatch_out(mut me, mut cx) }
@@ -122,7 +122,7 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
 /// The turn of a process that another has suspended: it only takes in what has arrived.
 @cold
 priv fn rest(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
-    tell_holders(mut p, mut cx)
+    tell_holders(me.core.atoms.ids, mut p, mut cx)
     note_spent(mut me.core, mut p, cx)
     note_memory(mut me.core, mut p)
     std.mem.swap(mut me.core.literals, mut p.heap.literals)
@@ -174,11 +174,11 @@ priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     // As much more as half of what was looked at, so that collecting costs a constant amount for each word allocated.
     let used = p.heap.used()
     p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + p.dictionary.len()) / 2)
-    p.limit = if world.first_heap == 0 { 0 } else { std.num.max(used + p.room, p.setting(MIN_HEAP_SIZE, 0)) }
+    p.limit = if world.first_heap == 0 { 0 } else { std.num.max(used + p.room, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0)) }
     if whole { p.full = 2 * std.num.max(used, 2 * world.first_heap) }
-    let most = p.setting(MAX_HEAP_SIZE, 0)
+    let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
     // It does not get another turn.
-    if most > 0 && p.memory() > most && p.setting(KILL, 1) == 1 { p.doom = .Some(atom(KILLED)) }
+    if most > 0 && p.memory() > most && p.setting(core.atoms.ids.id(KILL), 1) == 1 { p.doom = .Some(atom(core.atoms.ids.id(KILLED))) }
 }
 
 /// The arguments of a built-in that is called like any function.
@@ -259,21 +259,21 @@ priv fn native_failed(world: World, mut core: Core, mut p: Process, e: Export, a
 /// `module` to people. A cause tells it more than the arguments can.
 @cold
 priv fn error_info(world: World, core: Core, mut h: Heap, module: u32, cause: Option<u32>) -> Term {
-    let explains = if module == ERLANG { ERL_ERTS_ERRORS } else {
+    let explains = if module == core.atoms.ids.id(ERLANG) { core.atoms.ids.id(ERL_ERTS_ERRORS) } else {
         match core.atoms.name(module) {
-            "binary" | "ets" | "lists" | "maps" | "math" | "re" | "unicode" => ERL_STDLIB_ERRORS
-            "atomics" | "counters" | "erts_internal" | "persistent_term" => ERL_ERTS_ERRORS
-            "code" | "os" => ERL_KERNEL_ERRORS
+            "binary" | "ets" | "lists" | "maps" | "math" | "re" | "unicode" => core.atoms.ids.id(ERL_STDLIB_ERRORS)
+            "atomics" | "counters" | "erts_internal" | "persistent_term" => core.atoms.ids.id(ERL_ERTS_ERRORS)
+            "code" | "os" => core.atoms.ids.id(ERL_KERNEL_ERRORS)
             _ => return NIL
         }
     }
     // One entry is in order as it is.
     let map = if cause is .Some(c) {
         let unique = true
-        let entries = [Entry { key: atom(MODULE), value: atom(explains) }, Entry { key: atom(CAUSE), value: atom(c) }].to_vec()
+        let entries = [Entry { key: atom(core.atoms.ids.id(MODULE)), value: atom(explains) }, Entry { key: atom(core.atoms.ids.id(CAUSE)), value: atom(c) }].to_vec()
         map_of(world, core, mut h, move entries, mut unique)
-    } else { flat(mut h, [Entry { key: atom(MODULE), value: atom(explains) }]) }
-    let item = h.tuple([atom(ERROR_INFO), map])
+    } else { flat(mut h, [Entry { key: atom(core.atoms.ids.id(MODULE)), value: atom(explains) }]) }
+    let item = h.tuple([atom(core.atoms.ids.id(ERROR_INFO)), map])
     h.list([item], NIL)
 }
 
@@ -394,13 +394,13 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
     let items: Vec<Term> = []
     for i in 0..e.arity.to_u64() { items.push(Term { word: core.x[i] }) }
     let list = p.heap.list(items, NIL)
-    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([atom(e.module), atom(e.function), list, NIL]), from, ..NO_FAILURE }
+    core.failure = Failure { reason: atom(core.atoms.ids.id(UNDEF)), top: p.heap.tuple([atom(e.module), atom(e.function), list, NIL]), from, ..NO_FAILURE }
     .To(RAISE)
 }
 
 /// Where the module that this process has for such cases takes calls that lead nowhere.
 priv fn handler(world: World, core: Core, p: Process, function: str) -> Option<u32> {
-    let module = (p.setting(ERROR_HANDLER, atom(ERROR_HANDLER).word) >> 4).to_u32()
+    let module = (p.setting(core.atoms.ids.id(ERROR_HANDLER), atom(core.atoms.ids.id(ERROR_HANDLER)).word) >> 4).to_u32()
     if world.named(module, core.atoms.find(function)?, 3).target is .Code(to) { .Some(to) } else { .None }
 }
 
@@ -416,7 +416,7 @@ priv fn enter_missing(world: World, mut core: Core, mut p: Process, e: Export, f
         core.x[2] = list.word
         return .To(to)
     }
-    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([atom(e.module), atom(e.function), list, NIL]), from, ..NO_FAILURE }
+    core.failure = Failure { reason: atom(core.atoms.ids.id(UNDEF)), top: p.heap.tuple([atom(e.module), atom(e.function), list, NIL]), from, ..NO_FAILURE }
     .To(RAISE)
 }
 
@@ -446,7 +446,7 @@ priv fn enter_fun(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         let e = world.named_by(p.heap, f)
         if e.arity.to_u64() == arity { return enter_export(world, mut core, mut p, mut cx, e, from) }
     } else {
-        core.failure = Failure { reason: p.heap.tuple([atom(BADFUN), f]), from, ..NO_FAILURE }
+        core.failure = Failure { reason: p.heap.tuple([atom(core.atoms.ids.id(BADFUN)), f]), from, ..NO_FAILURE }
         return .To(RAISE)
     }
     let items: Vec<Term> = []
@@ -461,7 +461,7 @@ priv fn enter_fun(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
 @cold
 priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.Pid, f: Term, module: u32, arity: u64, from: u32) -> Went {
     if world.module_index.contains(module) {
-        core.failure = Failure { reason: p.heap.tuple([atom(BADFUN), f]), from, ..NO_FAILURE }
+        core.failure = Failure { reason: p.heap.tuple([atom(core.atoms.ids.id(BADFUN)), f]), from, ..NO_FAILURE }
         return .To(RAISE)
     }
     if world.booted {
@@ -481,7 +481,7 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
     let items: Vec<Term> = []
     for i in 0..arity { items.push(Term { word: core.x[i] }) }
     let list = p.heap.list(items, NIL)
-    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([f, list, NIL]), from, ..NO_FAILURE }
+    core.failure = Failure { reason: atom(core.atoms.ids.id(UNDEF)), top: p.heap.tuple([f, list, NIL]), from, ..NO_FAILURE }
     .To(RAISE)
 }
 
@@ -490,10 +490,10 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
     if core.tracing.any & RECEIVES != 0 {
         let body = p.heap.export(message)
-        return signal(mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
+        return signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
     }
     let m = pack(mut core, mut p.heap, mut cx, message)
-    signal(mut p.heap.blobs, mut cx, to, move m)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move m)
 }
 
 /// Whoever copies a large term has a shorter turn. A small one is part of the call.
@@ -538,7 +538,7 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
                 let body = p.heap.export(message)
                 pay_for(mut cx, body)
                 let reference = p.heap.word(to, 1)
-                signal(mut p.heap.blobs, mut cx, owner, .ToAlias { reference, urgent, body: move body })
+                signal(core.atoms.ids, mut p.heap.blobs, mut cx, owner, .ToAlias { reference, urgent, body: move body })
             }
             true
         }
@@ -1560,12 +1560,12 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
                 }
                 set(world, mut core, mut p, to, m)
                 pc += 1
-            } else { pc = refuse(mut core, mut p, pc, miss, BADMAP, m) }
+            } else { pc = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADMAP), m) }
         }
         .MapPutExisting { map, at, n, to, miss } => {
             let m = get(world, core, p, map)
             if !p.heap.is_map(m) {
-                pc = refuse(mut core, mut p, pc, miss, BADMAP, m)
+                pc = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADMAP), m)
                 return pc
             }
             let next = pc + 1
@@ -1573,7 +1573,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
                 let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
                 if map_get(world, core, p.heap, m, k) is .None {
-                    next = refuse(mut core, mut p, pc, miss, BADKEY, k)
+                    next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
                     break
                 }
                 m = map_put(world, core, mut p.heap, m, k, v)
@@ -1836,7 +1836,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 // ---- functions that are not made of instructions
                 .Absent { export } => {
                     let e = world.exports[export.to_u64()]
-                    core.failure = Failure { reason: atom(UNDEF), top: p.heap.tuple([atom(e.module), atom(e.function), count(e.arity.to_u64()), NIL]), from: pc, ..NO_FAILURE }
+                    core.failure = Failure { reason: atom(core.atoms.ids.id(UNDEF)), top: p.heap.tuple([atom(e.module), atom(e.function), count(e.arity.to_u64()), NIL]), from: pc, ..NO_FAILURE }
                     pc = RAISE
                 }
 
@@ -1860,11 +1860,11 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     for i in 0..f.arity.to_u64() { items.push(Term { word: core.x[i] }) }
                     let list = p.heap.list(items, NIL)
                     let place = location(world, core, mut p.heap, pc, NIL)
-                    core.failure = Failure { reason: atom(FUNCTION_CLAUSE), top: p.heap.tuple([atom(f.module), atom(f.function), list, place]), from: 0, ..NO_FAILURE }
+                    core.failure = Failure { reason: atom(core.atoms.ids.id(FUNCTION_CLAUSE)), top: p.heap.tuple([atom(f.module), atom(f.function), list, place]), from: 0, ..NO_FAILURE }
                     pc = RAISE
                 }
                 .TryCaseEnd { a } => {
-                    blame(mut core, mut p, pc, TRY_CLAUSE, get(world, core, p, a))
+                    blame(mut core, mut p, pc, core.atoms.ids.id(TRY_CLAUSE), get(world, core, p, a))
                     pc = RAISE
                 }
                 .Trace => {
@@ -1888,19 +1888,19 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     pc = RAISE
                 }
                 .NoMatch { a } => {
-                    blame(mut core, mut p, pc, BADMATCH, get(world, core, p, a))
+                    blame(mut core, mut p, pc, core.atoms.ids.id(BADMATCH), get(world, core, p, a))
                     pc = RAISE
                 }
                 .NoIf => {
-                    core.failure = Failure { reason: atom(IF_CLAUSE), from: pc, ..NO_FAILURE }
+                    core.failure = Failure { reason: atom(core.atoms.ids.id(IF_CLAUSE)), from: pc, ..NO_FAILURE }
                     pc = RAISE
                 }
                 .NoCase { a } => {
-                    blame(mut core, mut p, pc, CASE_CLAUSE, get(world, core, p, a))
+                    blame(mut core, mut p, pc, core.atoms.ids.id(CASE_CLAUSE), get(world, core, p, a))
                     pc = RAISE
                 }
                 .NoRecord { a } => {
-                    blame(mut core, mut p, pc, BADRECORD, get(world, core, p, a))
+                    blame(mut core, mut p, pc, core.atoms.ids.id(BADRECORD), get(world, core, p, a))
                     pc = RAISE
                 }
                 .Raise => {
@@ -1911,7 +1911,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
 
                 // ---- messages
                 .Send => {
-                    if port_has_answered(mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false) {
+                    if port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false) {
                         core.x[0] = core.x[1]
                         pc += 1
                     } else if p.pause || p.asking != 0 {
@@ -1919,7 +1919,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, 2)
                         return .Waiting
                     } else {
-                        let e = Export { module: ERLANG, function: core.atoms.intern("send"), arity: 2, target: .Unknown }
+                        let e = Export { module: core.atoms.ids.id(ERLANG), function: core.atoms.intern("send"), arity: 2, target: .Unknown }
                         native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), pc)
                         pc = RAISE
                     }
@@ -1966,7 +1966,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                                 if ms > 0 && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
                                 if ms == 0 { core.clock.monotonic } else { core.clock.after(ms.to_i64()) }
                             } else {
-                                core.failure = Failure { reason: atom(TIMEOUT_VALUE), from: pc, ..NO_FAILURE }
+                                core.failure = Failure { reason: atom(core.atoms.ids.id(TIMEOUT_VALUE)), from: pc, ..NO_FAILURE }
                                 pc = RAISE
                                 continue
                             }
@@ -2008,13 +2008,13 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 .Finish => {
                     if p.report {
                         let answer = p.heap.export_flat(Term { word: core.x[0] })
-                        signal(mut p.heap.blobs, mut cx, HOST, .Result(move answer))
+                        signal(core.atoms.ids, mut p.heap.blobs, mut cx, HOST, .Result(move answer))
                     }
                     p.doom = .Some(atom(NORMAL))
                     pc = PERISH
                 }
                 .Hatched => {
-                    hatch_done(mut core, p.me, Term { word: core.x[0] }.is(OK))
+                    hatch_done(mut core, p.me, Term { word: core.x[0] }.is(core.atoms.ids.id(OK)))
                     p.doom = .Some(atom(NORMAL))
                     pc = PERISH
                 }
@@ -2123,7 +2123,7 @@ priv fn calculate(world: World, mut core: Core, mut p: Process, op: Arithmetic, 
         core.failure = NO_FAILURE
         return miss
     }
-    let e = Export { module: ERLANG, function: core.atoms.intern(name), arity: 2, target: .Unknown }
+    let e = Export { module: core.atoms.ids.id(ERLANG), function: core.atoms.intern(name), arity: 2, target: .Unknown }
     native_failed(world, mut core, mut p, e, Args { a, b, c: ABSENT, d: ABSENT }, pc)
     RAISE
 }
@@ -2139,8 +2139,8 @@ priv fn enter_named(world: World, mut core: Core, mut p: Process, mut cx: actor.
     for i in 0..arity { items.push(Term { word: core.x[i] }) }
     let list = p.heap.list(items, NIL)
     let given = p.heap.list([m, f, list], NIL)
-    let about = error_info(world, core, mut p.heap, ERLANG, .None)
-    core.failure = Failure { top: p.heap.tuple([atom(ERLANG), atom(APPLY), given, about]), from, ..NO_FAILURE }
+    let about = error_info(world, core, mut p.heap, core.atoms.ids.id(ERLANG), .None)
+    core.failure = Failure { top: p.heap.tuple([atom(core.atoms.ids.id(ERLANG)), atom(APPLY), given, about]), from, ..NO_FAILURE }
     .To(RAISE)
 }
 

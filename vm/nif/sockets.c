@@ -1,9 +1,12 @@
-/* The drivers `tcp_inet` and `udp_inet`: the sockets of `gen_tcp`, `gen_udp` and `inet`. The BEAM has them built in, so OTP's libraries
+/* The drivers `tcp_inet`, `udp_inet` and Linux `sctp_inet`: the sockets of `gen_tcp`, `gen_udp`, `gen_sctp` and `inet`. The BEAM has them built in, so OTP's libraries
  * expect them to be there. They are drivers like any other, and need nothing of the runtime system but `erl_driver` and, for packets of
  * HTTP and the like, what `erlang:decode_packet/3` does.
  *
  * The numbers are those of lib/kernel/src/inet_int.hrl. What each command means is in the half that OTP has in Erlang, prim_inet.erl,
- * and in its documentation. What neither of them says was tried on OTP: compat/otp/sockets.erl does the same with both. */
+ * and in its documentation. What neither of them says was tried on OTP: compat/otp/sockets.erl and sctp.erl do the same with both. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* dlvsym */
+#endif
 #ifdef __APPLE__
 #define __APPLE_USE_RFC_3542
 #endif
@@ -102,7 +105,7 @@ struct Token { size_t size; char *at; };
 struct Socket {
     ErlDrvPort port;
     ErlDrvTermData name;
-    bool datagrams;
+    bool datagrams, sctp;
     int fd, family, type, protocol;
     unsigned state;
     /* What we wait for. */
@@ -125,6 +128,9 @@ struct Socket {
     /* The first line of a message has been read. */
     bool in_headers;
     bool wants_tos, wants_class, wants_ttl;
+#ifdef __linux__
+    unsigned char *netns; /* Length and bytes as given to setopts on an open socket. */
+#endif
 
     struct Request *first, **last;
     struct Listener *listeners;
@@ -170,7 +176,7 @@ static void name_atoms(void)
 
 static ERL_NIF_TERM tuple(struct enif_environment_t *env, int n, ...)
 {
-    ERL_NIF_TERM all[8];
+    ERL_NIF_TERM all[10];
     va_list args;
     va_start(args, n);
     for (int i = 0; i < n; i++) all[i] = va_arg(args, ERL_NIF_TERM);
@@ -402,6 +408,14 @@ static const struct Option *option(unsigned code)
     for (size_t i = 0; i < sizeof options / sizeof *options; i++) if (options[i].code == code) return &options[i];
     return NULL;
 }
+static bool has_option(const struct Socket *s, const struct Option *o)
+{
+#ifdef __linux__
+    /* Linux also accepts the IPv4 TOS and TTL options on IPv6 sockets. */
+    if (o->only == AF_INET && s->family == AF_INET6) return true;
+#endif
+    return !o->only || o->only == s->family;
+}
 enum {
     O_LINGER = 3, O_OOBINLINE = 5, O_RECBUF = 7, O_PRIORITY, O_NODELAY = 10, O_MULTICAST_IF, O_MULTICAST_TTL, O_MULTICAST_LOOP, O_ADD_MEMBERSHIP, O_DROP_MEMBERSHIP, O_REUSEPORT_LB = 18, O_EXCLUSIVE, O_BUFFER, O_HEADER,
     O_ACTIVE, O_PACKET, O_MODE, O_DELIVER, O_EXIT_ON_CLOSE, O_HIGH, O_LOW, O_SEND_TIMEOUT = 30, O_DELAY_SEND, O_PACKET_SIZE, O_READ_PACKETS, O_RAW,
@@ -476,6 +490,9 @@ static void stop(ErlDrvData data)
     for (struct Listener *l = s->listeners, *next; l; l = next) next = l->next, free(l);
     drop_token(&s->token);
     if (s->file >= 0) close(s->file);
+#ifdef __linux__
+    free(s->netns);
+#endif
     free(s->in);
     free(s);
 }
@@ -584,7 +601,7 @@ static void count_message(struct Socket *s)
     else if (s->active == COUNTED && --s->left == 0) {
         s->active = PASSIVE;
         struct enif_environment_t *env = enif_alloc_env();
-        tell(s, driver_connected(s->port), env, tuple(env, 2, atoms[s->datagrams ? A_UDP_PASSIVE : A_TCP_PASSIVE], s->name));
+        tell(s, driver_connected(s->port), env, tuple(env, 2, s->sctp ? enif_make_atom(env, "sctp_passive") : atoms[s->datagrams ? A_UDP_PASSIVE : A_TCP_PASSIVE], s->name));
     }
 }
 
@@ -831,19 +848,26 @@ static ERL_NIF_TERM address_term(struct enif_environment_t *env, const struct so
     return tuple(env, 2, atoms[a->ss_family == AF_UNIX ? A_LOCAL : A_UNSPEC], name);
 }
 
+/* Datagram ancillary data and the options saved on a TCP socket use the same messages. */
+static int packet_option(struct cmsghdr *c, int *value)
+{
+    if (c->cmsg_len < CMSG_LEN(1)) return -1;
+    if (c->cmsg_len >= CMSG_LEN(sizeof *value)) memcpy(value, CMSG_DATA(c), sizeof *value);
+    else *value = *(unsigned char *)CMSG_DATA(c);
+    if (c->cmsg_level == IPPROTO_IP) {
+        if (c->cmsg_type == IP_TOS || c->cmsg_type == IP_RECVTOS) { *value &= 255; return A_TOS; }
+        if (c->cmsg_type == IP_TTL || c->cmsg_type == IP_RECVTTL) return A_TTL;
+    } else if (c->cmsg_level == IPPROTO_IPV6 && (c->cmsg_type == IPV6_TCLASS || c->cmsg_type == IPV6_RECVTCLASS)) return A_TCLASS;
+    return -1;
+}
+
 /* What came with the packet, in a list. */
 static ERL_NIF_TERM extra_term(struct enif_environment_t *env, struct msghdr *m)
 {
     ERL_NIF_TERM list = NIL ^ FACE, all[8];
     int n = 0;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(m); c && n < 8; c = CMSG_NXTHDR(m, c)) {
-        int value = 0, which = -1;
-        size_t size = c->cmsg_len - CMSG_LEN(0);
-        if (size >= sizeof value) memcpy(&value, CMSG_DATA(c), sizeof value); else if (size) value = *(unsigned char *)CMSG_DATA(c);
-        if (c->cmsg_level == IPPROTO_IP) {
-            if (c->cmsg_type == IP_TOS || c->cmsg_type == IP_RECVTOS) which = A_TOS, value &= 255;
-            else if (c->cmsg_type == IP_TTL || c->cmsg_type == IP_RECVTTL) which = A_TTL;
-        } else if (c->cmsg_level == IPPROTO_IPV6 && (c->cmsg_type == IPV6_TCLASS || c->cmsg_type == IPV6_RECVTCLASS)) which = A_TCLASS;
+        int value, which = packet_option(c, &value);
         if (which >= 0) all[n++] = tuple(env, 2, atoms[which], number(env, value));
     }
     while (n--) list = enif_make_list_cell(env, all[n], list);
@@ -857,8 +881,17 @@ static void datagram_error(struct Socket *s, int code)
     else tell(s, driver_connected(s->port), env, tuple(env, 3, atoms[A_UDP_ERROR], s->name, enif_make_atom(env, error_name(code))));
 }
 
+#if defined(__linux__) && defined(__GLIBC__) && __has_include(<linux/sctp.h>)
+#define LINUX_SCTP
+static void read_associations(struct Socket *s);
+static int set_association_option(struct Socket *s, unsigned code, struct Input *in);
+#endif
+
 static void read_datagrams(struct Socket *s)
 {
+#ifdef LINUX_SCTP
+    if (s->sctp) return read_associations(s);
+#endif
     for (int round = 0; round < s->read_packets && s->fd >= 0 && wants(s); round++) {
         size_t most = s->buffer;
         make_room(s, most);
@@ -1538,7 +1571,10 @@ static int change_membership(struct Socket *s, struct Input *in, bool join)
 static int set_device(struct Socket *s, const unsigned char *name, size_t n)
 {
     char text[IFNAMSIZ] = {0};
-    if (s->family == AF_UNIX || n >= sizeof text) return EINVAL;
+#ifndef __linux__
+    if (s->family == AF_UNIX) return EINVAL;
+#endif
+    if (n >= sizeof text) return EINVAL;
     memcpy(text, name, n);
 #ifdef __APPLE__
     unsigned index = n ? if_nametoindex(text) : 0;
@@ -1546,13 +1582,20 @@ static int set_device(struct Socket *s, const unsigned char *name, size_t n)
     bool six = s->family == AF_INET6;
     return setsockopt(s->fd, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_BOUND_IF : IP_BOUND_IF, &index, sizeof index) ? errno : 0;
 #else
-    return setsockopt(s->fd, SOL_SOCKET, SO_BINDTODEVICE, text, (socklen_t)n) ? errno : 0;
+    if (!setsockopt(s->fd, SOL_SOCKET, SO_BINDTODEVICE, text, (socklen_t)n)) return 0;
+#ifdef __linux__
+    return EINVAL;
+#else
+    return errno;
+#endif
 #endif
 }
 static bool get_device(struct Socket *s, char text[IFNAMSIZ])
 {
     memset(text, 0, IFNAMSIZ);
+#ifndef __linux__
     if (s->family == AF_UNIX) return false;
+#endif
 #ifdef __APPLE__
     unsigned index = 0;
     socklen_t size = sizeof index;
@@ -1571,6 +1614,13 @@ static ssize_t set_options(struct Socket *s, struct Input in, char **to)
     int was = s->active;
     while (left_in(&in)) {
         unsigned code = *in.at++;
+#ifdef LINUX_SCTP
+        if (s->sctp && code >= 100) {
+            int error = set_association_option(s, code, &in);
+            if (error) return refuse(error, to);
+            continue;
+        }
+#endif
         if (code == O_ADD_MEMBERSHIP || code == O_DROP_MEMBERSHIP) {
             int error = change_membership(s, &in, code == O_ADD_MEMBERSHIP);
             if (error) return refuse(error, to);
@@ -1615,7 +1665,21 @@ static ssize_t set_options(struct Socket *s, struct Input in, char **to)
             in.at += n;
             continue;
         }
-        case O_NETNS: case O_PKTOPTIONS: return refuse(EINVAL, to);
+        case O_NETNS:
+#ifdef __linux__
+            /* An existing descriptor stays in its namespace. Do not accept a request
+             * to open one in another namespace without actually switching. */
+            if (s->fd < 0 || left_in(&in) < n) return refuse(EINVAL, to);
+            free(s->netns);
+            s->netns = malloc(4 + (size_t)n);
+            if (!s->netns) abort();
+            memcpy(s->netns, in.at - 4, 4 + (size_t)n);
+            in.at += n;
+            continue;
+#else
+            return refuse(EINVAL, to);
+#endif
+        case O_PKTOPTIONS: return refuse(EINVAL, to);
         case O_PRIORITY: case O_REUSEPORT_LB: case O_NOPUSH: case O_EXCLUSIVE: case O_NON_BLOCK: case O_OOBINLINE: break;
         case O_DEBUG: s->debugs = n; continue;
         case O_BUFFER:
@@ -1667,8 +1731,11 @@ static ssize_t set_options(struct Socket *s, struct Input in, char **to)
             if (code == O_KEEPCNT || code == O_KEEPIDLE || code == O_KEEPINTVL || code == O_USER_TIMEOUT || code > O_USER_TIMEOUT) return refuse(EINVAL, to);
             continue;
         }
-        if (o->only && o->only != s->family) return refuse(EINVAL, to);
+        if (!has_option(s, o)) return refuse(EINVAL, to);
         int error = set_number(s, o->level, o->name, (int)n);
+#ifdef __linux__
+        if (error && code == O_PRIORITY) return refuse(EINVAL, to);
+#endif
         if (error && o->only) return refuse(error, to);
         if (code == O_RECBUF && (int32_t)n > 0 && s->buffer < n && !s->buffer_said) s->buffer = s->datagrams && n > 65536 ? 65536 : n;
     }
@@ -1764,11 +1831,34 @@ static ssize_t get_options(struct Socket *s, struct Input in, char **to)
         case O_READ_PACKETS: if (!s->datagrams) continue; n = s->read_packets; break;
         case O_SHOW_RESET: if (s->datagrams) continue; n = s->tells_reset; break;
         case O_DEBUG: n = s->debugs; break;
+#ifdef __linux__
+        case O_NETNS:
+            if (s->netns) put1(&b, code), put(&b, s->netns, 4 + (size_t)get4(s->netns));
+            continue;
+        case O_PKTOPTIONS: {
+            if (s->family == AF_UNIX) { free(b.at); return refuse(EINVAL, to); }
+            bool six = s->family == AF_INET6;
+            union { struct cmsghdr align; char bytes[1024]; } control;
+            socklen_t size = sizeof control;
+            if (getsockopt(s->fd, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_2292PKTOPTIONS : IP_PKTOPTIONS, &control, &size)) continue;
+            struct msghdr msg = {.msg_control = &control, .msg_controllen = size};
+            struct Bytes opts = {0};
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                int value, which = packet_option(c, &value);
+                if (which < 0) continue;
+                put1(&opts, which == A_TOS ? 9 : which == A_TTL ? O_TTL : 41), put4(&opts, (uint32_t)value);
+            }
+            put1(&b, code), put4(&b, (uint32_t)opts.used), put(&b, opts.at, opts.used);
+            free(opts.at);
+            continue;
+        }
+#else
         case O_PKTOPTIONS:
             /* What came with the last packet nobody asks a stream for. */
             if (s->family != AF_INET6) { free(b.at); return refuse(EINVAL, to); }
             n = 0;
             break;
+#endif
         case O_DEVICE: {
             char name[IFNAMSIZ];
             if (get_device(s, name)) put1(&b, code), put4(&b, (uint32_t)strlen(name)), put(&b, name, strlen(name));
@@ -1788,7 +1878,7 @@ static ssize_t get_options(struct Socket *s, struct Input in, char **to)
                 n = 0;
                 break;
             }
-            if ((o->only && o->only != s->family) || getsockopt(s->fd, o->level, o->name, &value, &size)) continue;
+            if (!has_option(s, o) || getsockopt(s->fd, o->level, o->name, &value, &size)) continue;
             n = o->truth ? value != 0 : value;
         }
         }
@@ -1941,6 +2031,9 @@ static ssize_t get_interface(struct Socket *s, struct Input in, char **to)
             else put4(&b, interface_flags((unsigned short)r.ifr_flags) | (r.ifr_flags & IFF_UP ? 0 : GOES_DOWN));
             continue;
         case I_HARDWARE: {
+#ifdef __linux__
+            if (!ioctl(s->fd, SIOCGIFHWADDR, &r)) put1(&b, I_HARDWARE), put2(&b, 6), put(&b, r.ifr_hwaddr.sa_data, 6);
+#else
             struct ifaddrs *all;
             size_t before = b.used;
             if (getifaddrs(&all)) continue;
@@ -1950,6 +2043,7 @@ static ssize_t get_interface(struct Socket *s, struct Input in, char **to)
             }
             freeifaddrs(all);
             if (b.used == before) put1(&b, I_HARDWARE), put2(&b, 0);
+#endif
             continue;
         }
         default: free(b.at); return refuse(EINVAL, to);
@@ -2114,3 +2208,595 @@ static ErlDrvEntry datagrams = {
     .stop_select = let_go,
 };
 const struct OwnDriver own_streams = {&streams, NULL}, own_datagrams = {&datagrams, NULL};
+
+/* ---- Linux SCTP. An endpoint has many associations. It remains readable
+ * while listening and a connect completes with a notification on that same
+ * descriptor. Only peeloff creates another port. */
+#ifdef LINUX_SCTP
+#include <dlfcn.h>
+#include <linux/sctp.h>
+
+static int (*bind_many)(int, struct sockaddr *, int, int);
+static int (*connect_many)(int, struct sockaddr *, int, sctp_assoc_t *);
+static int (*peel)(int, sctp_assoc_t);
+static int (*local_addresses)(int, sctp_assoc_t, struct sockaddr **);
+static int (*peer_addresses)(int, sctp_assoc_t, struct sockaddr **);
+static int (*free_local)(struct sockaddr *);
+static int (*free_peer)(struct sockaddr *);
+
+enum {
+    O_RTO = 100, O_ASSOC, O_INIT, O_AUTOCLOSE, O_NO_DELAY, O_NO_FRAGMENT, O_MAPPED, O_MAXSEG,
+    O_DEFAULT_SEND = 112, O_EVENTS, O_STATUS = 115, O_PEER_INFO
+};
+
+static ERL_NIF_TERM truth(ErlNifEnv *env, bool yes) { return enif_make_atom(env, yes ? "true" : "false"); }
+static ERL_NIF_TERM endpoint(ErlNifEnv *env, struct sockaddr_storage a)
+{
+    int64_t port;
+    ERL_NIF_TERM ip = address_term(env, &a, sizeof a, &port);
+    return tuple(env, 2, ip, number(env, port));
+}
+static ERL_NIF_TERM send_info(ErlNifEnv *env, const struct sctp_sndrcvinfo *i)
+{
+    ERL_NIF_TERM flags = NIL ^ FACE;
+    if (i->sinfo_flags & SCTP_ADDR_OVER) flags = enif_make_list_cell(env, enif_make_atom(env, "addr_over"), flags);
+    if (i->sinfo_flags & SCTP_UNORDERED) flags = enif_make_list_cell(env, enif_make_atom(env, "unordered"), flags);
+    return tuple(env, 10, enif_make_atom(env, "sctp_sndrcvinfo"), number(env, i->sinfo_stream), number(env, i->sinfo_ssn),
+                 flags, number(env, ntohl(i->sinfo_ppid)), number(env, i->sinfo_context), number(env, i->sinfo_timetolive),
+                 number(env, i->sinfo_tsn), number(env, i->sinfo_cumtsn), number(env, i->sinfo_assoc_id));
+}
+/* prim_inet sends only the writable fields. Its EOF bit is not Linux's. */
+static int take_info(struct Input *in, struct sctp_sndrcvinfo *i)
+{
+    if (left_in(in) < 20) return EINVAL;
+    const unsigned char *p = in->at;
+    unsigned flags = get2(p + 2);
+    if (flags & ~15u) return EINVAL;
+    i->sinfo_stream = get2(p);
+    i->sinfo_flags = (flags & 1 ? SCTP_UNORDERED : 0) | (flags & 2 ? SCTP_ADDR_OVER : 0)
+                   | (flags & 4 ? SCTP_ABORT : 0) | (flags & 8 ? SCTP_EOF : 0);
+    i->sinfo_ppid = htonl(get4(p + 4)), i->sinfo_context = get4(p + 8);
+    i->sinfo_timetolive = get4(p + 12), i->sinfo_assoc_id = (sctp_assoc_t)get4(p + 16);
+    in->at += 20;
+    return 0;
+}
+
+static void send_association(ErlDrvData data, ErlIOVec *v)
+{
+    struct Socket *s = (struct Socket *)data;
+    ErlDrvTermData caller = driver_caller(s->port);
+    struct Token token = {0};
+    size_t skip = take_token(v, &token);
+    if (!skip) {
+        driver_failure_posix(s->port, EINVAL);
+        return;
+    }
+    char *all = malloc(v->size);
+    if (!all) abort();
+    driver_vec_to_buf(v, all, v->size);
+    struct Input in = {(unsigned char *)all + skip, (unsigned char *)all + v->size};
+    struct sctp_sndrcvinfo info = {0};
+    int code = s->fd < 0 ? NO_SOCKET : take_info(&in, &info);
+    if (!code) {
+        struct iovec place = {(void *)in.at, left_in(&in)};
+        _Alignas(struct cmsghdr) char extra[CMSG_SPACE(sizeof info)] = {0};
+        struct msghdr m = {.msg_iov = &place, .msg_iovlen = 1, .msg_control = extra, .msg_controllen = sizeof extra};
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        h->cmsg_level = IPPROTO_SCTP, h->cmsg_type = SCTP_SNDRCV, h->cmsg_len = CMSG_LEN(sizeof info);
+        memcpy(CMSG_DATA(h), &info, sizeof info);
+        ssize_t n;
+        do n = sendmsg(s->fd, &m, MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+        if (n < 0) code = errno;
+        else count_sent(s, (size_t)n);
+    }
+    free(all);
+    if (code == EAGAIN && !(s->state & BUSY)) {
+        /* prim_inet keeps the message and retries once writable. */
+        ErlNifEnv *env = enif_alloc_env();
+        ERL_NIF_TERM ref = NIL ^ FACE;
+        if (token.size) read_term(env, token.at, token.size, &ref, false, true);
+        s->state |= BUSY, s->sender = caller, s->token = token;
+        set_busy_port(s->port, 1);
+        await(s, ERL_DRV_WRITE, true);
+        tell(s, caller, env, tuple(env, 3, atoms[A_REPLY], s->name, ref));
+        return;
+    }
+    answer_sender(s, caller, &token, code);
+    drop_token(&token);
+}
+static void can_send_association(ErlDrvData data, ErlDrvEvent file)
+{
+    struct Socket *s = (struct Socket *)data;
+    if ((int)(intptr_t)file != s->fd) return;
+    await(s, ERL_DRV_WRITE, false);
+    release_sender(s, 0);
+}
+
+static ERL_NIF_TERM notification(ErlNifEnv *env, const union sctp_notification *n, size_t size, bool *error)
+{
+    if (size < sizeof n->sn_header || n->sn_header.sn_length != size) return 0;
+    switch (n->sn_header.sn_type) {
+    case SCTP_ASSOC_CHANGE: {
+        const struct sctp_assoc_change *a = &n->sn_assoc_change;
+        static const char *const states[] = {"comm_up", "comm_lost", "restart", "shutdown_comp", "cant_assoc"};
+        if (size < sizeof *a || a->sac_state >= sizeof states / sizeof *states) return 0;
+        return tuple(env, 6, enif_make_atom(env, "sctp_assoc_change"), enif_make_atom(env, states[a->sac_state]),
+                     number(env, a->sac_error), number(env, a->sac_outbound_streams), number(env, a->sac_inbound_streams), number(env, a->sac_assoc_id));
+    }
+    case SCTP_SHUTDOWN_EVENT:
+        if (size < sizeof n->sn_shutdown_event) return 0;
+        return tuple(env, 2, enif_make_atom(env, "sctp_shutdown_event"), number(env, n->sn_shutdown_event.sse_assoc_id));
+    case SCTP_PEER_ADDR_CHANGE: {
+        const struct sctp_paddr_change *a = &n->sn_paddr_change;
+        static const char *const states[] = {"addr_available", "addr_unreachable", "addr_removed", "addr_added", "addr_made_prim", "addr_confirmed"};
+        if (size < sizeof *a || (unsigned)a->spc_state >= sizeof states / sizeof *states) return 0;
+        return tuple(env, 5, enif_make_atom(env, "sctp_paddr_change"), endpoint(env, a->spc_aaddr),
+                     enif_make_atom(env, states[a->spc_state]), number(env, a->spc_error), number(env, a->spc_assoc_id));
+    }
+    case SCTP_ADAPTATION_INDICATION:
+        if (size < sizeof n->sn_adaptation_event) return 0;
+        return tuple(env, 3, enif_make_atom(env, "sctp_adaptation_event"), number(env, ntohl(n->sn_adaptation_event.sai_adaptation_ind)),
+                     number(env, n->sn_adaptation_event.sai_assoc_id));
+    case SCTP_SEND_FAILED: {
+        const struct sctp_send_failed *a = &n->sn_send_failed;
+        if (size < sizeof *a) return 0;
+        *error = true;
+        ERL_NIF_TERM data;
+        unsigned char *to = enif_make_new_binary(env, size - sizeof *a, &data);
+        if (size > sizeof *a) memcpy(to, a->ssf_data, size - sizeof *a);
+        return tuple(env, 6, enif_make_atom(env, "sctp_send_failed"), truth(env, a->ssf_flags == SCTP_DATA_SENT),
+                     number(env, a->ssf_error), send_info(env, &a->ssf_info), number(env, a->ssf_assoc_id), data);
+    }
+    case SCTP_REMOTE_ERROR:
+        if (size < sizeof n->sn_remote_error) return 0;
+        *error = true;
+        return tuple(env, 4, enif_make_atom(env, "sctp_remote_error"), number(env, ntohs(n->sn_remote_error.sre_error)),
+                     number(env, n->sn_remote_error.sre_assoc_id), NIL ^ FACE);
+    case SCTP_PARTIAL_DELIVERY_EVENT:
+        if (size < sizeof n->sn_pdapi_event) return 0;
+        *error = true;
+        return tuple(env, 3, enif_make_atom(env, "sctp_pdapi_event"), number(env, n->sn_pdapi_event.pdapi_indication),
+                     number(env, n->sn_pdapi_event.pdapi_assoc_id));
+    default: return 0;
+    }
+}
+
+static void association_error(struct Socket *s, int code)
+{
+    if (s->active == PASSIVE) return fail_request(s, s->first, code);
+    ErlNifEnv *env = enif_alloc_env();
+    tell(s, driver_connected(s->port), env, tuple(env, 3, enif_make_atom(env, "sctp_error"), s->name, enif_make_atom(env, error_name(code))));
+}
+static void read_associations(struct Socket *s)
+{
+    for (int round = 0; round < s->read_packets && wants(s); round++) {
+        /* Small user buffers may split a message over several reads. Only
+         * MSG_EOR ends it, including across readiness callbacks. */
+        size_t most = s->buffer < 512 ? 512 : s->buffer;
+        if (most > LARGEST - s->to) most = LARGEST - s->to;
+        if (!most) {
+            driver_failure_posix(s->port, EMSGSIZE);
+            return;
+        }
+        make_room(s, most);
+        struct sockaddr_storage from = {0};
+        struct iovec place = {s->in + s->to, most};
+        _Alignas(struct cmsghdr) char extra[512];
+        struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &place, .msg_iovlen = 1,
+                           .msg_control = extra, .msg_controllen = sizeof extra};
+        ssize_t n = recvmsg(s->fd, &m, 0);
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EINTR) association_error(s, errno);
+            break;
+        }
+        if (!n) {
+            association_error(s, HAS_CLOSED);
+            close_file(s);
+            break;
+        }
+        s->to += (size_t)n;
+        if (!(m.msg_flags & MSG_EOR)) continue;
+        size_t size = s->to;
+        s->to = 0;
+        count_received(s, size);
+        ErlNifEnv *env = enif_alloc_env();
+        ERL_NIF_TERM info = NIL ^ FACE, data;
+        bool error = false;
+        if (m.msg_flags & MSG_NOTIFICATION) {
+            data = notification(env, (const union sctp_notification *)s->in, size, &error);
+            if (!data) {
+                enif_free_env(env);
+                association_error(s, EPROTO);
+                continue;
+            }
+        } else {
+            for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+                if (h->cmsg_level != IPPROTO_SCTP || h->cmsg_type != SCTP_SNDRCV || h->cmsg_len < CMSG_LEN(sizeof(struct sctp_sndrcvinfo))) continue;
+                struct sctp_sndrcvinfo i;
+                memcpy(&i, CMSG_DATA(h), sizeof i);
+                info = enif_make_list_cell(env, send_info(env, &i), info);
+            }
+            data = data_term(s, env, s->in, size);
+        }
+        if (s->active == PASSIVE) {
+            struct Bytes b = {0};
+            put_address(&b, &from, m.msg_namelen);
+            ERL_NIF_TERM address = enif_make_string_len(env, b.at, b.used, ERL_NIF_LATIN1);
+            free(b.at);
+            finish(s, s->first, env, tuple(env, 2, atoms[error ? A_ERROR : A_OK], tuple(env, 3, address, info, data)));
+        } else {
+            int64_t port;
+            ERL_NIF_TERM ip = address_term(env, &from, m.msg_namelen, &port);
+            tell(s, driver_connected(s->port), env, tuple(env, 5, enif_make_atom(env, error ? "sctp_error" : "sctp"), s->name,
+                 ip, number(env, port), tuple(env, 2, info, data)));
+            count_message(s);
+        }
+    }
+    await(s, ERL_DRV_READ, wants(s));
+}
+
+/* ---- SCTP options. Some reads carry an association id, and the answer
+ * is a message with Erlang records, rather than the usual byte string. */
+static const struct Option association_numbers[] = {
+    {O_AUTOCLOSE, IPPROTO_SCTP, SCTP_AUTOCLOSE, false, 0}, {O_NO_DELAY, IPPROTO_SCTP, SCTP_NODELAY, true, 0},
+    {O_NO_FRAGMENT, IPPROTO_SCTP, SCTP_DISABLE_FRAGMENTS, true, 0}, {O_MAPPED, IPPROTO_SCTP, SCTP_I_WANT_MAPPED_V4_ADDR, true, 0},
+    {O_MAXSEG, IPPROTO_SCTP, SCTP_MAXSEG, false, 0}
+};
+static const struct Option *association_number(unsigned code)
+{
+    if (code >= O_AUTOCLOSE && code <= O_MAXSEG) return &association_numbers[code - O_AUTOCLOSE];
+    return option(code);
+}
+static int set_association_option(struct Socket *s, unsigned code, struct Input *in)
+{
+    const unsigned char *p = in->at;
+    size_t n = left_in(in);
+    int name;
+    union {
+        struct sctp_rtoinfo rto;
+        struct sctp_assocparams assoc;
+        struct sctp_initmsg init;
+        struct sctp_event_subscribe events;
+        struct sctp_sndrcvinfo send;
+    } value = {0};
+    socklen_t size;
+    switch (code) {
+    case O_RTO:
+        if (n < 16) return EINVAL;
+        value.rto = (struct sctp_rtoinfo){(sctp_assoc_t)get4(p), get4(p + 4), get4(p + 8), get4(p + 12)};
+        name = SCTP_RTOINFO, size = sizeof value.rto, in->at += 16;
+        break;
+    case O_ASSOC:
+        if (n < 20) return EINVAL;
+        value.assoc = (struct sctp_assocparams){(sctp_assoc_t)get4(p), get2(p + 4), get2(p + 6), get4(p + 8), get4(p + 12), get4(p + 16)};
+        name = SCTP_ASSOCINFO, size = sizeof value.assoc, in->at += 20;
+        break;
+    case O_INIT:
+        if (n < 8) return EINVAL;
+        value.init = (struct sctp_initmsg){get2(p), get2(p + 2), get2(p + 4), get2(p + 6)};
+        name = SCTP_INITMSG, size = sizeof value.init, in->at += 8;
+        break;
+    case O_EVENTS:
+        if (n < 9) return EINVAL;
+        /* The first eight Linux subscriptions are the eight that OTP
+         * implements, in order. OTP leaves authentication disabled. */
+        value.events = (struct sctp_event_subscribe){0};
+        memcpy(&value.events, p, 8);
+        name = SCTP_EVENTS, size = sizeof value.events, in->at += 9;
+        break;
+    case O_DEFAULT_SEND:
+        value.send = (struct sctp_sndrcvinfo){0};
+        if (take_info(in, &value.send)) return EINVAL;
+        name = SCTP_DEFAULT_SEND_PARAM, size = sizeof value.send;
+        break;
+    default: {
+        const struct Option *o = association_number(code);
+        if (!o || n < 4) return EINVAL;
+        in->at += 4;
+        return set_number(s, o->level, o->name, (int)get4(p));
+    }
+    }
+    return setsockopt(s->fd, IPPROTO_SCTP, name, &value, size) ? errno : 0;
+}
+static ERL_NIF_TERM peer_info(ErlNifEnv *env, const struct sctp_paddrinfo *p)
+{
+    return tuple(env, 8, enif_make_atom(env, "sctp_paddrinfo"), number(env, p->spinfo_assoc_id), endpoint(env, p->spinfo_address),
+                 enif_make_atom(env, p->spinfo_state == SCTP_ACTIVE ? "active" : "inactive"),
+                 number(env, p->spinfo_cwnd), number(env, p->spinfo_srtt), number(env, p->spinfo_rto), number(env, p->spinfo_mtu));
+}
+static int association_reply(struct Socket *s, ErlNifEnv *env, ERL_NIF_TERM value, char **to)
+{
+    tell(s, driver_caller(s->port), env, tuple(env, 3, atoms[A_REPLY], s->name, tuple(env, 2, atoms[A_OK], value)));
+    (*to)[0] = 2; /* INET_REP */
+    return 1;
+}
+static ssize_t association_options(struct Socket *s, struct Input in, char **to)
+{
+    static const char *const names[] = {
+        [0] = "reuseaddr", [1] = "keepalive", [2] = "dontroute", [3] = "linger", [4] = "broadcast",
+        [6] = "sndbuf", [7] = "recbuf", [8] = "priority", [9] = "tos", [16] = "ipv6_v6only", [17] = "reuseport",
+        [O_BUFFER] = "buffer", [O_ACTIVE] = "active", [O_MODE] = "mode", [O_READ_PACKETS] = "read_packets",
+        [41] = "tclass", [O_RECVTOS] = "recvtos", [O_RECVTCLASS] = "recvtclass", [O_TTL] = "ttl", [O_RECVTTL] = "recvttl",
+        [O_RTO] = "sctp_rtoinfo", [O_ASSOC] = "sctp_associnfo", [O_INIT] = "sctp_initmsg", [O_AUTOCLOSE] = "sctp_autoclose",
+        [O_NO_DELAY] = "sctp_nodelay", [O_NO_FRAGMENT] = "sctp_disable_fragments", [O_MAPPED] = "sctp_i_want_mapped_v4_addr",
+        [O_MAXSEG] = "sctp_maxseg", [O_DEFAULT_SEND] = "sctp_default_send_param", [O_EVENTS] = "sctp_events",
+        [O_STATUS] = "sctp_status", [O_PEER_INFO] = "sctp_get_peer_addr_info"
+    };
+    ErlNifEnv *env = enif_alloc_env();
+    ERL_NIF_TERM *all = calloc(left_in(&in) + 1, sizeof *all);
+    if (!all) abort();
+    unsigned count = 0;
+    while (left_in(&in)) {
+        unsigned code = *in.at++;
+        if (code >= sizeof names / sizeof *names || !names[code]) goto invalid;
+        sctp_assoc_t id = 0;
+        if (code == O_RTO || code == O_ASSOC || code == O_DEFAULT_SEND || code == O_STATUS || code == O_PEER_INFO) {
+            if (left_in(&in) < 4) goto invalid;
+            id = (sctp_assoc_t)get4(in.at);
+            in.at += 4;
+        }
+        ERL_NIF_TERM value;
+        switch (code) {
+        case O_ACTIVE:
+            value = s->active == COUNTED ? number(env, s->left) : s->active == ONCE ? enif_make_atom(env, "once") : truth(env, s->active == ACTIVE);
+            break;
+        case O_MODE: value = enif_make_atom(env, s->mode == AS_BINARY ? "binary" : "list"); break;
+        case O_BUFFER: value = number(env, s->buffer); break;
+        case O_READ_PACKETS: value = number(env, s->read_packets); break;
+        case O_LINGER: {
+            struct linger l;
+            if (getsockopt(s->fd, SOL_SOCKET, SO_LINGER, &l, &(socklen_t){sizeof l})) continue;
+            value = tuple(env, 2, truth(env, l.l_onoff), number(env, l.l_linger));
+            break;
+        }
+        case O_INIT: {
+            struct sctp_initmsg i = {0};
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_INITMSG, &i, &(socklen_t){sizeof i})) continue;
+            value = tuple(env, 5, enif_make_atom(env, "sctp_initmsg"), number(env, i.sinit_num_ostreams), number(env, i.sinit_max_instreams),
+                          number(env, i.sinit_max_attempts), number(env, i.sinit_max_init_timeo));
+            break;
+        }
+        case O_EVENTS: {
+            struct sctp_event_subscribe events = {0};
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_EVENTS, &events, &(socklen_t){sizeof events})) continue;
+            ERL_NIF_TERM fields[10] = {enif_make_atom(env, "sctp_event_subscribe")};
+            for (int i = 0; i < 9; i++) fields[i + 1] = truth(env, ((unsigned char *)&events)[i]);
+            value = enif_make_tuple_from_array(env, fields, 10);
+            break;
+        }
+        case O_DEFAULT_SEND: {
+            struct sctp_sndrcvinfo i = {.sinfo_assoc_id = id};
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_DEFAULT_SEND_PARAM, &i, &(socklen_t){sizeof i})) continue;
+            value = send_info(env, &i);
+            break;
+        }
+        case O_RTO: {
+            struct sctp_rtoinfo r = {.srto_assoc_id = id};
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_RTOINFO, &r, &(socklen_t){sizeof r})) continue;
+            value = tuple(env, 5, enif_make_atom(env, "sctp_rtoinfo"), number(env, r.srto_assoc_id), number(env, r.srto_initial),
+                          number(env, r.srto_max), number(env, r.srto_min));
+            break;
+        }
+        case O_ASSOC: {
+            struct sctp_assocparams a = {.sasoc_assoc_id = id};
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_ASSOCINFO, &a, &(socklen_t){sizeof a})) continue;
+            value = tuple(env, 7, enif_make_atom(env, "sctp_assocparams"), number(env, a.sasoc_assoc_id), number(env, a.sasoc_asocmaxrxt),
+                          number(env, a.sasoc_number_peer_destinations), number(env, a.sasoc_peer_rwnd), number(env, a.sasoc_local_rwnd), number(env, a.sasoc_cookie_life));
+            break;
+        }
+        case O_STATUS: {
+            static const char *const states[] = {"empty", "closed", "cookie_wait", "cookie_echoed", "established",
+                                                "shutdown_pending", "shutdown_sent", "shutdown_received", "shutdown_ack_sent"};
+            struct sctp_status a = {.sstat_assoc_id = id};
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_STATUS, &a, &(socklen_t){sizeof a})) continue;
+            if ((unsigned)a.sstat_state >= sizeof states / sizeof *states) goto invalid;
+            value = tuple(env, 10, enif_make_atom(env, "sctp_status"), number(env, a.sstat_assoc_id), enif_make_atom(env, states[a.sstat_state]),
+                          number(env, a.sstat_rwnd), number(env, a.sstat_unackdata), number(env, a.sstat_penddata),
+                          number(env, a.sstat_instrms), number(env, a.sstat_outstrms), number(env, a.sstat_fragmentation_point), peer_info(env, &a.sstat_primary));
+            break;
+        }
+        case O_PEER_INFO: {
+            struct sctp_paddrinfo a = {.spinfo_assoc_id = id};
+            struct sockaddr_storage address;
+            socklen_t size;
+            if (take_address(s, &in, &address, &size)) goto invalid;
+            a.spinfo_address = address;
+            if (getsockopt(s->fd, IPPROTO_SCTP, SCTP_GET_PEER_ADDR_INFO, &a, &(socklen_t){sizeof a})) continue;
+            value = peer_info(env, &a);
+            break;
+        }
+        default: {
+            const struct Option *o = association_number(code);
+            int n = 0;
+            if (!o || getsockopt(s->fd, o->level, o->name, &n, &(socklen_t){sizeof n})) continue;
+            value = o->truth ? truth(env, n) : number(env, n);
+        }
+        }
+        all[count++] = tuple(env, 2, enif_make_atom(env, names[code]), value);
+    }
+    ERL_NIF_TERM list = enif_make_list_from_array(env, all, count);
+    free(all);
+    return association_reply(s, env, list, to);
+invalid:
+    free(all);
+    enif_free_env(env);
+    return refuse(EINVAL, to);
+}
+
+/* ---- Lists of addresses and association lifetime. libsctp takes packed
+ * sockaddr_in and sockaddr_in6 records, with no storage-sized padding. */
+static ssize_t association_addresses(struct Socket *s, struct Input in, bool peer, char **to, size_t room)
+{
+    if (left_in(&in) != 4) return refuse(EINVAL, to);
+    struct sockaddr *addresses = NULL;
+    int n = (peer ? peer_addresses : local_addresses)(s->fd, (sctp_assoc_t)get4(in.at), &addresses);
+    if (n < 0) return refuse(errno, to);
+    struct Bytes b = {0};
+    char *p = (char *)addresses;
+    for (int i = 0; i < n; i++) {
+        struct sockaddr_storage a = {0};
+        sa_family_t family;
+        memcpy(&family, p, sizeof family);
+        if (family != AF_INET && family != AF_INET6) {
+            (peer ? free_peer : free_local)(addresses);
+            free(b.at);
+            return refuse(EAFNOSUPPORT, to);
+        }
+        socklen_t size = family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+        memcpy(&a, p, size);
+        put_address(&b, &a, size);
+        p += size;
+    }
+    if (addresses) (peer ? free_peer : free_local)(addresses);
+    return say_ok(&b, to, room);
+}
+
+static ssize_t associate(struct Socket *s, struct Input in, bool connecting, char **to)
+{
+    if (!(s->state & IS_OPEN)) return refuse(NO_SOCKET, to);
+    if (left_in(&in) < (connecting ? 5 : 2)) return refuse(EINVAL, to);
+    int expected = 0, op = 0;
+    if (connecting) {
+        in.at += 4; /* timeout: gen_sctp waits for comm_up itself */
+        if (*in.at != 7) { /* INET_AF_LIST */
+            struct sockaddr_storage a;
+            socklen_t size;
+            if (take_address(s, &in, &a, &size) || left_in(&in) || (a.ss_family != AF_INET && a.ss_family != AF_INET6)) return refuse(EINVAL, to);
+            if (connect(s->fd, (struct sockaddr *)&a, size) && errno != EINPROGRESS) return refuse(errno, to);
+            return done(to);
+        }
+        if (left_in(&in) < 2) return refuse(EINVAL, to);
+        expected = in.at[1];
+        in.at += 2;
+    } else op = *in.at++ ? SCTP_BINDX_ADD_ADDR : SCTP_BINDX_REM_ADDR;
+    struct Bytes packed = {0};
+    int count = 0, code = 0;
+    while (left_in(&in)) {
+        struct sockaddr_storage a;
+        socklen_t size;
+        if (take_address(s, &in, &a, &size) || (a.ss_family != AF_INET && a.ss_family != AF_INET6)) {
+            code = EINVAL;
+            break;
+        }
+        put(&packed, &a, size);
+        count++;
+    }
+    sctp_assoc_t id = 0;
+    if (!count || (connecting && count != expected)) code = EINVAL;
+    if (!code) {
+        struct sockaddr *a = (struct sockaddr *)packed.at;
+        if (connecting) {
+            if (connect_many(s->fd, a, count, &id) < 0 && errno != EINPROGRESS) code = errno;
+        } else if (bind_many(s->fd, a, count, op) < 0) code = errno;
+    }
+    free(packed.at);
+    if (code) return refuse(code, to);
+    if (!connecting) return done(to);
+    struct Bytes b = {0};
+    put4(&b, (uint32_t)id);
+    return say_ok(&b, to, 64);
+}
+
+static ssize_t peel_association(struct Socket *s, struct Input in, char **to)
+{
+    if (left_in(&in) != 4) return refuse(EINVAL, to);
+    int fd = peel(s->fd, (sctp_assoc_t)get4(in.at));
+    if (fd < 0) return refuse(errno, to);
+    set_nonblocking(fd);
+    struct Socket *child = new_socket(true);
+    child->sctp = true, child->fd = fd, child->family = s->family, child->type = SOCK_STREAM, child->protocol = IPPROTO_SCTP;
+    child->state = IS_OPEN | IS_BOUND | IS_CONNECTED;
+    child->mode = s->mode, child->buffer = s->buffer, child->buffer_said = s->buffer_said;
+    ErlDrvPort port = driver_create_port(s->port, driver_caller(s->port), "sctp_inet", (ErlDrvData)child);
+    if (port == NO_PORT) {
+        close(fd);
+        free(child);
+        return refuse(NO_MORE_PORTS, to);
+    }
+    join(child, port);
+    return association_reply(s, enif_alloc_env(), child->name, to);
+}
+
+static ErlDrvData start_associations(ErlDrvPort port, char *name)
+{
+    struct Socket *s = (struct Socket *)start_udp(port, name);
+    s->sctp = true;
+    return (ErlDrvData)s;
+}
+static ssize_t association_control(ErlDrvData data, unsigned command, char *from, size_t size, char **to, size_t room)
+{
+    struct Socket *s = (struct Socket *)data;
+    struct Input in = {(unsigned char *)from, (unsigned char *)from + size};
+    switch (command - FIRST_COMMAND) {
+    case DO_OPEN:
+        if (size != 3 || (in.at[0] != INET && in.at[0] != INET6) || (in.at[1] != SEQUENCED && in.at[1] != STREAM) || in.at[2] != 3)
+            return refuse(EINVAL, to);
+        return do_open(s, in, to);
+    case DO_ADOPT: {
+        if (size < 10) return refuse(EINVAL, to);
+        int proto;
+        if (getsockopt((int)get4(in.at + 2), SOL_SOCKET, SO_PROTOCOL, &proto, &(socklen_t){sizeof proto})) return refuse(errno, to);
+        if (proto != IPPROTO_SCTP) return refuse(EINVAL, to);
+        return do_adopt(s, in, to);
+    }
+    case DO_CONNECT: return associate(s, in, true, to);
+    case DO_LISTEN: return do_listen(s, in, to);
+    case GET_NAMES: return association_addresses(s, in, false, to, room);
+    case GET_PEERS: return association_addresses(s, in, true, to, room);
+    case GET_OPTIONS: return association_options(s, in, to);
+    case 62: return associate(s, in, false, to); /* SCTP_REQ_BINDX */
+    case 63: return peel_association(s, in, to); /* SCTP_REQ_PEELOFF */
+    default: return control(data, command, from, size, to, room);
+    }
+}
+static ErlDrvEntry associations = {
+    .start = start_associations, .stop = stop, .ready_input = ready_input, .ready_output = can_send_association, .driver_name = "sctp_inet",
+    .control = association_control, .timeout = timeout, .outputv = send_association, .extended_marker = EXTENDED_MARKER,
+    .major_version = DRIVER_MAJOR, .minor_version = DRIVER_MINOR, .driver_flags = ERL_DRV_FLAG_USE_PORT_LOCKING, .stop_select = let_go,
+};
+#endif
+
+/* OTP's dynamically linked inet driver interns its atoms as soon as it finds
+ * sctp_bindx. It does not require a successful socket or the other entry points. */
+int vm_nif_sctp_atoms(void)
+{
+#ifdef LINUX_SCTP
+    void *handle = dlopen("libsctp.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return 0;
+    int available = dlsym(handle, "sctp_bindx") != NULL;
+    dlclose(handle);
+    return available;
+#else
+    return 0;
+#endif
+}
+
+const struct OwnDriver *association_driver(void)
+{
+#ifdef LINUX_SCTP
+    static const struct OwnDriver driver = {&associations, NULL};
+    static void *library;
+    if (library) return &driver;
+    void *handle = dlopen("libsctp.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return NULL;
+    bind_many = dlsym(handle, "sctp_bindx");
+    /* VERS_1 takes three arguments. Only VERS_3 returns the association
+     * id even for a nonblocking connect in progress. */
+    connect_many = dlvsym(handle, "sctp_connectx", "VERS_3");
+    peel = dlsym(handle, "sctp_peeloff");
+    local_addresses = dlsym(handle, "sctp_getladdrs");
+    peer_addresses = dlsym(handle, "sctp_getpaddrs");
+    free_local = dlsym(handle, "sctp_freeladdrs");
+    free_peer = dlsym(handle, "sctp_freepaddrs");
+    if (bind_many && connect_many && peel && local_addresses && peer_addresses && free_local && free_peer) {
+        int fd = socket(AF_INET, SOCK_SEQPACKET | SOCK_CLOEXEC, IPPROTO_SCTP);
+        if (fd >= 0) {
+            close(fd);
+            library = handle;
+            return &driver;
+        }
+    }
+    dlclose(handle);
+#endif
+    return NULL;
+}

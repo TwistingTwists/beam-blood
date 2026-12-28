@@ -4,6 +4,10 @@
 %% everything that can go with them, files, names and interfaces. All is between sockets of this computer.
 -module(bare_sockets).
 -export([again/0, alone/0, attempt/1, bare_sockets/0, cases/0, one_round/1, steps_of/1]).
+-ifdef(TEST).
+-export([close_controls/0]).
+-export([bigfile_close_controls/0]).
+-endif.
 -import(steps, [pick/2, random/2]).
 %% Notes what this answers, or how it fails.
 -define(S(E), noted(t(fun() -> E end))).
@@ -51,6 +55,23 @@ told(S) -> receive {'$socket', {'$socket', S}, _, _} = X -> X after 5000 -> late
 
 sock(D, T, P) -> {ok, S} = prim_socket:open(D, T, P, #{}), S.
 bound(D, T, P, A) -> S = sock(D, T, P), ok = prim_socket:bind(S, A), {ok, N} = prim_socket:sockname(S), {S, N}.
+bound_name(D, A) ->
+    {S, N} = bound(D, dgram, default, A),
+    case D =:= local andalso A =:= #{family => local, path => []} andalso os:type() =:= {unix, linux} of
+        true -> autobind(S, N, prim_socket:sockname(S));
+        false -> N
+    end.
+
+%% Linux chooses five hex digits in the abstract namespace. Check the same
+%% name twice and send to it to prove it belongs to this very socket.
+autobind(S, N, Again) ->
+    #{family := local, path := <<0, Hex:5/binary>>} = N,
+    true = lists:all(fun(C) -> ($0 =< C andalso C =< $9) orelse ($a =< C andalso C =< $f) end, binary_to_list(Hex)),
+    {ok, N} = Again,
+    ok = prim_socket:sendto(S, <<"name">>, N, [], make_ref()),
+    {ok, {N, <<"name">>}} = prim_socket:recvfrom(S, 0, [], zero),
+    N#{path := autobind}.
+
 u4() -> bound(inet, dgram, udp, #{family => inet, addr => loopback, port => 0}).
 u6() -> bound(inet6, dgram, udp, #{family => inet6, addr => loopback, port => 0}).
 lo() -> #{family => inet, addr => loopback, port => 0}.
@@ -89,6 +110,57 @@ alone() -> [
 
 %% ---- who comes first, and what becomes of the others
 
+%% I6, I7. Check the entire drain with the original socket and reference,
+%% before plain/1 erases socket identity. Never discard an extra message.
+%% A deferred stop also owes its closer one matching callback after abort.
+%% Even a matching reply and callback must not reuse a known handle.
+closed_waiter(S, R, Reply, Mail, OtherRefs) ->
+    Abort = {'$socket', {'$socket', S}, abort, {R, closed}},
+    case {Reply, Mail} of
+        {ok, [Abort]} -> {ok, [Abort]};
+        {{ok, Ref}, [Abort, {'$socket', {'$socket', S}, close, Ref}]}
+          when is_reference(Ref), Ref =/= R, Ref =/= S ->
+            case lists:member(Ref, OtherRefs) of
+                true -> error({bad_stop, S, R, Reply, Mail});
+                false -> {ok, [Abort]}
+            end;
+        _ -> error({bad_stop, S, R, Reply, Mail})
+    end.
+
+%% The same process owns both ends. Peer EOF can make the read ready
+%% before its own socket stops. Exactly one notification is due.
+owner_event(S, R, [{'$socket', {'$socket', S}, select, R}]) -> {reader_released, R};
+owner_event(S, R, [{'$socket', {'$socket', S}, abort, {R, closed}}]) -> {reader_released, R};
+owner_event(S, R, Mail) -> error({bad_owner_event, S, R, Mail}).
+
+%% A completed selection cannot be retracted. Only select_sent owes mail.
+cancel_event(_, R, ok, []) -> {cancelled, R};
+cancel_event(S, R, select_sent, [{'$socket', {'$socket', S}, select, R}]) -> {cancelled, R};
+cancel_event(S, R, Reply, Mail) -> error({bad_cancel, S, R, Reply, Mail}).
+
+%% Readiness may follow both cancellations after a quiet interval.
+%% Wait for the four messages in arrival order, then check for extras.
+%% A short list still fails accept_events/5.
+accept_mail(0) -> fl();
+accept_mail(Left) ->
+    receive Message -> [Message | accept_mail(Left - 1)]
+    after 1000 -> []
+    end.
+
+%% Both cancellations precede connect. The listener and the client are
+%% distinct sources of readiness. Keep the listener's order and require
+%% the client's one selection, with the right handle on each socket.
+accept_events(L, C, R1, R4, Mail) ->
+    First = {'$socket', {'$socket', L}, abort, {R1, cancelled}},
+    Next = {'$socket', {'$socket', L}, abort, {R4, cancelled}},
+    Listen = {'$socket', {'$socket', L}, select, zero},
+    Connect = {'$socket', {'$socket', C}, select, R1},
+    case Mail of
+        [First, Next, Listen, Connect] -> {[First, Next, Listen], [Connect]};
+        [First, Next, Connect, Listen] -> {[First, Next, Listen], [Connect]};
+        _ -> error({bad_accept_events, L, C, R1, R4, Mail})
+    end.
+
 several() -> [
     {recv_same, fun() -> {C, A} = pair(), R1 = r(), R2 = r(),
         ?S(prim_socket:recv(A, 0, [], R1)), ?S(st(A)), ?S(prim_socket:recv(A, 0, [], R1)), ?S(prim_socket:recv(A, 0, [], R2)), ?S(st(A)), ?S(prim_socket:recv(A, 0, [], zero)), ?S(st(A)),
@@ -106,22 +178,47 @@ several() -> [
     {reader_dies, fun() -> {C, A} = pair(), P = new(), Q = new(), R1 = r(), R2 = r(), R3 = r(),
         on(P, fun() -> prim_socket:recv(A, 0, [], R1) end), on(Q, fun() -> prim_socket:recv(A, 0, [], R2) end), ?S(prim_socket:recv(A, 0, [], R3)), P ! stop, ?S(fl()), ?S(st(A)), Q ! stop, ?S(fl()), ?S(st(A)), send(C, <<"abc">>, [], R1), ?S(fl()), ?S(st(A)) end},
     {close_with_readers, fun() -> {_, A} = pair(), P = new(), Q = new(), W = new(), R1 = r(), R2 = r(), R3 = r(),
-        on(P, fun() -> prim_socket:recv(A, 0, [], R1) end), on(Q, fun() -> prim_socket:recvmsg(A, 0, 0, [], R2) end), ?S(on(W, fun() -> send(A, binary:copy(<<0>>, 5000000), [], R3) =/= ok end)), ?S(st(A)), X = on(Q, fun() -> prim_socket:close(A) end), ?S(X), ?S(st(A)), ?S(fl(P)), ?S(fl(Q)), ?S(fl(W)), ?S(fl()),
+        on(P, fun() -> prim_socket:recv(A, 0, [], R1) end), on(Q, fun() -> prim_socket:recvmsg(A, 0, 0, [], R2) end), ?S(on(W, fun() -> send(A, binary:copy(<<0>>, 5000000), [], R3) =/= ok end)), ?S(st(A)), Reply = on(Q, fun() -> prim_socket:close(A) end),
+        State = st(A), PMail = fl(P), QMail = fl(Q), WMail = fl(W), Mine = fl(),
+        trace_closes(close_with_readers, {A, R2, Reply, QMail}),
+        {X, Aborts} = closed_waiter(A, R2, Reply, QMail, [R1, R3]),
+        noted(X), noted(State), noted(PMail), noted(Aborts), noted(WMail), noted(Mine),
         ?S(prim_socket:close(A)), ?S(prim_socket:recv(A, 0, [], R1)), ?S(send(A, <<"a">>, [], R1)), ?S(prim_socket:cancel(A, recv, R1)), ?S(prim_socket:getopt(A, {socket, type})), ?S(prim_socket:setopt(A, {socket, keepalive}, true)), ?S(prim_socket:sockname(A)), ?S(prim_socket:shutdown(A, read)), ?S([prim_socket:getopt(A, {otp, O}) || O <- [meta, fd, domain, rcvbuf, controlling_process]]), ?S([prim_socket:setopt(A, {otp, O}, V) || {O, V} <- [{meta, 1}, {rcvbuf, 5}, {iow, true}]]),
         ?S(prim_socket:finalize_close(A)), ?S(on(Q, fun() -> prim_socket:finalize_close(A) end)), ?S(prim_socket:finalize_close(A)), ?S(st(A)), ?S({X, prim_socket:close(A)}), ?S(prim_socket:info(A)) end},
     {close_plain, fun() -> {_, A} = pair(), ?S(prim_socket:finalize_close(A)), ?S(prim_socket:close(A)), ?S(st(A)), ?S(fl()), ?S(prim_socket:finalize_close(A)), ?S(st(A)) end},
-    {close_own_reader, fun() -> {_, A} = pair(), R = r(), prim_socket:recv(A, 0, [], R), ?S(prim_socket:close(A)), ?S(fl()), ?S(prim_socket:finalize_close(A)) end},
-    {owner_dies, fun() -> P = new(), A = on(P, fun() -> {C, A} = pair(), put(c, C), A end), R = r(), ?S(prim_socket:recv(A, 0, [], R)), ?S(st(A)), P ! stop, ?S(fl()), ?S(st(A)), ?S(prim_socket:recv(A, 0, [], R)), ?S(prim_socket:close(A)), ?S(prim_socket:finalize_close(A)) end},
-    {new_owner, fun() -> {_, A} = pair(), P = new(), ?S(prim_socket:setopt(A, {otp, controlling_process}, P)), ?S(prim_socket:setopt(A, {otp, controlling_process}, self())), ?S(prim_socket:getopt(A, {otp, controlling_process}) =:= {ok, P}), ?S(on(P, fun() -> prim_socket:setopt(A, {otp, controlling_process}, P) end)), P ! stop, z(20), ?S(st(A)), {_, B} = pair(), D = spawn(fun() -> ok end), z(5), ?S(prim_socket:setopt(B, {otp, controlling_process}, D)), ?S(st(B)) end},
+    {close_own_reader, fun() -> {_, A} = pair(), R = r(), select = prim_socket:recv(A, 0, [], R),
+        Reply = prim_socket:close(A), Mail = fl(),
+        trace_closes(close_own_reader, {A, R, Reply, Mail}),
+        {Ready, Aborts} = closed_waiter(A, R, Reply, Mail, []),
+        noted(Ready), noted(Aborts), ?S(prim_socket:finalize_close(A)) end},
+    {owner_dies, fun() -> P = new(), A = on(P, fun() -> {C, A} = pair(), put(c, C), A end), R = r(), ?S(prim_socket:recv(A, 0, [], R)), ?S(st(A)), P ! stop,
+        Mail = fl(), State = st(A),
+        trace_closes(owner_dies, {A, R, Mail, State}),
+        noted(owner_event(A, R, Mail)), noted(State), ?S(prim_socket:recv(A, 0, [], R)), ?S(prim_socket:close(A)), ?S(prim_socket:finalize_close(A)) end},
+    {new_owner, fun() -> {_, A} = pair(), P = new(), ?S(prim_socket:setopt(A, {otp, controlling_process}, P)), ?S(prim_socket:setopt(A, {otp, controlling_process}, self())), ?S(prim_socket:getopt(A, {otp, controlling_process}) =:= {ok, P}), ?S(on(P, fun() -> prim_socket:setopt(A, {otp, controlling_process}, P) end)),
+        %% Allow socket cleanup to run after the owner exits, even if stop was queued.
+        M = monitor(process, P), P ! stop,
+        receive {'DOWN', M, process, P, Reason} -> normal = Reason end,
+        z(20), ?S(st(A)), {_, B} = pair(), D = spawn(fun() -> ok end), z(5), ?S(prim_socket:setopt(B, {otp, controlling_process}, D)), ?S(st(B)) end},
     {zero_with_queue, fun() -> {_, A} = pair(), P = new(), Q = new(), [R1, R2] = [r(), r()], on(P, fun() -> prim_socket:recv(A, 0, [], R1) end), on(Q, fun() -> prim_socket:recv(A, 0, [], R2) end), ?S(on(P, fun() -> prim_socket:recv(A, 0, [], zero) end)), ?S(st(A)), ?S(on(Q, fun() -> prim_socket:recv(A, 0, [], R2) end)), ?S(fl(P)), ?S(cn(A)) end},
     {cancel_sent, fun() -> {C, A} = pair(), P = new(), [R1, R2, R3] = [r(), r(), r()], ?S(prim_socket:recv(A, 0, [], R1)), on(P, fun() -> prim_socket:recv(A, 0, [], R2) end), send(C, <<"abc">>, [], R1), z(20), ?S(prim_socket:cancel(A, recv, R3)), ?S(prim_socket:cancel(A, recv, R1)), ?S(fl()), ?S(st(A)), ?S(fl(P)), ?S(on(P, fun() -> prim_socket:cancel(A, recv, R3) end)), ?S(on(P, fun() -> prim_socket:cancel(A, recv, R2) end)), ?S(cn(A)) end},
     {queued_wrong_ref, fun() -> {_, A} = pair(), P = new(), [R1, R2, R3] = [r(), r(), r()], ?S(prim_socket:recv(A, 0, [], R1)), on(P, fun() -> prim_socket:recv(A, 0, [], R2) end), ?S(on(P, fun() -> prim_socket:cancel(A, recv, R3) end)), ?S(st(A)), ?S(prim_socket:cancel(A, recv, R2)), ?S(on(P, fun() -> prim_socket:cancel(A, recv, R2) end)) end},
     {close_sent, fun() -> {C, A} = pair(), P = new(), [R1, R2] = [r(), r()], ?S(prim_socket:recv(A, 0, [], R1)), on(P, fun() -> prim_socket:recv(A, 0, [], R2) end), send(C, <<"abc">>, [], R1), z(20), ?S(prim_socket:close(A)), ?S(fl()), ?S(fl(P)), ?S(prim_socket:finalize_close(A)), ?S(cn(A)) end},
     {connect, fun() -> {L, N} = listener(), P = new(), [R1, R2] = [r(), r()], {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:connect(C)), ?S(st(C)), ?S(prim_socket:connect(C, R1, N)), ?S(st(C)), ?S(on(P, fun() -> prim_socket:connect(C, R2, N) end)), ?S(on(P, fun() -> prim_socket:connect(C) end)), ?S(prim_socket:connect(C, R2, N)), ?S(st(C)), ?S(fl()), ?S(element(1, prim_socket:sockname(C))), ?S(element(1, prim_socket:peername(C))), ?S(send(C, <<"a">>, [], R1)), ?S(prim_socket:recv(C, 0, [], R1)), ?S(prim_socket:connect(C)), ?S(st(C)), ?S(prim_socket:connect(C)), ?S(prim_socket:connect(C, R2, N)), ?S(st(C)), ?S(cn(C)), prim_socket:close(L) end},
-    {connect_cancel, fun() -> {_, N} = listener(), [R1] = [r()], {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:connect(C, R1, N)), ?S(prim_socket:cancel(C, connect, R1)), ?S(st(C)), ?S(fl()), ?S(prim_socket:cancel(C, connect, R1)), ?S(prim_socket:connect(C)), ?S(prim_socket:connect(C, R1, N)), ?S(st(C)) end},
+    {connect_cancel, fun() -> {_, N} = listener(), [R1] = [r()], {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:connect(C, R1, N)), Reply = prim_socket:cancel(C, connect, R1),
+        State = st(C), Mail = fl(),
+        trace_closes(connect_cancel, {C, R1, Reply, Mail}),
+        noted(cancel_event(C, R1, Reply, Mail)), noted(State), ?S(prim_socket:cancel(C, connect, R1)), ?S(prim_socket:connect(C)), ?S(prim_socket:connect(C, R1, N)), ?S(st(C)) end},
     {refused, fun() -> {L, N} = listener(), ok = prim_socket:close(L), prim_socket:finalize_close(L), [R1] = [r()], {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:connect(C, R1, N)), ?S(fl()), ?S(prim_socket:connect(C)), ?S(st(C)), ?S(prim_socket:connect(C)), ?S(prim_socket:connect(C, R1, N)), ?S(st(C)) end},
     {accept, fun() -> {L, N} = listener(), P = new(), Q = new(), [R1, R2, R3, R4] = [r(), r(), r(), r()], ?S(cn(L)), ?S(prim_socket:accept(L, R1)), ?S(st(L)), ?S(on(P, fun() -> prim_socket:accept(L, R2) end)), ?S(on(Q, fun() -> prim_socket:accept(L, R3) end)), ?S(st(L)), ?S(on(Q, fun() -> prim_socket:accept(L, R3) end)), ?S(prim_socket:accept(L, R4)), ?S(catch prim_socket:accept(L, zero)), ?S(on(P, fun() -> prim_socket:accept(L, zero) end)),
-        {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:connect(C, R1, N)), ?S(fl()), ?S(fl(P)), ?S(fl(Q)), ?S(on(P, fun() -> prim_socket:accept(L, R2) end)), ?S(begin {ok, A} = prim_socket:accept(L, R4), st(A) end), ?S(fl(P)), ?S(st(L)), ?S(on(P, fun() -> prim_socket:accept(L, R2) end)), ?S(on(P, fun() -> prim_socket:cancel(L, accept, R2) end)), ?S(on(Q, fun() -> prim_socket:cancel(L, accept, R3) end)), ?S(st(L)), ?S(prim_socket:cancel(L, accept, R3)), ?S(cn(L)), ?S(prim_socket:accept(L, R1)), ?S(prim_socket:cancel(L, recv, R1)), on(P, fun() -> prim_socket:accept(L, R2) end), ?S(prim_socket:close(L)), ?S(fl()), ?S(fl(P)) end},
+        {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:connect(C, R1, N)),
+        Events = accept_mail(4), trace_closes(accept_events, {L, C, R1, R4, Events}),
+        noted(accept_events(L, C, R1, R4, Events)),
+        ?S(fl(P)), ?S(fl(Q)), ?S(on(P, fun() -> prim_socket:accept(L, R2) end)), ?S(begin {ok, A} = prim_socket:accept(L, R4), st(A) end), ?S(fl(P)), ?S(st(L)), ?S(on(P, fun() -> prim_socket:accept(L, R2) end)), ?S(on(P, fun() -> prim_socket:cancel(L, accept, R2) end)), ?S(on(Q, fun() -> prim_socket:cancel(L, accept, R3) end)), ?S(st(L)), ?S(prim_socket:cancel(L, accept, R3)), ?S(cn(L)), ?S(prim_socket:accept(L, R1)), ?S(prim_socket:cancel(L, recv, R1)), on(P, fun() -> prim_socket:accept(L, R2) end),
+        Reply = prim_socket:close(L), Mail = fl(), PMail = fl(P),
+        trace_closes(accept, {L, R1, Reply, Mail}),
+        {Ready, Aborts} = closed_waiter(L, R1, Reply, Mail, [R2, R3, R4, C]),
+        noted(Ready), noted(Aborts), noted(PMail) end},
     {accept_not_listening, fun() -> {ok, C} = prim_socket:open(inet, stream, tcp, #{}), ?S(prim_socket:accept(C, r())), ?S(prim_socket:accept(C, foo)), ?S(prim_socket:recv(C, 0, [], r())), ?S(send(C, <<"a">>, [], r())), ?S(prim_socket:recv(C, 0, [], foo)), ?S(send(C, <<"a">>, [], foo)), ?S(prim_socket:listen(C, 5)), ?S(prim_socket:listen(C, -5)), ?S(prim_socket:listen(C, foo)), ?S(st(C)), ?S(cn(C)) end},
     {writers, fun() -> {C, A} = pair(), P = new(), Q = new(), [R1, R2, R3, R4] = [r(), r(), r(), r()], B = binary:copy(<<0>>, 8000000), ok = prim_socket:setopt(A, {socket, sndbuf}, 10000), ok = prim_socket:setopt(C, {socket, rcvbuf}, 10000), ?S(element(1, send(A, B, [], R1))), z(20), F = fl(), ?S(st(A)), ?S(on(P, fun() -> send(A, <<"p">>, [], R2) end)), ?S(on(Q, fun() -> sendv(A, [<<"q">>], R3) end)), ?S(on(Q, fun() -> sendto(A, <<"q">>, #{family => inet, addr => loopback}, [], R3) end)), ?S(st(A)), ?S(on(Q, fun() -> prim_socket:cancel(A, send, R3) end)), ?S(st(A)), ?S(maps:without([write_byte, write_pkg_max, write_tries, write_waits], cn(A))), ?S(prim_socket:close(A)), ?S({F == [], length(fl())}), ?S(fl(P)), ?S(fl(Q)), R4 end},
     {counters, fun() -> {C, A} = pair(), ?S(send(A, <<"hello">>, [], r())), ?S(cn(A)), ?S(send(A, <<>>, [], r())), ?S(cn(A)), ?S(sendv(A, [<<"ab">>, <<"cd">>], r())), ?S(cn(A)), ?S(sendv(A, [], r())), ?S(cn(A)), ?S(sendmsg(A, #{iov => [<<"xyz">>]}, [], r(), [<<"xyz">>])), ?S(cn(A)), z(10),
@@ -130,12 +227,80 @@ several() -> [
 
 %% ---- everything else
 
+%% I6, I7. Both writers used R on C. Check their entire mailboxes before
+%% plain/1 hides socket identity. Only a deferred close owes a callback.
+bigfile_close(C, A, H, R, Reply, Mine, Queued) ->
+    Abort = {'$socket', {'$socket', C}, abort, {R, closed}},
+    case {Reply, Mine, Queued} of
+        {ok, [Abort], [Abort]} -> {ok, [Abort], Queued};
+        {{ok, Ref}, [Abort, {'$socket', {'$socket', C}, close, Ref}], [Abort]}
+          when is_reference(Ref), Ref =/= R, Ref =/= C, Ref =/= A, Ref =/= H ->
+            {ok, [Abort], Queued};
+        _ -> error({bad_bigfile_close, C, A, H, R, Reply, Mine, Queued})
+    end.
+
+-ifdef(TEST).
+bigfile_close_controls() ->
+    C = make_ref(), A = make_ref(), H = make_ref(), R = make_ref(), Ref = make_ref(),
+    Abort = {'$socket', {'$socket', C}, abort, {R, closed}},
+    Ack = {'$socket', {'$socket', C}, close, Ref},
+    Check = fun(X, M, Q) -> bigfile_close(C, A, H, R, X, M, Q) end,
+    Valid = {ok, [Abort], [Abort]},
+    Valid = Check(ok, [Abort], [Abort]),
+    Valid = Check({ok, Ref}, [Abort, Ack], [Abort]),
+    Bad = fun(X, M, Q) ->
+        {error, {bad_bigfile_close, C, A, H, R, X, M, Q}, []} = t(fun() -> Check(X, M, Q) end)
+    end,
+    Bad(ok, [Abort, Ack], [Abort]),
+    Bad({error, closed}, [Abort], [Abort]),
+    [Bad({ok, Alias}, [Abort, setelement(4, Ack, Alias)], [Abort]) || Alias <- [R, C, A, H, bad]],
+    [Bad({ok, Ref}, M, [Abort]) || M <- [[Abort], [Ack, Abort], [extra, Abort, Ack],
+        [Abort, Ack, extra], [Abort, setelement(2, Ack, {'$socket', A})],
+        [Abort, setelement(4, Ack, make_ref())]]],
+    [begin
+        Bad(ok, M, [Abort]), Bad(ok, [Abort], M),
+        Bad({ok, Ref}, M ++ [Ack], [Abort]), Bad({ok, Ref}, [Abort, Ack], M)
+    end || M <- [[], [Abort, Abort], [Abort, extra], [Ack], [Abort, Ack],
+                 [setelement(2, Abort, {'$socket', A})], [setelement(4, Abort, {Ref, closed})],
+                 [setelement(4, Abort, {R, cancelled})]]],
+    ok.
+-endif.
+
+%% The process monitor and the socket's connector monitor are independent.
+%% Share the original ten milliseconds between exit and socket cleanup.
+stop_connector(P, C) ->
+    M = monitor(process, P),
+    Deadline = erlang:monotonic_time(millisecond) + 10,
+    P ! stop,
+    receive
+        {'DOWN', M, process, P, normal} -> connector_state(C, Deadline);
+        {'DOWN', M, process, P, Why} -> error({connector_exit, Why})
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+        demonitor(M, [flush]),
+        error({missing_connector_exit, st(C)})
+    end.
+
+%% Wait only on the outstanding connect. Report every other state as is,
+%% including the actual state at expiry. Never repeat the connect call.
+connector_state(C, Deadline) ->
+    case st(C) of
+        #{wstates := [connecting, selected], rstates := [], num_readers := 0,
+          num_writers := 0, num_acceptors := 0} = State ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> z(1), connector_state(C, Deadline);
+                false -> State
+            end;
+        State -> State
+    end.
+
 rest() -> [
-    {names, fun() -> [?S({A, t(fun() -> {_, N} = bound(D, dgram, default, A), N end)}) || {D, A} <- [{inet, #{family => inet, addr => any, port => 0}}, {inet, #{family => inet}}, {inet, #{family => inet, addr => {127, 0, 0, 1}}}, {inet, #{family => inet, addr => broadcast}}, {inet, #{family => inet, addr => foo}}, {inet, #{family => inet, addr => {1, 2, 3}}}, {inet, #{family => inet, addr => {127, 0, 0, 256}}}, {inet, #{family => inet, addr => {127, 0, 0, 1}, port => 65536}}, {inet, #{family => inet, addr => {127, 0, 0, 1}, port => -1}}, {inet, #{family => inet, port => foo}},
+    {names, fun() -> [?S({A, t(fun() -> bound_name(D, A) end)}) || {D, A} <- [{inet, #{family => inet, addr => any, port => 0}}, {inet, #{family => inet}}, {inet, #{family => inet, addr => {127, 0, 0, 1}}}, {inet, #{family => inet, addr => broadcast}}, {inet, #{family => inet, addr => foo}}, {inet, #{family => inet, addr => {1, 2, 3}}}, {inet, #{family => inet, addr => {127, 0, 0, 256}}}, {inet, #{family => inet, addr => {127, 0, 0, 1}, port => 65536}}, {inet, #{family => inet, addr => {127, 0, 0, 1}, port => -1}}, {inet, #{family => inet, port => foo}},
         {inet6, #{family => inet6}}, {inet6, #{family => inet6, addr => loopback}}, {inet6, #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, scope_id => 0, flowinfo => 0}}, {inet6, #{family => inet6, addr => loopback, scope_id => 1}}, {inet6, #{family => inet6, addr => loopback, flowinfo => 5}}, {inet6, #{family => inet6, addr => loopback, scope_id => foo}}, {inet6, #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 65536}}}, {inet6, #{family => inet6, addr => {127, 0, 0, 1}}}, {inet, #{family => inet6, addr => any}}, {inet6, #{family => inet, addr => loopback}}, {inet, #{family => local, path => "nosuchdir/x"}}, {local, #{family => local, path => "nosuchdir/x"}}, {local, #{family => local, path => ""}}, {local, #{family => local, path => lists:duplicate(103, $a)}}, {local, #{family => local, path => lists:duplicate(104, $a)}}, {local, #{family => local, path => "/" ++ lists:duplicate(200, $a)}}, {inet, #{family => unspec}}, {inet, #{family => unspec, addr => <<1, 2, 3>>}}, {inet, #{family => 2, addr => <<0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0>>}}, {inet, #{family => 2, addr => <<0, 0, 127, 0, 0, 1>>}}, {inet, #{family => 99, addr => <<0, 0, 127, 0, 0, 1>>}}, {inet, #{family => 2, addr => binary:copy(<<0>>, 300)}}, {inet, #{family => foo}}, {inet, #{family => foo, addr => any}}, {inet, #{family => 70000, addr => <<>>}}]] end},
     {local, fun() -> F1 = path(), F2 = path(), file:delete(F2), {S1, N1} = bound(local, dgram, default, #{family => local, path => F1}), S2 = sock(local, dgram, default), ?S({N1, prim_socket:sockname(S2), prim_socket:peername(S2)}), ?S(sendto(S2, <<"hi">>, N1, [], r())), ?S(prim_socket:recvfrom(S1, 0, [], r())), ok = prim_socket:bind(S2, #{family => local, path => F2}), ?S(sendto(S2, <<"hi">>, N1, [], r())), ?S(prim_socket:recvfrom(S1, 0, [], r())), ?S(sendmsg(S2, #{addr => N1, iov => [<<"a">>, <<"b">>]}, [], r(), [<<"a">>, <<"b">>])), ?S(prim_socket:recvmsg(S1, 0, 0, [], r())), ?S(prim_socket:connect(S2, r(), N1)), ?S(prim_socket:peername(S2)), ?S(send(S2, <<"x">>, [], r())), ?S(st(S2)), ?S(prim_socket:connect(S2, r(), #{family => unspec})), ?S(prim_socket:peername(S2)), ?S(st(S2)), file:delete(F1), file:delete(F2) end},
     {locals, fun() -> F1 = path(), {L, N} = bound(local, stream, default, #{family => local, path => F1}), ok = prim_socket:listen(L, 3), S = sock(local, stream, default), ?S(prim_socket:connect(S, r(), N)), {ok, A} = prim_socket:accept(L, r()), ?S([st(S), st(A)]), ?S([prim_socket:sockname(S), prim_socket:peername(S), prim_socket:sockname(A), prim_socket:peername(A)]), ?S(send(S, <<"abc">>, [], r())), ?S(prim_socket:recvfrom(A, 0, [], r())), ?S(send(A, <<"abc">>, [], r())), ?S(prim_socket:recvmsg(S, 0, 0, [], r())), file:delete(F1) end},
-    {udp, fun() -> {A, NA} = u4(), {B, NB} = u4(), ?S({maps:get(port, NA) > 0}), ?S(sendto(A, <<"hello">>, NB, [], r())), ?S(prim_socket:recvmsg(B, 0, 0, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recvmsg(B, 2, 0, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recvfrom(B, 2, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recv(B, 2, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recvfrom(B, 2, [peek], r())), ?S(prim_socket:recvmsg(B, 2, 0, [trunc], r())), ?S(prim_socket:recv(B, 0, [], r())),
+    %% The short recvmsg without input flags tests truncation. With input
+    %% trunc, Linux reports the whole datagram length, so give it all five bytes.
+    {udp, fun() -> {A, NA} = u4(), {B, NB} = u4(), ?S({maps:get(port, NA) > 0}), ?S(sendto(A, <<"hello">>, NB, [], r())), ?S(prim_socket:recvmsg(B, 0, 0, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recvmsg(B, 2, 0, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recvfrom(B, 2, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recv(B, 2, [], r())), sendto(A, <<"hello">>, NB, [], r()), ?S(prim_socket:recvfrom(B, 2, [peek], r())), ?S(prim_socket:recvmsg(B, 5, 0, [trunc], r())), ?S(prim_socket:recv(B, 0, [], r())),
         ?S(sendto(A, <<>>, NB, [], r())), ?S(prim_socket:recvmsg(B, 0, 0, [], r())), sendto(A, <<>>, NB, [], r()), ?S(prim_socket:recvfrom(B, 0, [], r())), sendto(A, <<>>, NB, [], r()), ?S(prim_socket:recv(B, 0, [], r())), sendto(A, <<>>, NB, [], r()), ?S(prim_socket:recv(B, 5, [], r())), ?S(cn(B)),
         ?S(send(A, <<"a">>, [], r())), ?S(sendto(A, binary:copy(<<0>>, 70000), NB, [], r())), ?S(sendto(A, <<"a">>, #{family => inet6, addr => loopback, port => 5}, [], r())), ?S(sendto(A, <<"a">>, #{family => inet, addr => foo, port => 5}, [], r())), ?S(sendto(A, foo, NB, [], r())), ?S(sendto(A, <<"a">>, NB, [foo], r())), ?S(sendto(A, <<"a">>, NB, [4], r())), ?S(prim_socket:connect(A, r(), NB)), ?S(st(A)), ?S(send(A, <<"a">>, [], r())), ?S(sendto(A, <<"a">>, NB, [], r())), ?S(cn(A)), ?S(prim_socket:connect(A, r(), NB)), ?S(prim_socket:connect(A, r(), #{family => unspec})), ?S(prim_socket:peername(A)), ?S(st(A)) end},
     {msg, fun() -> {A, _} = u4(), {B, NB} = u4(), S = fun(M) -> sendmsg(A, M, [], r(), maps:get(iov, M, [])) end, ?S(S(#{addr => NB, iov => [<<"a">>, <<>>, <<"b">>]})), ?S(S(#{iov => [<<"a">>]})), ?S(S(#{addr => NB})), ?S(S(#{addr => NB, iov => []})), ?S(S(#{addr => NB, iov => [foo]})), ?S(S(#{addr => NB, iov => [<<"a">>, "b"]})), ?S(S(#{addr => NB, iov => [<<"a">> | <<"b">>]})), ?S(S(#{addr => NB, iov => foo})), ?S(S(#{addr => NB, iov => [<<"a">>], foo => bar, flags => [x]})), ?S(S(#{addr => foo, iov => [<<"a">>]})), ?S(S(#{addr => #{family => inet, addr => foo}, iov => [<<"a">>]})),
@@ -171,11 +336,24 @@ rest() -> [
     {write_counts, fun() -> {C, A} = pair(), R1 = r(), B = binary:copy(<<0>>, 3000000), prim_socket:setopt(A, {socket, sndbuf}, 4096), prim_socket:setopt(C, {socket, rcvbuf}, 4096), X = send(A, B, [], R1), Y = case X of {select, RB, _} -> byte_size(RB); {ok, RB} -> byte_size(RB); _ -> X end, z(30), F = fl(), CN = cn(A), ?S({element(1, X), is_integer(Y), maps:get(write_byte, CN) =:= byte_size(B) - Y, maps:get(write_pkg_max, CN) =:= maps:get(write_byte, CN), maps:without([write_byte, write_pkg_max], CN), length(F)}),
         X2 = send(A, B, [], R1), ?S({case X2 of {T, _} -> T; {T, _, _} -> T end, maps:without([write_byte, write_pkg_max], cn(A))}), ?S(begin V = sendv(A, [B, B], R1), {element(1, V), tuple_size(V)} end) end},
     {connect_again, fun() -> N = #{family => inet, addr => {127, 0, 0, 2}, port => 9}, C = sock(inet, stream, tcp), P = new(), [R1, R2] = [r(), r()], ?S(prim_socket:connect(C, R1, N)), ?S(prim_socket:connect(C, R2, N)), ?S(st(C)), ?S(prim_socket:connect(C)), ?S(on(P, fun() -> prim_socket:connect(C, R2, N) end)), ?S(prim_socket:cancel(C, connect, R2)), ?S(prim_socket:cancel(C, connect, R1)), ?S(st(C)), ?S(send(C, <<"a">>, [], R1)), ?S(prim_socket:recv(C, 0, [], R1)), ?S(fl()), ?S(prim_socket:connect(sock(inet, stream, tcp), foo, N)) end},
-    {connector_dies, fun() -> N = #{family => inet, addr => {127, 0, 0, 2}, port => 9}, C = sock(inet, stream, tcp), P = new(), R1 = r(), ?S(on(P, fun() -> prim_socket:connect(C, R1, N) end)), ?S(st(C)), P ! stop, z(10), ?S(st(C)), ?S(prim_socket:connect(C, R1, N)) end},
+    {connector_dies, fun() -> N = #{family => inet, addr => {127, 0, 0, 2}, port => 9}, C = sock(inet, stream, tcp), P = new(), R1 = r(), ?S(on(P, fun() -> prim_socket:connect(C, R1, N) end)), ?S(st(C)), ?S(stop_connector(P, C)), ?S(prim_socket:connect(C, R1, N)) end},
     {cmsg, fun() -> {A, _} = u4(), {_, NB} = u4(), C = fun(X) -> case sendmsg(A, #{addr => NB, iov => [<<"a">>], ctrl => [X]}, [], r(), [<<"a">>]) of {error, {invalid, {msg, ctrl, _}}} -> bad_ctrl; Y -> Y end end, [?S({X, C(X)}) || Lv <- [ip, ipv6, socket, tcp, udp, 0, 41, 77], Ty <- [tos, recvtos, ttl, recvttl, pktinfo, origdstaddr, recvdstaddr, recvif, hoplimit, tclass, timestamp, timestampns, credentials, rights, foo, -1, 1 bsl 40], X <- [#{level => Lv, type => Ty, value => V} || V <- [5, lowdelay, true]] ++ [#{level => Lv, type => Ty, data => <<5:32/native>>}]] end},
     {many, fun() -> {S1, N1} = u4(), {S2, N2} = u4(), ?S(prim_socket:bind(S1, N1)), ?S(prim_socket:bind(S2, N1)), ?S(st(S2)), S3 = sock(inet, stream, tcp), ?S(prim_socket:listen(S3, 1)), ?S(element(1, prim_socket:sockname(S3))), ?S(st(S3)), ?S(prim_socket:listen(S1, 3)), ?S([t(fun() -> prim_socket:F(foo) end) || F <- [close, sockname, peername, finalize_close, connect]]), ?S(prim_socket:listen(foo, 1)), ?S(prim_socket:recv(foo, 0, [], zero)), ?S(prim_socket:recv(S1, foo, [], zero)), ?S(prim_socket:recv(S1, -1, [], zero)), ?S(prim_socket:recv(S1, 1 bsl 70, [], zero)), ?S(prim_socket:recvmsg(S1, 5, foo, [], zero)), ?S(prim_socket:info(foo)), ?S(prim_socket:nif_info(make_ref())), N2 end},
     {sendfile, fun() -> F = path(), ok = file:write_file(F, <<"hello world">>), {ok, D} = file:open(F, [read, raw, binary]), {file_descriptor, prim_file, #{handle := H}} = D, {C, A} = pair(), R1 = r(), ?S(prim_socket:sendfile(C, H, 0, 0, R1)), z(10), ?S(prim_socket:recv(A, 0, [], zero)), ?S(prim_socket:sendfile(C, H, 6, 0, R1)), ?S(prim_socket:sendfile(C, 0, 5, R1)), z(10), ?S(prim_socket:recv(A, 0, [], zero)), ?S(prim_socket:sendfile(C, H, 2, 3, R1)), z(10), ?S(prim_socket:recv(A, 0, [], zero)), ?S(prim_socket:sendfile(C, H, 50, 3, R1)), ?S(prim_socket:sendfile(C, H, 6, 300, R1)), ?S(prim_socket:sendfile(C, H, -1, 3, R1)), ?S(prim_socket:sendfile(C, H, 0, -3, R1)), ?S(prim_socket:sendfile(C, foo, 0, 0, R1)), ?S(prim_socket:sendfile(C, make_ref(), 0, 0, R1)), ?S(prim_socket:sendfile(C, 0, 0, R1)), ?S(maps:without([], prim_socket:info(C))), ?S(prim_socket:sendfile_deferred_close(C)), {U, _} = u4(), ?S(prim_socket:sendfile(U, H, 0, 0, R1)), ok = file:close(D), ?S(prim_socket:sendfile(C, H, 0, 0, R1)), ?S(fl()), prim_socket:close(C), ?S(prim_socket:sendfile(C, H, 0, 0, R1)), file:delete(F) end},
-    {bigfile, fun() -> F = path(), ok = file:write_file(F, binary:copy(<<"0123456789">>, 300000)), {ok, D} = file:open(F, [read, raw, binary]), {file_descriptor, prim_file, #{handle := H}} = D, {C, A} = pair(), R1 = r(), prim_socket:setopt(C, {socket, sndbuf}, 4096), prim_socket:setopt(A, {socket, rcvbuf}, 4096), X = prim_socket:sendfile(C, H, 0, 0, R1), ?S({element(1, X), is_integer(element(2, X)), element(2, X) < 3000000}), ?S(st(C)), P = new(), ?S(on(P, fun() -> send(C, <<"a">>, [], R1) end)), ?S(on(P, fun() -> prim_socket:sendfile(C, H, 0, 0, R1) end)), ?S(prim_socket:close(C)), ?S(length(fl())), ?S(fl(P)), file:delete(F) end},
+    {bigfile, fun() ->
+        F = path(), ok = file:write_file(F, binary:copy(<<"0123456789">>, 300000)),
+        {ok, D} = file:open(F, [read, raw, binary]), {file_descriptor, prim_file, #{handle := H}} = D,
+        {C, A} = pair(), R1 = r(),
+        prim_socket:setopt(C, {socket, sndbuf}, 4096), prim_socket:setopt(A, {socket, rcvbuf}, 4096),
+        X = prim_socket:sendfile(C, H, 0, 0, R1),
+        ?S({element(1, X), is_integer(element(2, X)), 0 < element(2, X) andalso element(2, X) < 3000000}),
+        ?S(st(C)), P = new(),
+        ?S(on(P, fun() -> send(C, <<"a">>, [], R1) end)),
+        ?S(on(P, fun() -> prim_socket:sendfile(C, H, 0, 0, R1) end)),
+        Reply = t(fun() -> prim_socket:close(C) end), Mine = fl(), Queued = fl(P),
+        trace_closes(bigfile, {C, A, H, R1, Reply, Mine, Queued}),
+        {Ready, Aborts, Writer} = bigfile_close(C, A, H, R1, Reply, Mine, Queued),
+        noted(Ready), noted(length(Aborts)), noted(Writer), file:delete(F) end},
     {acc_counts, fun() -> {L, N} = listener(), R = r(), P = new(), A = fun() -> ?S({case t(fun() -> prim_socket:accept(L, R) end) of {ok, _} -> ok; X -> X end, acn(L)}) end, Co = fun() -> C = sock(inet, stream, tcp), prim_socket:connect(C, make_ref(), N), z(10), C end, A(), A(), Co(), A(), A(), A(), Co(), A(), Co(), A(), A(), ?S(on(P, fun() -> prim_socket:accept(L, R) end)), ?S(acn(L)), ?S(prim_socket:cancel(L, accept, R)), ?S(acn(L)), ?S(on(P, fun() -> prim_socket:accept(L, R) end)), ?S(acn(L)) end},
     {inherit, fun() -> {L, N} = listener(#{use_registry => false}), [ok = prim_socket:setopt(L, {otp, O}, V) || {O, V} <- [{rcvbuf, 77}, {rcvctrlbuf, 78}, {sndctrlbuf, 79}, {meta, hello}, {select_read, true}, {iow, true}]], C = sock(inet, stream, tcp), prim_socket:connect(C, r(), N), z(10), {ok, A} = prim_socket:accept(L, r()), ?S([prim_socket:getopt(A, {otp, O}) || O <- [rcvbuf, rcvctrlbuf, sndctrlbuf, meta, select_read, iow, use_registry, debug, domain]]) end},
     {newer, fun() -> {S, N} = u4(), [?S({F, t(fun() -> apply(prim_socket, F, As) end)}) || {F, As} <- [{bind, [S, [N], add]}, {bind, [S, [N], foo]}, {connect, [S, r(), [N]]}, {peeloff, [S, 1]}, {sendmmsg, [S, [#{addr => N, iov => [<<"a">>]}], [], r()]}, {sendmmsg, [S, [], [], r()]}, {recvmmsg, [S, 2, 0, 0, [], zero]}, {recvmmsg, [S, 0, 0, 0, [], zero]}, {socknames, [S, 1]}, {peernames, [S, 1]}, {getopt, [S, {socket, type}, 5]}, {getopt, [S, {ip, tos}, foo]}]] end},
@@ -229,15 +407,70 @@ steps_of(R) ->
         {{lists:concat(["bare_sockets:", What]), steps:number(R, I), lists:reverse(erase(said))}, {Next, SM}}
     end, {State, S1}, lists:seq(1, 96)),
     put(said, []),
-    [begin
-        ?S(prim_socket:close(S)), ?S(prim_socket:finalize_close(S)), ?S(st(S)),
+    Routes = [begin
+        Route = round_close(S),
         %% The other side is closed for whoever still waits there, and may have waited here as well. Nobody can ask whether one who has given up
         %% is still to be told that, so there is time for it.
-        case maps:get(A, Last) of {[W | _], false} when S =:= B, element(2, Kind) =/= udp -> ?S([hears(W, A) | case W of me -> fl(); _ -> fl(W) end]); _ -> z(if S =:= B -> 50; true -> 10 end) end
+        case maps:get(A, Last) of
+            {[W | _], false} when S =:= B, element(2, Kind) =/= udp ->
+                Mail = [hears(W, A) | case W of me -> fl(); _ -> fl(W) end],
+                noted(checked_mail(Mail, Both));
+            _ -> z(if S =:= B -> 50; true -> 10 end)
+        end,
+        Route
     end || S <- [B, A]],
-    ?S(fl()),
-    [begin ?S(fl(P)), P ! stop end || P <- tl(Who)],
+    noted(checked_mail(fl(), Both)),
+    [begin noted(checked_mail(fl(P), Both)), P ! stop end || P <- tl(Who)],
+    trace_closes(R, Routes),
     [{"bare_sockets:pair", steps:number(R, 0), Kind} | Lines] ++ [{"bare_sockets:last", steps:number(R, 97), lists:reverse(erase(said))} || is_tuple(Both)].
+
+%% A successful stop is either synchronous or completed by one specific
+%% callback (socket:close/1). Only compare readiness to finalize once the
+%% protocol has been checked. Keep the actual reply and callback for replay.
+round_close(S) ->
+    Reply = prim_socket:close(S),
+    {Ready, Ack} = close_ready(S, Reply, 5000),
+    case noted(Ready) of
+        ok -> ok;
+        Failure -> error({close_failed, S, Failure})
+    end,
+    case noted(prim_socket:finalize_close(S)) of
+        ok -> ok;
+        Error -> error({finalize_close, S, Reply, Ack, Error})
+    end,
+    #{owner := undefined} = prim_socket:info(S),
+    State = noted(st(S)),
+    #{num_readers := 0, num_writers := 0, num_acceptors := 0, rstates := R, wstates := W} = State,
+    true = lists:member(closed, R) andalso lists:member(closed, W),
+    {S, Reply, Ack}.
+
+close_ready(_, ok, _) -> {ok, none};
+close_ready(S, {ok, Ref}, Timeout) when is_reference(Ref) ->
+    receive
+        {'$socket', {'$socket', S}, close, Ref} = Ack -> {ok, Ack}
+    after Timeout ->
+        error({missing_close, S, Ref, process_info(self(), messages)})
+    end;
+close_ready(_, {error, _} = Error, _) -> {Error, none};
+close_ready(S, Other, _) -> error({unexpected_close, S, Other}).
+
+%% Check every teardown drain, including the intermediate peer notification.
+%% The selective receive above must be the only consumer of a close callback.
+checked_mail(Messages, {A, B}) when is_list(Messages) ->
+    [error({unexpected_close_message, M, Messages}) ||
+        {'$socket', {'$socket', S}, close, _} = M <- Messages, S =:= A orelse S =:= B],
+    Messages;
+checked_mail(Other, _) -> error({mailbox, Other}).
+
+%% Optional sidecar in the engine's private working directory. Never add
+%% timing-dependent data to the comparator's stdout or number new references.
+trace_closes(R, Routes) ->
+    case os:getenv("BARE_SOCKET_CLOSE_TRACE") of
+        "1" ->
+            File = lists:concat(["close-", R, "-", erlang:unique_integer([positive]), ".trace"]),
+            ok = file:write_file(File, io_lib:format("~0p~n", [{R, Routes}]), [exclusive]);
+        _ -> ok
+    end.
 
 connected({local, default}) -> F = path(), X = pair(local, default, #{family => local, path => F}), file:delete(F), X;
 connected({Family, tcp}) -> pair(Family, tcp, #{family => Family, addr => loopback, port => 0});
@@ -248,9 +481,20 @@ by(P, F) -> on(P, F).
 reference(W, S) -> case get({last, W, S}) of undefined -> new_reference(W, S); R -> R end.
 new_reference(W, S) -> R = r(), put({last, W, S}, R), R.
 there(S) -> {ok, N} = prim_socket:ioctl(S, nread), N.
-until_more(S, N) -> until_more(S, N, 5000).
-until_more(_, _, 0) -> late;
-until_more(S, N, Left) -> case there(S) > N of true -> ok; false -> z(1), until_more(S, N, Left - 1) end.
+%% Linux nread sees only the head datagram. With one connected peer and no
+%% reads between these samples, each new datagram charges receive memory.
+%% Sample afresh before every send: charges can outlive individual reads.
+arrival(S, Had) ->
+    case Had > 0 andalso os:type() =:= {unix, linux} andalso maps:get(type, prim_socket:info(S)) =:= dgram of
+        true -> Used = receive_memory(S), fun() -> receive_memory(S) > Used end;
+        false -> fun() -> there(S) > Had end
+    end.
+receive_memory(S) ->
+    %% Linux SO_MEMINFO, first word (SK_MEMINFO_RMEM_ALLOC).
+    {ok, <<Used:32/native>>} = prim_socket:getopt_native(S, {socket, 55}, 4),
+    Used.
+until_more(_, 0) -> late;
+until_more(Arrived, Left) -> case Arrived() of true -> ok; false -> z(1), until_more(Arrived, Left - 1) end.
 
 one_step(send, S, To, W, State, S0) ->
     {N, S1} = pick([1, 2, 5, 5, 20, 300, 5000], S0), {Letter, S2} = random(26, S1), {How, S3} = random(3, S2),
@@ -259,15 +503,16 @@ one_step(send, S, To, W, State, S0) ->
     case Had > 3000 of
         true -> ?S(too_much), {State, S3};
         false ->
+            Arrived = arrival(To, Had),
             ?S(by(W, fun() -> case How of 0 -> prim_socket:send(S, D, [], make_ref()); 1 -> prim_socket:sendv(S, Half, make_ref()); 2 -> prim_socket:sendmsg(S, #{iov => Half}, [], make_ref(), Half) end end)),
             %% Somebody may be told who has given up long ago. The moment is for that.
-            ok = until_more(To, Had), z(2), {tell(To, State), S3}
+            ok = until_more(Arrived, 5000), z(2), {tell(To, State), S3}
     end;
 one_step(What, S, _, W, State, S0) when What =:= recv; What =:= recvfrom; What =:= recvmsg ->
     {N, S1} = pick([0, 0, 0, 1, 5, 20, 400], S0), {Flags, S2} = pick([[], [], [], [peek]], S1), {Which, S3} = pick([zero, zero, new, new, last], S2),
     R = case Which of zero -> zero; new -> new_reference(W, S); last -> reference(W, S) end,
     X = ?S(by(W, fun() -> case What of recvmsg -> prim_socket:recvmsg(S, N, 0, Flags, R); _ -> prim_socket:What(S, N, Flags, R) end end)),
-    {tell(S, State#{S := after_reading(W, X, maps:get(S, State))}), S3};
+    {tell(S, State#{S := after_reading(S, W, R, X, maps:get(S, State))}), S3};
 one_step(cancel, S, _, W, State, S0) ->
     X = ?S(by(W, fun() -> prim_socket:cancel(S, recv, reference(W, S)) end)),
     {Queue, Told} = maps:get(S, State),
@@ -278,9 +523,11 @@ one_step(option, S, _, _, State, S0) -> {{O, V}, S1} = pick([{select_read, true}
 one_step(more, S, _, _, State, S0) -> ?S({st(S), cn(S)}), {State, S0}.
 
 %% Who waits, the first one in front, and whether that one has been told since it asked.
-after_reading(W, X, {Queue, Told}) ->
+after_reading(S, W, R, X, {Queue, Told}) ->
     First = Queue =/= [] andalso hd(Queue) =:= W,
     Waits = X =:= select orelse is_tuple(X) andalso (element(1, X) =:= select orelse element(1, X) =:= select_read),
+    %% A rejected retry can change the last reference without joining the queue.
+    case Waits of true -> put({waiting, W, S}, R); false -> ok end,
     if Waits, First -> {Queue, false};
         Waits -> {Queue ++ [W], Told andalso Queue =/= []};
         %% Whoever has not got everything yet has its turn from then on, without anything to be told.
@@ -293,6 +540,100 @@ hears(me, S) -> told(S);
 hears(P, S) -> asked(P, {hear, x, S}).
 tell(S, State) ->
     case maps:get(S, State) of
-        {[W | _] = Queue, false} -> case there(S) > 0 of true -> ?S(hears(W, S)), State#{S := {Queue, true}}; false -> State end;
+        {[W | _] = Queue, false} ->
+            case there(S) > 0 of
+                true ->
+                    Heard = ?S(hears(W, S)),
+                    ok = ready_reader(W, S, get({waiting, W, S}), Heard),
+                    State#{S := {Queue, true}};
+                false -> State
+            end;
         _ -> State
     end.
+
+%% A zero-timeout retry can leave an older select for this socket in the
+%% mailbox. Keep reporting the first message in order, but do not let it
+%% stand in for the current reader before another read or close. Observe
+%% the current select without consuming it or reordering the final drain.
+ready_reader(_, S, R, {'$socket', {'$socket', S}, select, R}) -> ok;
+ready_reader(W, S, R, {'$socket', {'$socket', S}, select, _}) when is_reference(R) ->
+    by(W, fun() -> await_select({'$socket', {'$socket', S}, select, R}, erlang:monotonic_time(millisecond) + 5000) end);
+ready_reader(_, S, R, Other) -> error({unexpected_reader_event, S, R, Other}).
+
+await_select(Event, Deadline) ->
+    {messages, Mail} = process_info(self(), messages),
+    case lists:member(Event, Mail) of
+        true -> ok;
+        false ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> z(1), await_select(Event, Deadline);
+                false -> error({missing_reader_event, Event, Mail})
+            end
+    end.
+
+-ifdef(TEST).
+%% I6, I7. Run close_controls/0 in an empty process. A zero timeout here
+%% inspects already queued synthetic messages only.
+close_controls() ->
+    A = make_ref(), B = make_ref(), Ref = make_ref(),
+    Ack = {'$socket', {'$socket', B}, close, Ref},
+    WrongRef = setelement(4, Ack, make_ref()),
+    WrongSocket = setelement(2, Ack, {'$socket', A}),
+    Other = {'$socket', {'$socket', B}, abort, {Ref, closed}},
+    Earlier = [WrongRef, WrongSocket, Other],
+    [self() ! M || M <- Earlier],
+    {ok, none} = close_ready(B, ok, 0),
+    {{error, closed}, none} = close_ready(B, {error, closed}, 0),
+    {error, {unexpected_close, B, {ok, bad}}, []} = t(fun() -> close_ready(B, {ok, bad}, 0) end),
+    {error, {missing_close, B, Ref, {messages, Earlier}}, []} = t(fun() -> close_ready(B, {ok, Ref}, 0) end),
+    self() ! Ack, self() ! Ack,
+    {ok, Ack} = close_ready(B, {ok, Ref}, 0),
+    Left = Earlier ++ [Ack],
+    {messages, Left} = process_info(self(), messages),
+    [receive M -> ok after 0 -> error({lost, M}) end || M <- Earlier],
+    {messages, [Ack]} = process_info(self(), messages),
+    {error, {unexpected_close_message, Ack, [Ack]}, []} = t(fun() -> checked_mail([Ack], {A, B}) end),
+    receive Ack -> ok after 0 -> error(lost_duplicate) end,
+    lifecycle_controls(A, B, Ref, Ack, WrongRef, WrongSocket).
+
+lifecycle_controls(A, B, Ref, Ack, WrongRef, WrongSocket) ->
+    R = make_ref(), Abort = {'$socket', {'$socket', B}, abort, {R, closed}},
+    Select = {'$socket', {'$socket', B}, select, R},
+    R2 = make_ref(), R3 = make_ref(), R4 = make_ref(),
+    OtherRefs = [R2, R3, R4, A],
+    {ok, [Abort]} = closed_waiter(B, R, ok, [Abort], OtherRefs),
+    {ok, [Abort]} = closed_waiter(B, R, {ok, Ref}, [Abort, Ack], OtherRefs),
+    [begin
+         M = [Abort, setelement(4, Ack, Used)],
+         {error, {bad_stop, B, R, {ok, Used}, M}, []} =
+             t(fun() -> closed_waiter(B, R, {ok, Used}, M, OtherRefs) end)
+     end || Used <- [R, R2, R3, R4, A, B]],
+    [{error, {bad_stop, B, R, Reply, Mail}, []} =
+         t(fun() -> closed_waiter(B, R, Reply, Mail, OtherRefs) end)
+     || {Reply, Mail} <- [{ok, []}, {ok, [Abort, Ack]}, {{ok, Ref}, [Abort]},
+                          {{ok, Ref}, [Abort, Ack, Ack]}, {{ok, Ref}, [Ack, Abort]},
+                          {{ok, Ref}, [Abort, WrongRef]}, {{ok, Ref}, [Abort, WrongSocket]},
+                          {{ok, bad}, [Abort, setelement(4, Ack, bad)]}]],
+    First = {'$socket', {'$socket', A}, abort, {R, cancelled}},
+    Next = {'$socket', {'$socket', A}, abort, {Ref, cancelled}},
+    Listen = {'$socket', {'$socket', A}, select, zero},
+    Both = {[First, Next, Listen], [Select]},
+    Both = accept_events(A, B, R, Ref, [First, Next, Listen, Select]),
+    Both = accept_events(A, B, R, Ref, [First, Next, Select, Listen]),
+    [{error, {bad_accept_events, A, B, R, Ref, Messages}, []} =
+         t(fun() -> accept_events(A, B, R, Ref, Messages) end)
+     || Messages <- [[Next, First, Listen, Select], [First, Listen, Next, Select],
+                     [First, Next, Select], [First, Next, Listen, Listen],
+                     [First, Next, Listen, setelement(2, Select, {'$socket', A})]]],
+    {reader_released, R} = owner_event(B, R, [Abort]),
+    {reader_released, R} = owner_event(B, R, [Select]),
+    {cancelled, R} = cancel_event(B, R, ok, []),
+    {cancelled, R} = cancel_event(B, R, select_sent, [Select]),
+    {error, {bad_cancel, B, R, ok, [Select]}, []} = t(fun() -> cancel_event(B, R, ok, [Select]) end),
+    [begin
+         {error, {bad_owner_event, B, R, Mail}, []} = t(fun() -> owner_event(B, R, Mail) end),
+         {error, {bad_cancel, B, R, select_sent, Mail}, []} = t(fun() -> cancel_event(B, R, select_sent, Mail) end)
+     end || Mail <- [[], [Abort, Select], [Select, Select], [setelement(4, Select, Ref)],
+                      [setelement(2, Select, {'$socket', A})]]],
+    ok.
+-endif.

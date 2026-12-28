@@ -6,7 +6,33 @@
  * A socket never waits. If there is nothing to do yet the caller hears `select`, and gets a message once it is worth trying again:
  * `{'$socket', Socket, select, Reference}`. For each direction there is one process that has been told that. All others wait
  * behind it, and each has its turn when the one before it is done. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* SCM_CREDENTIALS */
+#endif
 #include "addresses.h"
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#if defined(SYS_setns) && defined(CLONE_NEWNET)
+#define HAVE_LINUX_NETNS
+#endif
+#include <net/if_arp.h>
+#include <netinet/udp.h>
+#include <netinet/ip_icmp.h>
+#include <netinet/icmp6.h>
+#include <linux/in6.h>
+#include <linux/errqueue.h>
+#include <time.h>
+#if defined(IPPROTO_SCTP) && defined(__has_include)
+#if __has_include(<netinet/sctp.h>)
+#include <netinet/sctp.h>
+#if defined(SCTP_SEND_FAILED_EVENT) && defined(HAVE_SCTP_PDAPI_EVENT_PDAPI_SEQ) && defined(SCTP_GET_ASSOC_STATS)
+#define HAVE_LINUX_SCTP
+#endif
+#endif
+#endif
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -423,10 +449,57 @@ static struct Socket fresh(ErlNifEnv *env, int fd, int domain, int type, int pro
         .room = ROOM, .control_room = CONTROL_ROOM, .send_control_room = CONTROL_ROOM, .most_reads = 1,
     };
     ERL_NIF_TERM t;
-    if (enif_get_map_value(env, options, name(env, "debug"), &t)) read_truth(env, t, &s.debugs);
-    if (enif_get_map_value(env, options, name(env, "use_registry"), &t)) read_truth(env, t, &s.registered);
+    if (options && enif_get_map_value(env, options, name(env, "debug"), &t)) read_truth(env, t, &s.debugs);
+    if (options && enif_get_map_value(env, options, name(env, "use_registry"), &t)) read_truth(env, t, &s.registered);
     return s;
 }
+
+#ifdef HAVE_LINUX_NETNS
+static const bool have_netns = true;
+
+struct NamespaceOpen {
+    int target, domain, type, protocol;
+    int fd, error;
+};
+
+/* Only this disposable thread changes namespace. It shares the descriptor
+ * table, so the socket survives its exit. Joining it discards the changed
+ * namespace even on failure, without a second, fallible setns on a VM thread. */
+static void *open_in_namespace(void *arg)
+{
+    struct NamespaceOpen *job = arg;
+    if (!setns(job->target, CLONE_NEWNET))
+        job->fd = socket(job->domain, job->type | SOCK_CLOEXEC, job->protocol);
+    if (job->fd < 0) job->error = errno;
+    return NULL;
+}
+
+static int namespace_socket(int domain, int type, int protocol, const ErlNifBinary *path)
+{
+    /* OTP uses a C filename. Bound even a large binary by the Linux path limit. */
+    char file[PATH_MAX];
+    size_t n = path->size < sizeof file ? path->size : sizeof file;
+    if (n) memcpy(file, path->data, n);
+    if (n < sizeof file) file[n] = 0;
+    else if (!memchr(file, 0, n)) return errno = ENAMETOOLONG, -1;
+
+    int target = open(file, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (target < 0) return -1;
+    struct NamespaceOpen job = {.target = target, .domain = domain, .type = type, .protocol = protocol, .fd = -1};
+    pthread_t worker;
+    int code = pthread_create(&worker, NULL, open_in_namespace, &job);
+    if (!code) {
+        /* This is the sole joiner of a joinable thread, never the worker itself. */
+        pthread_join(worker, NULL);
+        code = job.error;
+    }
+    close(target);
+    if (code) return errno = code, -1;
+    return job.fd;
+}
+#else
+static const bool have_netns = false;
+#endif
 
 ENTRY(open_new)
 {
@@ -437,8 +510,26 @@ ENTRY(open_new)
     if (!read_int(env, a[2], &protocol, &why)) return why;
     if (!read_family(env, a[0], &domain)) return invalid(env, "domain");
     if (!read_type(env, a[1], &type)) return invalid(env, "type");
-    int fd = socket(domain, type, protocol);
-    return fd < 0 ? posix(env, errno) : new_socket(env, fresh(env, fd, domain, type, protocol, a[3]));
+    int fd;
+#ifdef HAVE_LINUX_NETNS
+    ERL_NIF_TERM value;
+    ErlNifBinary path;
+    /* prim_socket encodes list paths. Other non-binaries are ignored by OTP. */
+    if (enif_get_map_value(env, a[3], name(env, "netns"), &value) && enif_inspect_binary(env, value, &path))
+        fd = namespace_socket(domain, type, protocol, &path);
+    else
+#endif
+        fd = socket(domain, type, protocol);
+    if (fd < 0) return posix(env, errno);
+#if defined(__linux__) && defined(SO_PROTOCOL)
+    /* With the default protocol, count and describe what the kernel chose. */
+    if (!protocol) {
+        int actual;
+        socklen_t size = sizeof actual;
+        if (!getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &actual, &size)) protocol = actual;
+    }
+#endif
+    return new_socket(env, fresh(env, fd, domain, type, protocol, a[3]));
 }
 /* From a file that is open already. Of its domain the caller has to know. */
 ENTRY(open_file_number)
@@ -527,6 +618,28 @@ ENTRY(shut_down)
 
 /* ---- names and connections */
 
+/* Only an explicit package says which SCTP headers the donor had.
+ * Direct runs and older or probed installations retain host discovery. */
+#ifdef HAVE_LINUX_SCTP
+static int sctp_build = -1;
+void vm_nif_sctp_build(int enabled) { sctp_build = enabled; }
+#else
+void vm_nif_sctp_build(int enabled) { (void)enabled; }
+#endif
+
+static bool have_sctp;
+#ifdef HAVE_LINUX_SCTP
+static ERL_NIF_TERM list_back(ErlNifEnv *, ERL_NIF_TERM);
+static ERL_NIF_TERM set(ErlNifEnv *, struct Socket *, int, int, const void *, size_t);
+static bool map_part(ErlNifEnv *, ERL_NIF_TERM, const char *, ERL_NIF_TERM *);
+#include "socket_sctp.h"
+#else
+#define bind_many not_here
+#define local_names not_here
+#define peer_names not_here
+#define peel not_here
+#endif
+
 ENTRY(bind_socket)
 {
     struct Address at;
@@ -573,16 +686,35 @@ ENTRY(connect_socket)
 {
     struct Address to;
     if (!enif_is_ref(env, a[1])) return badarg(env);
-    /* Several addresses are only for SCTP, which is not there. */
-    if (enif_is_list(env, a[2]) && interface_minor() >= 18) return enif_raise_exception(env, name(env, "notsup"));
+    bool many = enif_is_list(env, a[2]) && interface_minor() >= 18;
+    if (many && !have_sctp) return enif_raise_exception(env, name(env, "notsup"));
     OPEN(s);
     if (s->connector) return unlock(s, is_me(env, &s->connector->pid) ? end_connecting(env, s) : error(env, name(env, "already")));
-    if (!read_address(env, a[2], &to)) return unlock(s, invalid(env, "sockaddr"));
-    if (!connect(s->fd, &to.at.any, to.size)) {
+    int code;
+#ifdef HAVE_LINUX_SCTP
+    if (many) {
+        struct sockaddr *addresses = NULL;
+        int n;
+        ERL_NIF_TERM why = sctp_addresses(env, a[2], &addresses, &n, false);
+        if (!addresses) return unlock(s, why);
+        if (!sctp.connectx) {
+            free(addresses);
+            return unlock(s, enif_raise_exception(env, name(env, "notsup")));
+        }
+        sctp_assoc_t id = 0;
+        code = sctp.connectx(s->fd, addresses, n, &id) ? errno : 0;
+        free(addresses);
+    } else
+#endif
+    {
+        if (!read_address(env, a[2], &to)) return unlock(s, invalid(env, "sockaddr"));
+        code = connect(s->fd, &to.at.any, to.size) ? errno : 0;
+    }
+    if (!code) {
         s->writing |= CONNECTED;
         return unlock(s, name(env, "ok"));
     }
-    if (errno != EINPROGRESS) return unlock(s, posix(env, errno));
+    if (code != EINPROGRESS) return unlock(s, posix(env, code));
     s->connector = new_waiter(env, s, a[1]);
     s->writing |= CONNECTING;
     select_for(env, s, WRITES, s->connector);
@@ -689,21 +821,38 @@ ENTRY(send_bytes_to)
 
 static bool read_tos(ErlNifEnv *env, ERL_NIF_TERM t, int *to);
 
-static const struct Flag control_types[] = {
-    /* Of the socket itself. */
-    {"timestamp", SCM_TIMESTAMP}, {"rights", SCM_RIGHTS},
-#ifdef SCM_CREDS
-    {"credentials", SCM_CREDS},
+#if defined(__linux__) && defined(SO_TIMESTAMPNS) && defined(SCM_TIMESTAMPNS)
+#define HAVE_TIMESTAMPNS
 #endif
-    {"tos", IP_TOS}, {"recvtos", IP_RECVTOS}, {"ttl", IP_TTL}, {"recvttl", IP_RECVTTL}, {"pktinfo", IP_PKTINFO},
+
+static const struct { int level; const char *name; int number; } control_types[] = {
+    {SOL_SOCKET, "timestamp", SCM_TIMESTAMP}, {SOL_SOCKET, "rights", SCM_RIGHTS},
+#if defined(__linux__) && defined(SCM_CREDENTIALS)
+    {SOL_SOCKET, "credentials", SCM_CREDENTIALS},
+#elif defined(SCM_CREDS)
+    {SOL_SOCKET, "credentials", SCM_CREDS},
+#endif
+    {IPPROTO_IP, "tos", IP_TOS}, {IPPROTO_IP, "recvtos", IP_RECVTOS}, {IPPROTO_IP, "ttl", IP_TTL},
+    {IPPROTO_IP, "recvttl", IP_RECVTTL}, {IPPROTO_IP, "pktinfo", IP_PKTINFO},
+#ifdef __linux__
+    {IPPROTO_IP, "origdstaddr", IP_ORIGDSTADDR},
+    {IPPROTO_IPV6, "pktinfo", IPV6_PKTINFO}, {IPPROTO_IPV6, "hoplimit", IPV6_HOPLIMIT},
+#endif
 #ifdef IPV6_TCLASS
-    {"tclass", IPV6_TCLASS},
+    {IPPROTO_IPV6, "tclass", IPV6_TCLASS},
+#endif
+#ifdef HAVE_TIMESTAMPNS
+    /* Keep last. OTP 28 reports this control by number. */
+    {SOL_SOCKET, "timestampns", SCM_TIMESTAMPNS},
 #endif
 };
-enum { CONTROL_TYPES = COUNT(control_types) };
-static int level_of_control(size_t i)
+
+static size_t control_type_count(void)
 {
-    return !strcmp(control_types[i].name, "tclass") ? IPPROTO_IPV6 : i < CONTROL_TYPES - 6 ? SOL_SOCKET : IPPROTO_IP;
+#ifdef HAVE_TIMESTAMPNS
+    if (interface_minor() < 18) return COUNT(control_types) - 1;
+#endif
+    return COUNT(control_types);
 }
 
 /* A message that goes with the bytes: a map with `level`, `type`, and either `data` or `value`. */
@@ -712,20 +861,52 @@ static bool add_control(ErlNifEnv *env, ERL_NIF_TERM map, struct msghdr *m, size
     ERL_NIF_TERM t;
     ErlNifBinary bytes;
     int level, type = 0, number;
+#ifdef HAVE_TIMESTAMPNS
+    struct timespec at;
+#endif
+#ifdef HAVE_LINUX_SCTP
+    struct sctp_sndrcvinfo snd;
+#endif
     bool known = false;
     if (!enif_get_map_value(env, map, name(env, "level"), &t)) return false;
     if (t == name(env, "socket")) level = SOL_SOCKET;
     else if (!enif_get_int(env, t, &level)) return false;
     if (!enif_get_map_value(env, map, name(env, "type"), &t)) return false;
-    for (size_t i = 0; i < CONTROL_TYPES && !known; i++)
-        if (level == level_of_control(i) && t == name(env, control_types[i].name)) known = true, type = (int)control_types[i].number;
+    for (size_t i = 0, count = control_type_count(); i < count && !known; i++)
+        if (level == control_types[i].level && t == name(env, control_types[i].name)) known = true, type = (int)control_types[i].number;
+#ifdef HAVE_LINUX_SCTP
+    if (have_sctp && interface_minor() >= 18 && level == IPPROTO_SCTP && t == name(env, "sndrcv")) known = true, type = SCTP_SNDRCV;
+#endif
     if (!known && !enif_get_int(env, t, &type)) return false;
     if (!enif_get_map_value(env, map, name(env, "data"), &t) || !enif_inspect_iolist_as_binary(env, t, &bytes)) {
         if (!known || !enif_get_map_value(env, map, name(env, "value"), &t)) return false;
-        bool can = level == IPPROTO_IP ? type == IP_TOS ? read_tos(env, t, &number) : type == IP_TTL && enif_get_int(env, t, &number)
-                                       : level == IPPROTO_IPV6 && enif_get_int(env, t, &number);
-        if (!can) return false;
-        bytes = (ErlNifBinary){.size = sizeof number, .data = (unsigned char *)&number};
+#ifdef HAVE_LINUX_SCTP
+        if (level == IPPROTO_SCTP && type == SCTP_SNDRCV) {
+            memset(&snd, 0, sizeof snd);
+            if (!read_sndrcv(env, t, &snd, true)) return false;
+            bytes = (ErlNifBinary){.size = sizeof snd, .data = (unsigned char *)&snd};
+        } else
+#endif
+#ifdef HAVE_TIMESTAMPNS
+        if (level == SOL_SOCKET && type == SCM_TIMESTAMPNS) {
+            ERL_NIF_TERM sec, nsec;
+            int64_t seconds, nanos;
+            if (!enif_is_map(env, t) || !enif_get_map_value(env, t, name(env, "sec"), &sec) || !enif_get_map_value(env, t, name(env, "nsec"), &nsec)
+                || !enif_get_int64(env, sec, &seconds) || !enif_get_int64(env, nsec, &nanos)) return false;
+            at = (struct timespec){.tv_sec = seconds, .tv_nsec = nanos};
+            bytes = (ErlNifBinary){.size = sizeof at, .data = (unsigned char *)&at};
+        } else
+#endif
+        {
+            bool can = level == IPPROTO_IP ? type == IP_TOS ? read_tos(env, t, &number) : type == IP_TTL && enif_get_int(env, t, &number)
+                                           : level == IPPROTO_IPV6
+#ifdef __linux__
+                                             && type != IPV6_PKTINFO /* Only raw data, not an integer value. */
+#endif
+                                             && enif_get_int(env, t, &number);
+            if (!can) return false;
+            bytes = (ErlNifBinary){.size = sizeof number, .data = (unsigned char *)&number};
+        }
     }
     size_t space = CMSG_SPACE(bytes.size), used = m->msg_controllen;
     if (space > room - used) return false;
@@ -752,6 +933,23 @@ static bool read_pieces(ErlNifEnv *env, struct Socket *s, ERL_NIF_TERM t, struct
     return true;
 }
 
+static ERL_NIF_TERM message_header(ErlNifEnv *env, struct Socket *s, ERL_NIF_TERM map, struct msghdr *m, struct Address *to)
+{
+    ERL_NIF_TERM t;
+    if (enif_get_map_value(env, map, name(env, "addr"), &t)) {
+        if (!read_address(env, t, to)) return invalid(env, "addr");
+        m->msg_name = &to->at.any, m->msg_namelen = to->size;
+    }
+    if (enif_get_map_value(env, map, name(env, "ctrl"), &t)) {
+        if (!(m->msg_control = malloc(s->send_control_room))) return posix(env, ENOMEM);
+        for (ERL_NIF_TERM first; enif_get_list_cell(env, t, &first, &t);) {
+            if (add_control(env, first, m, s->send_control_room)) continue;
+            return invalid(env, "ctrl");
+        }
+    }
+    return NOTHING;
+}
+
 ENTRY(send_message)
 {
     int flags;
@@ -765,19 +963,8 @@ ENTRY(send_message)
     if (!read_int(env, a[2], &flags, &t)) return t;
     OPEN(s);
     if (!read_pieces(env, s, a[4], &m, &total, &more)) return unlock(s, invalid(env, "iov"));
-    if (enif_get_map_value(env, a[1], name(env, "addr"), &t)) {
-        if (!read_address(env, t, &to)) return unlock(s, invalid(env, "addr"));
-        m.msg_name = &to.at.any, m.msg_namelen = to.size;
-    }
-    if (enif_get_map_value(env, a[1], name(env, "ctrl"), &t)) {
-        if (!(m.msg_control = malloc(s->send_control_room))) return unlock(s, posix(env, ENOMEM));
-        for (ERL_NIF_TERM first; enif_get_list_cell(env, t, &first, &t);) {
-            if (add_control(env, first, &m, s->send_control_room)) continue;
-            free(m.msg_control);
-            return unlock(s, invalid(env, "ctrl"));
-        }
-    }
-    if (may_try(env, s, WRITES, a[3], false, &t)) {
+    t = message_header(env, s, a[1], &m, &to);
+    if (!t && may_try(env, s, WRITES, a[3], false, &t)) {
         s->out.tries++;
         AGAIN(n, sendmsg(s->fd, &m, flags));
         t = sent(env, s, a[3], n, total, more);
@@ -785,6 +972,64 @@ ENTRY(send_message)
     free(m.msg_control);
     return unlock(s, t);
 }
+#ifdef __linux__
+/* Decode the entire batch before sending any datagram. Each header needs
+ * its own address and control buffer until sendmmsg has returned. */
+ENTRY(send_messages)
+{
+    int flags;
+    unsigned n;
+    ERL_NIF_TERM t, list = a[1];
+    if (!enif_is_ref(env, a[3]) || !enif_get_list_length(env, list, &n)) return badarg(env);
+    if (!read_int(env, a[2], &flags, &t)) return t;
+    OPEN(s);
+    if (!n) return unlock(s, name(env, "ok"));
+    if (n > UIO_MAXIOV) return unlock(s, badarg(env));
+    struct mmsghdr *msgs = calloc(n, sizeof *msgs);
+    struct Address *to = calloc(n, sizeof *to);
+    size_t *sizes = calloc(n, sizeof *sizes);
+    if (!msgs || !to || !sizes) {
+        t = posix(env, ENOMEM);
+        goto out;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        ERL_NIF_TERM map, pieces;
+        bool more;
+        struct msghdr *m = &msgs[i].msg_hdr;
+        if (!enif_get_list_cell(env, list, &map, &list) || !enif_get_map_value(env, map, name(env, "iov"), &pieces)
+            || !read_pieces(env, s, pieces, m, &sizes[i], &more) || more) {
+            t = badarg(env);
+            goto out;
+        }
+        t = message_header(env, s, map, m, &to[i]);
+        if (t) goto out;
+    }
+    if (!may_try(env, s, WRITES, a[3], false, &t)) goto out;
+    int sent_count;
+    s->out.tries++;
+    AGAIN(sent_count, sendmmsg(s->fd, msgs, n, flags));
+    if (sent_count < 0) t = sent(env, s, a[3], -1, 0, false);
+    else {
+        /* OTP counts one write attempt for the batch. Report only the
+         * indices and byte counts of messages still needing work. */
+        ERL_NIF_TERM rest = enif_make_list_from_array(env, NULL, 0);
+        for (unsigned i = n; i-- > 0;) {
+            unsigned written = msgs[i].msg_len;
+            if (i >= (unsigned)sent_count || written < sizes[i])
+                rest = enif_make_list_cell(env, pair(env, enif_make_uint(env, i), enif_make_uint(env, written)), rest);
+        }
+        leave_line(env, s, WRITES);
+        t = enif_is_empty_list(env, rest) ? name(env, "ok") : ok(env, rest);
+    }
+out:
+    if (msgs) for (unsigned i = 0; i < n; i++) free(msgs[i].msg_hdr.msg_control);
+    free(sizes), free(to), free(msgs);
+    return unlock(s, t);
+}
+#else
+#define send_messages not_here
+#endif
+
 ENTRY(send_pieces)
 {
     ssize_t n;
@@ -1018,6 +1263,83 @@ ENTRY(receive_from)
 
 static ERL_NIF_TERM write_tos(ErlNifEnv *env, int n);
 
+#ifdef __linux__
+/* Only used for received messages. Adding to control_types would also
+ * accept new sendmsg inputs. */
+static const char *ip_control_name(int level, int type)
+{
+    if (level == IPPROTO_IP) {
+        if (type == IP_RECVERR) return "recverr";
+    } else if (level == IPPROTO_IPV6) {
+        if (type == IPV6_RECVERR) return "recverr";
+        if (type == IPV6_FLOWINFO) return "flowinfo";
+    }
+    return NULL;
+}
+
+/* OTP needs the port and address, but not the trailing IPv4 padding.
+ * Never read a family from a truncated payload that lacks one. */
+static ERL_NIF_TERM control_address(ErlNifEnv *env, const void *data, size_t size)
+{
+    if (size < sizeof(sa_family_t)) return make_bytes(env, data, size);
+    const struct sockaddr *a = data;
+    if (a->sa_family == AF_INET && size >= offsetof(struct sockaddr_in, sin_addr) + sizeof(struct in_addr)
+        && size < sizeof(struct sockaddr_in)) {
+        struct sockaddr_in v4 = {0};
+        memcpy(&v4, data, size);
+        return write_address(env, (const struct sockaddr *)&v4, sizeof v4);
+    }
+    return write_address(env, a, size);
+}
+
+static ERL_NIF_TERM extended_error(ErlNifEnv *env, const unsigned char *data, size_t size)
+{
+    struct sock_extended_err e;
+    memcpy(&e, data, sizeof e);
+    const char *origin = NULL, *type = NULL, *code = NULL;
+    switch (e.ee_origin) {
+    case SO_EE_ORIGIN_NONE: origin = "none"; break;
+    case SO_EE_ORIGIN_LOCAL: origin = "local"; break;
+    case SO_EE_ORIGIN_ICMP:
+        origin = "icmp";
+        if (e.ee_type == ICMP_TIME_EXCEEDED) type = "time_exceeded";
+        if (e.ee_type == ICMP_DEST_UNREACH) {
+            type = "dest_unreach";
+            switch (e.ee_code) {
+            case ICMP_NET_UNREACH: code = "net_unreach"; break;
+            case ICMP_HOST_UNREACH: code = "host_unreach"; break;
+            case ICMP_PORT_UNREACH: code = "port_unreach"; break;
+            case ICMP_FRAG_NEEDED: code = "frag_needed"; break;
+            case ICMP_NET_UNKNOWN: code = "net_unknown"; break;
+            case ICMP_HOST_UNKNOWN: code = "host_unknown"; break;
+            }
+        }
+        break;
+    case SO_EE_ORIGIN_ICMP6:
+        origin = "icmp6";
+        if (e.ee_type == ICMP6_TIME_EXCEEDED) type = "time_exceeded";
+        if (e.ee_type == ICMP6_PACKET_TOO_BIG) type = "pkt_toobig";
+        if (e.ee_type == ICMP6_DST_UNREACH) {
+            static const char *const reasons[] = {
+                "noroute", "adm_prohibited", "not_neighbour", "addr_unreach", "port_unreach", "policy_fail", "reject_route",
+            };
+            type = "dest_unreach";
+            if (e.ee_code < COUNT(reasons)) code = reasons[e.ee_code];
+        }
+        break;
+    }
+    ERL_NIF_TERM values[] = {
+        name(env, erl_errno_id(e.ee_errno)), origin ? name(env, origin) : enif_make_uint(env, e.ee_origin),
+        type ? name(env, type) : enif_make_uint(env, e.ee_type), code ? name(env, code) : enif_make_uint(env, e.ee_code),
+        enif_make_uint(env, e.ee_info), enif_make_uint(env, e.ee_data), NOTHING,
+    };
+    data += sizeof e;
+    size -= sizeof e;
+    if (size) values[6] = control_address(env, data, size);
+    return make_map(env, ((const char *const[]){"error", "origin", "type", "code", "info", "data", "offender"}), values, size ? 7 : 6);
+}
+#endif
+
 /* What a message says besides its bytes, if we know how to read it. */
 static bool control_value(ErlNifEnv *env, const struct cmsghdr *c, const void *data, size_t size, ERL_NIF_TERM *to)
 {
@@ -1029,6 +1351,36 @@ static bool control_value(ErlNifEnv *env, const struct cmsghdr *c, const void *d
         memcpy(&at, data, sizeof at);
         return *to = MAP(env, ((const char *const[]){"sec", "usec"}), ((ERL_NIF_TERM[]){enif_make_int64(env, at.tv_sec), enif_make_int64(env, at.tv_usec)})), true;
     }
+#ifdef HAVE_TIMESTAMPNS
+    if (interface_minor() >= 18 && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS && size >= sizeof(struct timespec)) {
+        struct timespec at;
+        memcpy(&at, data, sizeof at);
+        return *to = MAP(env, ((const char *const[]){"sec", "nsec"}), ((ERL_NIF_TERM[]){enif_make_int64(env, at.tv_sec), enif_make_int64(env, at.tv_nsec)})), true;
+    }
+#endif
+#ifdef __linux__
+    /* IP_PKTOPTIONS may end part way through a TTL or TOS. */
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL && size < sizeof number) return false;
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS && size < sizeof number) {
+        if (!size) return false;
+        number = *(const unsigned char *)data;
+    }
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_ORIGDSTADDR && size >= sizeof(sa_family_t))
+        return *to = control_address(env, data, size), true;
+    if (((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR)
+         || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR)) && size >= sizeof(struct sock_extended_err))
+        return *to = extended_error(env, data, size), true;
+    if (c->cmsg_level == IPPROTO_IPV6) {
+        if ((c->cmsg_type == IPV6_HOPLIMIT || c->cmsg_type == IPV6_FLOWINFO) && size >= sizeof number)
+            return *to = enif_make_int(env, number), true;
+        if (c->cmsg_type == IPV6_PKTINFO && size >= sizeof(struct in6_pktinfo)) {
+            struct in6_pktinfo i;
+            memcpy(&i, data, sizeof i);
+            ERL_NIF_TERM values[] = {write_v6(env, &i.ipi6_addr), enif_make_uint(env, i.ipi6_ifindex)};
+            return *to = MAP(env, ((const char *const[]){"addr", "ifindex"}), values), true;
+        }
+    }
+#endif
     if (c->cmsg_level == IPPROTO_IP && (c->cmsg_type == IP_TOS || c->cmsg_type == IP_RECVTOS)) return *to = write_tos(env, number), true;
     if (c->cmsg_level == IPPROTO_IP && (c->cmsg_type == IP_TTL || c->cmsg_type == IP_RECVTTL)) return *to = enif_make_int(env, number), true;
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO && size >= sizeof(struct in_pktinfo)) {
@@ -1053,7 +1405,23 @@ static ERL_NIF_TERM read_controls(ErlNifEnv *env, struct msghdr *m)
         if (c->cmsg_len < CMSG_LEN(0) || (const char *)c + c->cmsg_len > end) break;
         size_t size = c->cmsg_len - CMSG_LEN(0);
         ERL_NIF_TERM values[4] = {c->cmsg_level == SOL_SOCKET ? name(env, "socket") : enif_make_int(env, c->cmsg_level), enif_make_int(env, c->cmsg_type), make_bytes(env, data, size)};
-        for (size_t i = 0; i < CONTROL_TYPES; i++) if (level_of_control(i) == c->cmsg_level && control_types[i].number == c->cmsg_type) values[1] = name(env, control_types[i].name);
+        for (size_t i = 0, count = control_type_count(); i < count; i++) if (control_types[i].level == c->cmsg_level && control_types[i].number == c->cmsg_type) values[1] = name(env, control_types[i].name);
+#ifdef __linux__
+        const char *ip_type = ip_control_name(c->cmsg_level, c->cmsg_type);
+        if (ip_type) values[1] = name(env, ip_type);
+#endif
+#ifdef HAVE_LINUX_SCTP
+        if (have_sctp && interface_minor() >= 18 && c->cmsg_level == IPPROTO_SCTP && c->cmsg_type == SCTP_SNDRCV) {
+            values[1] = name(env, "sndrcv");
+            if (size >= sizeof(struct sctp_sndrcvinfo)) {
+                struct sctp_sndrcvinfo info;
+                memcpy(&info, data, sizeof info);
+                values[3] = write_sndrcv(env, &info, true);
+                all[n++] = MAP(env, ((const char *const[]){"level", "type", "data", "value"}), values);
+                continue;
+            }
+        }
+#endif
         all[n++] = make_map(env, ((const char *const[]){"level", "type", "data", "value"}), values, control_value(env, c, data, size, &values[3]) ? 4 : 3);
     }
     return enif_make_list_from_array(env, all, n);
@@ -1095,6 +1463,46 @@ static void forget_notification(void)
     message_flag_count--;
 }
 
+/* On Linux MSG_MORE and MSG_NOTIFICATION share a bit. Only the latter
+ * describes a received SCTP event on OTP 29. */
+static ERL_NIF_TERM received_flags(ErlNifEnv *env, int flags, bool notification)
+{
+#ifdef HAVE_LINUX_SCTP
+    if (have_sctp && interface_minor() >= 18 && (flags & MSG_NOTIFICATION)) {
+        struct Flag table[COUNT(message_flags)];
+        memcpy(table, message_flags, sizeof table);
+        for (size_t i = 0; i < message_flag_count; i++)
+            if (!strcmp(table[i].name, notification ? "more" : "notification")) table[i].number = 0;
+        return write_flags(env, table, message_flag_count, flags, true);
+    }
+#else
+    (void)notification;
+#endif
+    return write_flags(env, message_flags, message_flag_count, flags, true);
+}
+
+static ERL_NIF_TERM message_term(ErlNifEnv *env, struct Socket *s, struct msghdr *m, ErlNifBinary *bytes, size_t n)
+{
+    count_message(s, n);
+    ERL_NIF_TERM content = NOTHING;
+    bool notification = false;
+#ifdef HAVE_LINUX_SCTP
+    notification = have_sctp && interface_minor() >= 18 && s->protocol == IPPROTO_SCTP && (m->msg_flags & MSG_NOTIFICATION);
+    if (notification) content = sctp_notification_map(env, bytes->data, n < bytes->size ? n : bytes->size);
+#endif
+    const char *key = content ? "notification" : "iov";
+    if (content) enif_release_binary(bytes);
+    else {
+        ERL_NIF_TERM piece_term = filled(env, bytes, n);
+        content = enif_make_list_from_array(env, &piece_term, 1);
+    }
+    ERL_NIF_TERM values[4] = {
+        received_flags(env, m->msg_flags, notification), content, read_controls(env, m),
+        m->msg_namelen ? write_address(env, m->msg_name, m->msg_namelen) : NOTHING,
+    };
+    return make_map(env, ((const char *const[]){"flags", key, "ctrl", "addr"}), values, m->msg_namelen ? 4 : 3);
+}
+
 ENTRY(receive_message)
 {
     size_t size, control_size;
@@ -1120,13 +1528,7 @@ ENTRY(receive_message)
         t = not_received(env, s, a[4], polls, n);
         enif_release_binary(&bytes);
     } else {
-        count_message(s, (size_t)n);
-        ERL_NIF_TERM piece_term = filled(env, &bytes, (size_t)n);
-        ERL_NIF_TERM values[4] = {
-            write_flags(env, message_flags, message_flag_count, m.msg_flags, true), enif_make_list_from_array(env, &piece_term, 1), read_controls(env, &m),
-            m.msg_namelen ? write_address(env, &from.at.any, m.msg_namelen) : NOTHING,
-        };
-        t = received(env, s, a[4], polls, make_map(env, ((const char *const[]){"flags", "iov", "ctrl", "addr"}), values, m.msg_namelen ? 4 : 3));
+        t = received(env, s, a[4], polls, message_term(env, s, &m, &bytes, (size_t)n));
     }
     free(control);
     return unlock(s, t);
@@ -1139,11 +1541,69 @@ ENTRY(receive_messages)
     ERL_NIF_TERM why;
     (void)count;
     if (!read_int(env, a[1], &n, &why)) return why;
-    return n < 1 ? out_of_range(env, a[1]) : enif_raise_exception(env, name(env, "notsup"));
+    if (n < 1) return out_of_range(env, a[1]);
+#ifdef __linux__
+    bool polls;
+    size_t size, control_size;
+    int flags;
+    if (!read_reference(env, a[5], &polls)) return badarg(env);
+    if (!read_size(env, a[2], &size, &why) || !read_size(env, a[3], &control_size, &why) || !read_int(env, a[4], &flags, &why)) return why;
+    OPEN(s);
+    if (!may_try(env, s, READS, a[5], polls, &why)) return unlock(s, why);
+    if (!size) size = s->room;
+    if (!control_size) control_size = s->control_room;
+    if (n > UIO_MAXIOV) n = UIO_MAXIOV;
+    struct mmsghdr *msgs = calloc(n, sizeof *msgs);
+    struct Buffer {
+        struct Address from;
+        struct iovec piece;
+        ErlNifBinary bytes;
+    } *buffers = calloc(n, sizeof *buffers);
+    int allocated = 0, got = 0;
+    if (!msgs || !buffers) goto no_memory;
+    for (int i = 0; i < n; i++) {
+        struct Buffer *b = &buffers[i];
+        if (!enif_alloc_binary(size, &b->bytes)) goto no_memory;
+        allocated++;
+        b->piece = (struct iovec){.iov_base = b->bytes.data, .iov_len = size};
+        msgs[i].msg_hdr = (struct msghdr){
+            .msg_name = &b->from.at, .msg_namelen = sizeof b->from.at, .msg_iov = &b->piece, .msg_iovlen = 1,
+            .msg_control = malloc(control_size), .msg_controllen = control_size,
+        };
+        if (!msgs[i].msg_hdr.msg_control) goto no_memory;
+    }
+    s->in.tries++;
+    AGAIN(got, recvmmsg(s->fd, msgs, (unsigned)n, flags, NULL));
+    if (got <= 0) {
+        why = not_received(env, s, a[5], polls, got);
+        got = 0;
+    } else {
+        ERL_NIF_TERM list = enif_make_list_from_array(env, NULL, 0);
+        for (int i = got; i-- > 0;) {
+            ERL_NIF_TERM msg = message_term(env, s, &msgs[i].msg_hdr, &buffers[i].bytes, msgs[i].msg_len);
+            list = enif_make_list_cell(env, msg, list);
+        }
+        why = received(env, s, a[5], polls, list);
+    }
+    goto out;
+no_memory:
+    why = posix(env, ENOMEM);
+out:
+    for (int i = 0; i < allocated; i++) {
+        if (i >= got) enif_release_binary(&buffers[i].bytes);
+        free(msgs[i].msg_hdr.msg_control);
+    }
+    free(buffers), free(msgs);
+    return unlock(s, why);
+#else
+    return enif_raise_exception(env, name(env, "notsup"));
+#endif
 }
 
 /* What needs a protocol or a system that we do not have. */
+#if !defined(__linux__) || !defined(HAVE_LINUX_SCTP)
 ENTRY(not_here) { return (void)a, (void)count, enif_raise_exception(env, name(env, "notsup")); }
+#endif
 
 /* ---- giving up */
 
@@ -1158,11 +1618,11 @@ ENTRY(cancel)
 {
     static const struct { const char *name; enum Way way; } names[] = {
         {"connect", WRITES}, {"accept", ACCEPTS}, {"recv", READS}, {"recvfrom", READS}, {"recvmsg", READS}, {"send", WRITES}, {"sendto", WRITES},
-        {"sendmsg", WRITES}, {"sendv", WRITES}, {"sendfile", WRITES},
+        {"sendmsg", WRITES}, {"sendv", WRITES}, {"sendfile", WRITES}, {"sendmmsg", WRITES}, {"recvmmsg", READS},
     };
     size_t i = 0;
     while (i < COUNT(names) && a[1] != name(env, names[i].name)) i++;
-    if (i == COUNT(names)) return badarg(env);
+    if (i == COUNT(names) || (i >= COUNT(names) - 2 && interface_minor() < 18)) return badarg(env);
     enum Way way = names[i].way;
     OPEN(s);
     if (i == 0) {
@@ -1231,7 +1691,7 @@ static ERL_NIF_TERM write_tos(ErlNifEnv *env, int n)
 
 /* ---- options */
 
-enum Kind { NONE, YES_NO, NUMBER, TYPE, LINGER, DEVICE, INTERFACE, GROUP, SOURCE, HOPS, SERVICE };
+enum Kind { NONE, YES_NO, NUMBER, UNSIGNED_NUMBER, TYPE, FAMILY, PROTOCOL, CONGESTION, LINGER, DEVICE, INTERFACE, GROUP, SOURCE, HOPS, SERVICE, GROUP6, FILTER, READ_NUMBER, PACKET_OPTIONS, DISCOVERY, INT_FLAG, INT_VALUE, SET_FAMILY };
 struct Option { int level; const char *name; int number; enum Kind kind; };
 
 #ifdef __APPLE__
@@ -1244,63 +1704,118 @@ struct Option { int level; const char *name; int number; enum Kind kind; };
 #define ONLY_THERE(number) -1
 #endif
 #define UNKNOWN -1, NONE
+#ifdef __linux__
+#define LINUX_OPTION(number, kind) number, kind
+#else
+#define LINUX_OPTION(number, kind) UNKNOWN
+#endif
 
 /* Those that OTP knows, in its order. Some of them it does not offer on this system, even where the system has them. */
 static const struct Option options[] = {
     {IPPROTO_IP, "add_membership", IP_ADD_MEMBERSHIP, GROUP}, {IPPROTO_IP, "add_source_membership", IP_ADD_SOURCE_MEMBERSHIP, SOURCE},
     {IPPROTO_IP, "block_source", IP_BLOCK_SOURCE, SOURCE}, {IPPROTO_IP, "dontfrag", UNKNOWN}, {IPPROTO_IP, "drop_membership", IP_DROP_MEMBERSHIP, GROUP},
-    {IPPROTO_IP, "drop_source_membership", IP_DROP_SOURCE_MEMBERSHIP, SOURCE}, {IPPROTO_IP, "freebind", UNKNOWN}, {IPPROTO_IP, "hdrincl", IP_HDRINCL, YES_NO},
-    {IPPROTO_IP, "minttl", UNKNOWN}, {IPPROTO_IP, "msfilter", UNKNOWN}, {IPPROTO_IP, "mtu", UNKNOWN}, {IPPROTO_IP, "mtu_discover", UNKNOWN},
-    {IPPROTO_IP, "multicast_all", UNKNOWN}, {IPPROTO_IP, "multicast_if", IP_MULTICAST_IF, INTERFACE}, {IPPROTO_IP, "multicast_loop", IP_MULTICAST_LOOP, YES_NO},
-    {IPPROTO_IP, "multicast_ttl", IP_MULTICAST_TTL, NUMBER}, {IPPROTO_IP, "nodefrag", UNKNOWN}, {IPPROTO_IP, "options", UNKNOWN}, {IPPROTO_IP, "pktinfo", IP_PKTINFO, YES_NO},
-    {IPPROTO_IP, "pktoptions", UNKNOWN}, {IPPROTO_IP, "recvdstaddr", ONLY_THERE(IP_RECVDSTADDR), YES_NO}, {IPPROTO_IP, "recverr", UNKNOWN},
-    {IPPROTO_IP, "recvif", ONLY_THERE(IP_RECVIF), YES_NO}, {IPPROTO_IP, "recvopts", IP_RECVOPTS, YES_NO}, {IPPROTO_IP, "recvorigdstaddr", UNKNOWN},
+    {IPPROTO_IP, "drop_source_membership", IP_DROP_SOURCE_MEMBERSHIP, SOURCE},
+    {IPPROTO_IP, "freebind", LINUX_OPTION(IP_FREEBIND, YES_NO)}, {IPPROTO_IP, "hdrincl", IP_HDRINCL, YES_NO},
+    {IPPROTO_IP, "minttl", LINUX_OPTION(IP_MINTTL, NUMBER)}, {IPPROTO_IP, "msfilter", LINUX_OPTION(IP_MSFILTER, FILTER)},
+    {IPPROTO_IP, "mtu", LINUX_OPTION(IP_MTU, READ_NUMBER)}, {IPPROTO_IP, "mtu_discover", LINUX_OPTION(IP_MTU_DISCOVER, DISCOVERY)},
+    {IPPROTO_IP, "multicast_all", LINUX_OPTION(IP_MULTICAST_ALL, YES_NO)},
+    {IPPROTO_IP, "multicast_if", IP_MULTICAST_IF, INTERFACE}, {IPPROTO_IP, "multicast_loop", IP_MULTICAST_LOOP, YES_NO},
+    {IPPROTO_IP, "multicast_ttl", IP_MULTICAST_TTL, NUMBER}, {IPPROTO_IP, "nodefrag", LINUX_OPTION(IP_NODEFRAG, INT_FLAG)},
+    {IPPROTO_IP, "options", UNKNOWN}, {IPPROTO_IP, "pktinfo", IP_PKTINFO, YES_NO},
+    {IPPROTO_IP, "pktoptions", LINUX_OPTION(IP_PKTOPTIONS, PACKET_OPTIONS)},
+    {IPPROTO_IP, "recvdstaddr", ONLY_THERE(IP_RECVDSTADDR), YES_NO}, {IPPROTO_IP, "recverr", LINUX_OPTION(IP_RECVERR, YES_NO)},
+    {IPPROTO_IP, "recvif", ONLY_THERE(IP_RECVIF), YES_NO}, {IPPROTO_IP, "recvopts", IP_RECVOPTS, YES_NO},
+    {IPPROTO_IP, "recvorigdstaddr", LINUX_OPTION(IP_RECVORIGDSTADDR, YES_NO)},
     {IPPROTO_IP, "recvtos", IP_RECVTOS, YES_NO}, {IPPROTO_IP, "recvttl", IP_RECVTTL, YES_NO}, {IPPROTO_IP, "retopts", IP_RETOPTS, YES_NO},
-    {IPPROTO_IP, "router_alert", UNKNOWN}, {IPPROTO_IP, "sendsrcaddr", UNKNOWN}, {IPPROTO_IP, "tos", IP_TOS, SERVICE}, {IPPROTO_IP, "transparent", UNKNOWN},
+    {IPPROTO_IP, "router_alert", LINUX_OPTION(IP_ROUTER_ALERT, INT_VALUE)}, {IPPROTO_IP, "sendsrcaddr", UNKNOWN},
+    {IPPROTO_IP, "tos", IP_TOS, SERVICE}, {IPPROTO_IP, "transparent", LINUX_OPTION(IP_TRANSPARENT, INT_FLAG)},
     {IPPROTO_IP, "ttl", IP_TTL, NUMBER}, {IPPROTO_IP, "unblock_source", IP_UNBLOCK_SOURCE, SOURCE},
 
-    {IPPROTO_IPV6, "add_membership", UNKNOWN}, {IPPROTO_IPV6, "addrform", UNKNOWN}, {IPPROTO_IPV6, "auth_level", UNKNOWN}, {IPPROTO_IPV6, "authhdr", UNKNOWN},
-    {IPPROTO_IPV6, "checksum", UNKNOWN}, {IPPROTO_IPV6, "drop_membership", UNKNOWN}, {IPPROTO_IPV6, "dstopts", UNKNOWN}, {IPPROTO_IPV6, "esp_network_level", UNKNOWN},
-    {IPPROTO_IPV6, "esp_trans_level", UNKNOWN}, {IPPROTO_IPV6, "faith", UNKNOWN}, {IPPROTO_IPV6, "flowinfo", UNKNOWN}, {IPPROTO_IPV6, "hoplimit", UNKNOWN},
-    {IPPROTO_IPV6, "hopopts", UNKNOWN}, {IPPROTO_IPV6, "ipcomp_level", UNKNOWN}, {IPPROTO_IPV6, "join_group", UNKNOWN}, {IPPROTO_IPV6, "leave_group", UNKNOWN},
-    {IPPROTO_IPV6, "mtu", UNKNOWN}, {IPPROTO_IPV6, "mtu_discover", UNKNOWN}, {IPPROTO_IPV6, "multicast_hops", IPV6_MULTICAST_HOPS, HOPS},
+    {IPPROTO_IPV6, "add_membership", LINUX_OPTION(IPV6_ADD_MEMBERSHIP, GROUP6)},
+    {IPPROTO_IPV6, "addrform", LINUX_OPTION(IPV6_ADDRFORM, SET_FAMILY)}, {IPPROTO_IPV6, "auth_level", UNKNOWN}, {IPPROTO_IPV6, "authhdr", LINUX_OPTION(IPV6_AUTHHDR, INT_FLAG)},
+    {IPPROTO_IPV6, "checksum", UNKNOWN}, {IPPROTO_IPV6, "drop_membership", LINUX_OPTION(IPV6_DROP_MEMBERSHIP, GROUP6)},
+    {IPPROTO_IPV6, "dstopts", LINUX_OPTION(IPV6_DSTOPTS, INT_FLAG)}, {IPPROTO_IPV6, "esp_network_level", UNKNOWN},
+    {IPPROTO_IPV6, "esp_trans_level", UNKNOWN}, {IPPROTO_IPV6, "faith", UNKNOWN},
+    {IPPROTO_IPV6, "flowinfo", LINUX_OPTION(IPV6_FLOWINFO, YES_NO)}, {IPPROTO_IPV6, "hoplimit", LINUX_OPTION(IPV6_HOPLIMIT, INT_FLAG)},
+    {IPPROTO_IPV6, "hopopts", LINUX_OPTION(IPV6_HOPOPTS, INT_FLAG)}, {IPPROTO_IPV6, "ipcomp_level", UNKNOWN},
+    {IPPROTO_IPV6, "join_group", UNKNOWN}, {IPPROTO_IPV6, "leave_group", UNKNOWN},
+    {IPPROTO_IPV6, "mtu", LINUX_OPTION(IPV6_MTU, NUMBER)}, {IPPROTO_IPV6, "mtu_discover", LINUX_OPTION(IPV6_MTU_DISCOVER, DISCOVERY)},
+    {IPPROTO_IPV6, "multicast_hops", IPV6_MULTICAST_HOPS, HOPS},
     {IPPROTO_IPV6, "multicast_if", IPV6_MULTICAST_IF, NUMBER}, {IPPROTO_IPV6, "multicast_loop", IPV6_MULTICAST_LOOP, YES_NO}, {IPPROTO_IPV6, "pktoptions", UNKNOWN},
-    {IPPROTO_IPV6, "portrange", UNKNOWN}, {IPPROTO_IPV6, "recverr", UNKNOWN}, {IPPROTO_IPV6, "recvhoplimit", UNKNOWN}, {IPPROTO_IPV6, "recvpktinfo", UNKNOWN},
+    {IPPROTO_IPV6, "portrange", UNKNOWN}, {IPPROTO_IPV6, "recverr", LINUX_OPTION(IPV6_RECVERR, YES_NO)},
+    {IPPROTO_IPV6, "recvhoplimit", LINUX_OPTION(IPV6_RECVHOPLIMIT, YES_NO)}, {IPPROTO_IPV6, "recvpktinfo", LINUX_OPTION(IPV6_RECVPKTINFO, YES_NO)},
 #ifdef IPV6_RECVTCLASS
     {IPPROTO_IPV6, "recvtclass", IPV6_RECVTCLASS, YES_NO}, {IPPROTO_IPV6, "tclass", IPV6_TCLASS, NUMBER},
 #else
     {IPPROTO_IPV6, "recvtclass", UNKNOWN}, {IPPROTO_IPV6, "tclass", UNKNOWN},
 #endif
-    {IPPROTO_IPV6, "router_alert", UNKNOWN}, {IPPROTO_IPV6, "rthdr", UNKNOWN}, {IPPROTO_IPV6, "unicast_hops", IPV6_UNICAST_HOPS, HOPS},
+    {IPPROTO_IPV6, "router_alert", LINUX_OPTION(IPV6_ROUTER_ALERT, INT_VALUE)}, {IPPROTO_IPV6, "rthdr", LINUX_OPTION(IPV6_RTHDR, INT_FLAG)},
+    {IPPROTO_IPV6, "unicast_hops", IPV6_UNICAST_HOPS, HOPS},
     {IPPROTO_IPV6, "use_min_mtu", UNKNOWN}, {IPPROTO_IPV6, "v6only", IPV6_V6ONLY, YES_NO},
 
     {SOL_SOCKET, "acceptconn", SO_ACCEPTCONN, YES_NO}, {SOL_SOCKET, "acceptfilter", UNKNOWN}, {SOL_SOCKET, "bindtodevice", SO_BINDTODEVICE, DEVICE},
     {SOL_SOCKET, "broadcast", SO_BROADCAST, YES_NO}, {SOL_SOCKET, "bsp_state", UNKNOWN}, {SOL_SOCKET, "busy_poll", UNKNOWN}, {SOL_SOCKET, "debug", SO_DEBUG, NUMBER},
-    {SOL_SOCKET, "domain", UNKNOWN}, {SOL_SOCKET, "dontroute", SO_DONTROUTE, YES_NO}, {SOL_SOCKET, "error", UNKNOWN}, {SOL_SOCKET, "exclusiveaddruse", UNKNOWN},
+#if defined(__linux__) && defined(SO_DOMAIN)
+    {SOL_SOCKET, "domain", SO_DOMAIN, FAMILY},
+#else
+    {SOL_SOCKET, "domain", UNKNOWN},
+#endif
+    {SOL_SOCKET, "dontroute", SO_DONTROUTE, YES_NO}, {SOL_SOCKET, "error", UNKNOWN}, {SOL_SOCKET, "exclusiveaddruse", UNKNOWN},
     {SOL_SOCKET, "keepalive", SO_KEEPALIVE, YES_NO}, {SOL_SOCKET, "linger", SO_LINGER, LINGER}, {SOL_SOCKET, "mark", UNKNOWN}, {SOL_SOCKET, "maxdg", UNKNOWN},
-    {SOL_SOCKET, "max_msg_size", UNKNOWN}, {SOL_SOCKET, "oobinline", SO_OOBINLINE, YES_NO}, {SOL_SOCKET, "passcred", UNKNOWN}, {SOL_SOCKET, "peek_off", UNKNOWN},
-    {SOL_SOCKET, "peercred", UNKNOWN}, {SOL_SOCKET, "priority", UNKNOWN}, {SOL_SOCKET, "protocol", UNKNOWN}, {SOL_SOCKET, "rcvbuf", SO_RCVBUF, NUMBER},
+    {SOL_SOCKET, "max_msg_size", UNKNOWN}, {SOL_SOCKET, "oobinline", SO_OOBINLINE, YES_NO},
+#if defined(__linux__) && defined(SO_PASSCRED) && defined(SCM_CREDENTIALS)
+    {SOL_SOCKET, "passcred", SO_PASSCRED, YES_NO},
+#else
+    {SOL_SOCKET, "passcred", UNKNOWN},
+#endif
+#if defined(__linux__) && defined(SO_PEEK_OFF)
+    /* prim_socket reports this as unsupported even with a working named option. */
+    {SOL_SOCKET, "peek_off", SO_PEEK_OFF, INT_VALUE},
+#else
+    {SOL_SOCKET, "peek_off", UNKNOWN},
+#endif
+    {SOL_SOCKET, "peercred", UNKNOWN}, {SOL_SOCKET, "priority", LINUX_OPTION(SO_PRIORITY, NUMBER)},
+#if defined(__linux__) && defined(SO_PROTOCOL)
+    {SOL_SOCKET, "protocol", SO_PROTOCOL, PROTOCOL},
+#else
+    {SOL_SOCKET, "protocol", UNKNOWN},
+#endif
+    {SOL_SOCKET, "rcvbuf", SO_RCVBUF, NUMBER},
     {SOL_SOCKET, "rcvbufforce", UNKNOWN}, {SOL_SOCKET, "rcvlowat", SO_RCVLOWAT, NUMBER}, {SOL_SOCKET, "rcvtimeo", UNKNOWN}, {SOL_SOCKET, "reuseaddr", SO_REUSEADDR, YES_NO},
     {SOL_SOCKET, "reuseport", SO_REUSEPORT, YES_NO}, {SOL_SOCKET, "rxq_ovfl", UNKNOWN}, {SOL_SOCKET, "setfib", UNKNOWN}, {SOL_SOCKET, "sndbuf", SO_SNDBUF, NUMBER},
     {SOL_SOCKET, "sndbufforce", UNKNOWN}, {SOL_SOCKET, "sndlowat", SO_SNDLOWAT, NUMBER}, {SOL_SOCKET, "sndtimeo", UNKNOWN}, {SOL_SOCKET, "timestamp", SO_TIMESTAMP, YES_NO},
-    {SOL_SOCKET, "type", SO_TYPE, TYPE}, {SOL_SOCKET, "timestampns", UNKNOWN},
+    {SOL_SOCKET, "type", SO_TYPE, TYPE},
+#ifdef HAVE_TIMESTAMPNS
+    {SOL_SOCKET, "timestampns", SO_TIMESTAMPNS, YES_NO},
+#else
+    {SOL_SOCKET, "timestampns", UNKNOWN},
+#endif
 
-    {IPPROTO_TCP, "congestion", UNKNOWN}, {IPPROTO_TCP, "cork", UNKNOWN}, {IPPROTO_TCP, "info", UNKNOWN}, {IPPROTO_TCP, "keepcnt", TCP_KEEPCNT, NUMBER},
-    {IPPROTO_TCP, "keepidle", UNKNOWN}, {IPPROTO_TCP, "keepintvl", TCP_KEEPINTVL, NUMBER}, {IPPROTO_TCP, "maxseg", TCP_MAXSEG, NUMBER}, {IPPROTO_TCP, "md5sig", UNKNOWN},
+    {IPPROTO_TCP, "congestion", LINUX_OPTION(TCP_CONGESTION, CONGESTION)}, {IPPROTO_TCP, "cork", LINUX_OPTION(TCP_CORK, YES_NO)}, {IPPROTO_TCP, "info", UNKNOWN}, {IPPROTO_TCP, "keepcnt", TCP_KEEPCNT, NUMBER},
+    {IPPROTO_TCP, "keepidle", LINUX_OPTION(TCP_KEEPIDLE, NUMBER)}, {IPPROTO_TCP, "keepintvl", TCP_KEEPINTVL, NUMBER}, {IPPROTO_TCP, "maxseg", TCP_MAXSEG, NUMBER}, {IPPROTO_TCP, "md5sig", UNKNOWN},
     {IPPROTO_TCP, "nodelay", TCP_NODELAY, YES_NO}, {IPPROTO_TCP, "noopt", UNKNOWN},
 #ifdef TCP_NOPUSH
     {IPPROTO_TCP, "nopush", TCP_NOPUSH, YES_NO},
 #else
     {IPPROTO_TCP, "nopush", UNKNOWN},
 #endif
-    {IPPROTO_TCP, "syncnt", UNKNOWN}, {IPPROTO_TCP, "user_timeout", UNKNOWN},
+    {IPPROTO_TCP, "syncnt", UNKNOWN},
+#if defined(__linux__) && defined(TCP_USER_TIMEOUT)
+    {IPPROTO_TCP, "user_timeout", TCP_USER_TIMEOUT, UNSIGNED_NUMBER},
+#else
+    {IPPROTO_TCP, "user_timeout", UNKNOWN},
+#endif
 
-    {IPPROTO_UDP, "cork", UNKNOWN},
+    {IPPROTO_UDP, "cork", LINUX_OPTION(UDP_CORK, YES_NO)},
 };
 
+static bool available_in_release(const struct Option *o)
+{
+    return interface_minor() >= 18 || strcmp(o->name, "timestampns");
+}
 static const struct Option *option_of(int level, int number)
 {
-    for (size_t i = 0; i < COUNT(options); i++) if (options[i].level == level && options[i].number == number && number >= 0) return &options[i];
+    for (size_t i = 0; i < COUNT(options); i++) if (options[i].level == level && options[i].number == number && number >= 0 && available_in_release(&options[i])) return &options[i];
     return NULL;
 }
 /* The level is a number, or `socket`. */
@@ -1308,6 +1823,19 @@ static bool read_level(ErlNifEnv *env, ERL_NIF_TERM t, int *to) { return t == na
 
 static ERL_NIF_TERM set(ErlNifEnv *env, struct Socket *s, int level, int number, const void *at, size_t size)
 {
+#if defined(__linux__) && defined(SO_PRIORITY)
+    /* Linux also changes the socket priority on a TOS write. OTP keeps the two independent. */
+    if (level == IPPROTO_IP && number == IP_TOS) {
+        int priority;
+        socklen_t len = sizeof priority;
+        if (!getsockopt(s->fd, SOL_SOCKET, SO_PRIORITY, &priority, &len)) {
+            if (setsockopt(s->fd, level, number, at, (socklen_t)size)) return posix(env, errno);
+            /* A priority inherited from a privileged owner may no longer be settable. */
+            if (setsockopt(s->fd, SOL_SOCKET, SO_PRIORITY, &priority, len) && errno != EPERM) return posix(env, errno);
+            return name(env, "ok");
+        }
+    }
+#endif
     return done(env, setsockopt(s->fd, level, number, at, (socklen_t)size) ? errno : 0);
 }
 /* An option whose value only the caller understands. */
@@ -1322,6 +1850,45 @@ static ERL_NIF_TERM set_raw(ErlNifEnv *env, struct Socket *s, int level, int num
     return error(env, invalid(env, "value"));
 }
 static bool map_part(ErlNifEnv *env, ERL_NIF_TERM map, const char *key, ERL_NIF_TERM *to) { return enif_is_map(env, map) && enif_get_map_value(env, map, name(env, key), to); }
+#ifdef __linux__
+/* The two Linux levels use the same numbers. Modes without an OTP atom
+ * round-trip as integers. */
+static const struct Flag discovery[] = {
+    {"dont", IP_PMTUDISC_DONT}, {"want", IP_PMTUDISC_WANT}, {"do", IP_PMTUDISC_DO}, {"probe", IP_PMTUDISC_PROBE},
+};
+
+static ERL_NIF_TERM set_filter(ErlNifEnv *env, struct Socket *s, ERL_NIF_TERM t)
+{
+    if (t == name(env, "null")) return set(env, s, IPPROTO_IP, IP_MSFILTER, NULL, 0);
+    ERL_NIF_TERM group, interface, mode, list;
+    unsigned count;
+    if (!map_part(env, t, "multiaddr", &group) || !map_part(env, t, "interface", &interface)
+        || !map_part(env, t, "mode", &mode) || !map_part(env, t, "slist", &list)
+        || !enif_get_list_length(env, list, &count) || count > (INT_MAX - IP_MSFILTER_SIZE(0)) / sizeof(struct in_addr))
+        return invalid(env, "value");
+    int choice;
+    if (mode == name(env, "include")) choice = MCAST_INCLUDE;
+    else if (mode == name(env, "exclude")) choice = MCAST_EXCLUDE;
+    else return invalid(env, "value");
+
+    size_t size = IP_MSFILTER_SIZE(count);
+    struct ip_msfilter *f = calloc(1, count ? size : sizeof *f);
+    if (!f) return posix(env, ENOMEM);
+    f->imsf_fmode = choice;
+    f->imsf_numsrc = count;
+    bool valid = read_v4(env, group, &f->imsf_multiaddr) && read_v4(env, interface, &f->imsf_interface);
+    for (unsigned i = 0; valid && i < count; i++) {
+        ERL_NIF_TERM item;
+        valid = enif_get_list_cell(env, list, &item, &list) && read_v4(env, item, &f->imsf_slist[i]);
+    }
+    ERL_NIF_TERM result = valid ? set(env, s, IPPROTO_IP, IP_MSFILTER, f, size) : invalid(env, "value");
+    free(f);
+    return result;
+}
+#endif
+
+/* OTP allows 256 Latin-1 bytes for the congestion control name. */
+enum { CONGESTION_ROOM = 257 };
 static ERL_NIF_TERM set_known(ErlNifEnv *env, struct Socket *s, const struct Option *o, ERL_NIF_TERM t)
 {
     int n;
@@ -1329,11 +1896,44 @@ static ERL_NIF_TERM set_known(ErlNifEnv *env, struct Socket *s, const struct Opt
     ERL_NIF_TERM x, y, z;
     ErlNifBinary bytes;
     switch (o->kind) {
-    case NONE: case TYPE: return invalid(env, "socket_option");
-    case YES_NO:
+    case NONE: case TYPE: case FAMILY: case PROTOCOL: case READ_NUMBER: case PACKET_OPTIONS:
+        return invalid(env, "socket_option");
+#ifdef __linux__
+    case FILTER: return set_filter(env, s, t);
+    case GROUP6: {
+        struct ipv6_mreq g = {0};
+        if (!map_part(env, t, "multiaddr", &x) || !map_part(env, t, "interface", &y)
+            || !read_v6(env, x, &g.ipv6mr_multiaddr) || !enif_get_uint(env, y, &g.ipv6mr_interface)) break;
+        return set(env, s, o->level, o->number, &g, sizeof g);
+    }
+    case DISCOVERY:
+        if (!enif_get_int(env, t, &n) && !named(env, t, discovery, COUNT(discovery), 1, &n)) break;
+        return set(env, s, o->level, o->number, &n, sizeof n);
+#else
+    case FILTER: case GROUP6: case DISCOVERY: return invalid(env, "socket_option");
+#endif
+    case UNSIGNED_NUMBER: {
+        unsigned value;
+        if (!enif_get_uint(env, t, &value)) break;
+        return set(env, s, o->level, o->number, &value, sizeof value);
+    }
+    case CONGESTION: {
+        char algorithm[CONGESTION_ROOM];
+        n = enif_get_string(env, t, algorithm, sizeof algorithm, ERL_NIF_LATIN1);
+        if (n > 0) return set(env, s, o->level, o->number, algorithm, (size_t)n - 1);
+        if (!enif_inspect_binary(env, t, &bytes)) break;
+        /* Stop at the binary boundary even without a terminating NUL. */
+        size_t size = 0;
+        while (size < bytes.size && size < sizeof algorithm - 1 && bytes.data[size]) size++;
+        return set(env, s, o->level, o->number, bytes.data, size);
+    }
+    case SET_FAMILY:
+        if (!read_family(env, t, &n)) break;
+        return set(env, s, o->level, o->number, &n, sizeof n);
+    case INT_FLAG: case YES_NO:
         if (!read_truth(env, t, &b)) break;
         return n = b, set(env, s, o->level, o->number, &n, sizeof n);
-    case NUMBER:
+    case INT_VALUE: case NUMBER:
         if (!enif_get_int(env, t, &n)) break;
         return set(env, s, o->level, o->number, &n, sizeof n);
     case HOPS:
@@ -1373,16 +1973,49 @@ static ERL_NIF_TERM set_known(ErlNifEnv *env, struct Socket *s, const struct Opt
     }
     return invalid(env, "value");
 }
+/* These Linux codecs require a complete int. In particular, an empty
+ * extension header is not a boolean. Native byte reads keep their length. */
+static bool needs_int(const struct Option *o)
+{
+    return o && (o->kind == INT_FLAG || o->kind == INT_VALUE || o->kind == SET_FAMILY);
+}
 static ERL_NIF_TERM get_known(ErlNifEnv *env, struct Socket *s, const struct Option *o)
 {
+    if (o->kind == PACKET_OPTIONS) {
+        /* Linux returns a sequence of ancillary messages, with numeric levels. */
+        union { struct cmsghdr align; unsigned char bytes[CONTROL_ROOM]; } controls = {.bytes = {0}};
+        /* Even all three IPv4 controls together fit in CONTROL_ROOM.
+         * A smaller otp,rcvctrlbuf deliberately requests truncation. */
+        socklen_t size = s->control_room < sizeof controls ? (socklen_t)s->control_room : sizeof controls;
+        if (getsockopt(s->fd, o->level, o->number, &controls, &size)) return posix(env, errno);
+        struct msghdr m = {.msg_control = &controls, .msg_controllen = size};
+        return ok(env, read_controls(env, &m));
+    }
+    if (o->kind == CONGESTION) {
+        char algorithm[CONGESTION_ROOM] = {0};
+        socklen_t size = sizeof algorithm;
+        if (getsockopt(s->fd, o->level, o->number, algorithm, &size)) return posix(env, errno);
+        /* OTP removes just the final terminator, retaining the rest of the kernel padding. */
+        if (size && !algorithm[size - 1]) size--;
+        return ok(env, enif_make_string_len(env, algorithm, size, ERL_NIF_LATIN1));
+    }
     union { int number; struct linger linger; struct in_addr at; char name[IFNAMSIZ]; } v;
     memset(&v, 0, sizeof v);
     socklen_t size = o->kind == LINGER ? sizeof v.linger : o->kind == DEVICE ? sizeof v.name : o->kind == INTERFACE ? sizeof v.at : sizeof v.number;
-    if (o->kind == NONE || o->kind == GROUP || o->kind == SOURCE) return invalid(env, "socket_option");
+    if (o->kind == NONE || o->kind == SET_FAMILY || o->kind == GROUP || o->kind == GROUP6 || o->kind == FILTER || o->kind == SOURCE) return invalid(env, "socket_option");
     if (getsockopt(s->fd, o->level, o->number, &v, &size)) return posix(env, errno);
+    if (size != sizeof v.number && needs_int(o)) return posix(env, EMSGSIZE);
     switch (o->kind) {
-    case YES_NO: return ok(env, truth(env, v.number));
+#ifdef __linux__
+    case DISCOVERY:
+        for (size_t i = 0; i < COUNT(discovery); i++) if (v.number == discovery[i].number) return ok(env, name(env, discovery[i].name));
+        return ok(env, enif_make_int(env, v.number));
+#endif
+    case INT_FLAG: case YES_NO: return ok(env, truth(env, v.number));
     case TYPE: return ok(env, write_type(env, v.number));
+    case FAMILY: return ok(env, write_family(env, v.number));
+    case PROTOCOL: return ok(env, !v.number && s->domain == AF_LOCAL ? name(env, "default") : enif_make_int(env, v.number));
+    case UNSIGNED_NUMBER: return ok(env, enif_make_uint(env, (unsigned)v.number));
     case SERVICE: return ok(env, write_tos(env, v.number));
     case INTERFACE: return ok(env, write_v4(env, &v.at));
     case DEVICE: return ok(env, enif_make_string_len(env, v.name, size, ERL_NIF_LATIN1));
@@ -1398,12 +2031,18 @@ static ERL_NIF_TERM get_raw(ErlNifEnv *env, struct Socket *s, int level, int num
     bool b = as == name(env, "boolean");
     if (b || as == name(env, "integer")) {
         if (getsockopt(s->fd, level, number, &n, &size)) return posix(env, errno);
+        if (size != sizeof n && needs_int(option_of(level, number))) return posix(env, EMSGSIZE);
         return ok(env, b ? truth(env, n) : enif_make_int(env, n));
     }
     ErlNifBinary given = {0};
     if (!enif_get_uint(env, as, &room) && !enif_inspect_binary(env, as, &given)) return invalid(env, "value");
     if (given.data) room = (unsigned)given.size;
-    char *at = calloc(1, room + 1);
+#ifdef __linux__
+    /* With no buffer OTP supplies neither pointer. Linux can reject the level
+     * before reading the length, but reads it before checking a socket option. */
+    if (!room) return done(env, getsockopt(s->fd, level, number, NULL, NULL) ? errno : 0);
+#endif
+    char *at = calloc(1, (size_t)room + 1);
     if (!at) return posix(env, ENOMEM);
     if (given.size) memcpy(at, given.data, given.size);
     size = room;
@@ -1498,10 +2137,13 @@ ENTRY(set_option)
     if (a[1] == name(env, "otp")) return unlock(s, set_own(env, s, number, a[3]));
     if (!read_level(env, a[1], &level)) return unlock(s, badarg(env));
     if (raw) return unlock(s, set_raw(env, s, level, number, a[3]));
+#ifdef HAVE_LINUX_SCTP
+    if (have_sctp && level == IPPROTO_SCTP) return unlock(s, set_sctp(env, s, number, a[3]));
+#endif
     const struct Option *o = option_of(level, number);
     return unlock(s, o ? set_known(env, s, o, a[3]) : invalid(env, "socket_option"));
 }
-static ERL_NIF_TERM get(ErlNifEnv *env, const ERL_NIF_TERM a[], ERL_NIF_TERM as)
+static ERL_NIF_TERM get(ErlNifEnv *env, const ERL_NIF_TERM a[], ERL_NIF_TERM as, ERL_NIF_TERM input)
 {
     int count = 0, level, number;
     if (!enif_get_int(env, a[2], &number)) return badarg(env);
@@ -1509,11 +2151,16 @@ static ERL_NIF_TERM get(ErlNifEnv *env, const ERL_NIF_TERM a[], ERL_NIF_TERM as)
     if (a[1] == name(env, "otp")) return unlock(s, get_own(env, s, number));
     if (!read_level(env, a[1], &level)) return unlock(s, badarg(env));
     if (as) return unlock(s, get_raw(env, s, level, number, as));
+#ifdef HAVE_LINUX_SCTP
+    if (have_sctp && level == IPPROTO_SCTP) return unlock(s, get_sctp(env, s, number, input));
+#else
+    (void)input;
+#endif
     const struct Option *o = option_of(level, number);
     return unlock(s, o ? get_known(env, s, o) : invalid(env, "socket_option"));
 }
 /* OTP 28 gives the form of the value, and OTP 29 also says whether it is one, or something that goes with the question. */
-ENTRY(get_option) { return get(env, a, count == 4 ? a[3] : count == 5 && a[3] == name(env, "native") ? a[4] : NOTHING); }
+ENTRY(get_option) { return get(env, a, count == 4 ? a[3] : count == 5 && a[3] == name(env, "native") ? a[4] : NOTHING, count == 5 && a[3] == name(env, "value") ? a[4] : NOTHING); }
 
 /* ---- questions to the system about its interfaces */
 
@@ -1521,6 +2168,10 @@ static const struct Flag requests[] = {
     {"atmark", SIOCATMARK}, {"nread", FIONREAD}, {"gifaddr", SIOCGIFADDR}, {"gifbrdaddr", SIOCGIFBRDADDR}, {"gifconf", SIOCGIFCONF}, {"gifdstaddr", SIOCGIFDSTADDR},
     {"gifflags", SIOCGIFFLAGS}, {"gifmtu", SIOCGIFMTU}, {"gifnetmask", SIOCGIFNETMASK}, {"sifaddr", SIOCSIFADDR}, {"sifbrdaddr", SIOCSIFBRDADDR},
     {"sifdstaddr", SIOCSIFDSTADDR}, {"sifflags", SIOCSIFFLAGS}, {"sifmtu", SIOCSIFMTU},
+#ifdef __linux__
+    {"gifhwaddr", SIOCGIFHWADDR}, {"gifindex", SIOCGIFINDEX}, {"gifmap", SIOCGIFMAP}, {"gifname", SIOCGIFNAME}, {"giftxqlen", SIOCGIFTXQLEN},
+    {"siftxqlen", SIOCSIFTXQLEN},
+#endif
 };
 
 static bool read_request(ErlNifEnv *env, ERL_NIF_TERM t, unsigned long *to)
@@ -1580,6 +2231,29 @@ static bool read_interface(ErlNifEnv *env, ERL_NIF_TERM t, struct ifreq *to)
     if (!enif_is_empty_list(env, t)) memcpy(to->ifr_name, text, strnlen(text, IFNAMSIZ - 1));
     return true;
 }
+#ifdef __linux__
+/* The family of a hardware address is an ARP type, not an address family.
+ * OTP keeps all of sa_data even when the driver fills only its first bytes. */
+static ERL_NIF_TERM hardware_address(ErlNifEnv *env, const struct sockaddr *a)
+{
+    static const struct Flag types[] = {
+        {"netrom", ARPHRD_NETROM}, {"ether", ARPHRD_ETHER}, {"ieee802", ARPHRD_IEEE802}, {"dlci", ARPHRD_DLCI},
+        {"ieee1394", ARPHRD_IEEE1394}, {"rawip", ARPHRD_RAWIP}, {"loopback", ARPHRD_LOOPBACK}, {"none", ARPHRD_NONE},
+    };
+    ERL_NIF_TERM family = enif_make_uint(env, a->sa_family);
+    for (size_t i = 0; i < COUNT(types); i++) if (types[i].number == a->sa_family) family = name(env, types[i].name);
+    ERL_NIF_TERM values[] = {family, make_bytes(env, a->sa_data, sizeof a->sa_data)};
+    return MAP(env, ((const char *const[]){"family", "addr"}), values);
+}
+static ERL_NIF_TERM device_map(ErlNifEnv *env, const struct ifmap *m)
+{
+    ERL_NIF_TERM values[] = {
+        enif_make_uint64(env, m->mem_start), enif_make_uint64(env, m->mem_end), enif_make_uint(env, m->base_addr),
+        enif_make_uint(env, m->irq), enif_make_uint(env, m->dma), enif_make_uint(env, m->port),
+    };
+    return MAP(env, ((const char *const[]){"mem_start", "mem_end", "base_addr", "irq", "dma", "port"}), values);
+}
+#endif
 ENTRY(ask_about_interface)
 {
     unsigned long request;
@@ -1587,13 +2261,57 @@ ENTRY(ask_about_interface)
     if (!read_request(env, a[1], &request)) return badarg(env);
     OPEN(s);
     bool address = request == SIOCGIFADDR || request == SIOCGIFBRDADDR || request == SIOCGIFDSTADDR || request == SIOCGIFNETMASK;
-    if (!address && request != SIOCGIFFLAGS && request != SIOCGIFMTU) return unlock(s, posix(env, ENOTSUP));
+#ifdef __linux__
+    if (request == SIOCGIFNAME) {
+        memset(&r, 0, sizeof r);
+        if (!enif_get_int(env, a[2], &r.ifr_ifindex)) return unlock(s, badarg(env));
+        if (ioctl(s->fd, request, &r) < 0) return unlock(s, posix(env, errno));
+        return unlock(s, ok(env, enif_make_string_len(env, r.ifr_name, strnlen(r.ifr_name, IFNAMSIZ), ERL_NIF_LATIN1)));
+    }
+    bool device = request == SIOCGIFHWADDR || request == SIOCGIFINDEX || request == SIOCGIFMAP || request == SIOCGIFTXQLEN;
+    /* Validate the entire character list, including any suffix cut off by ifr_name. */
+    unsigned length;
+    if (device && !enif_get_string_length(env, a[2], &length, ERL_NIF_LATIN1)) return unlock(s, badarg(env));
+#else
+    bool device = false;
+#endif
+    if (!address && !device && request != SIOCGIFFLAGS && request != SIOCGIFMTU) return unlock(s, posix(env, ENOTSUP));
     if (!read_interface(env, a[2], &r)) return unlock(s, badarg(env));
     if (ioctl(s->fd, request, &r) < 0) return unlock(s, posix(env, errno));
+#ifdef __linux__
+    if (request == SIOCGIFHWADDR) return unlock(s, ok(env, hardware_address(env, &r.ifr_hwaddr)));
+    if (request == SIOCGIFINDEX) return unlock(s, ok(env, enif_make_int(env, r.ifr_ifindex)));
+    if (request == SIOCGIFMAP) return unlock(s, ok(env, device_map(env, &r.ifr_map)));
+    if (request == SIOCGIFTXQLEN) return unlock(s, ok(env, enif_make_int(env, r.ifr_qlen)));
+#endif
     if (address) return unlock(s, ok(env, write_address(env, &r.ifr_addr, sizeof r.ifr_addr)));
     if (request == SIOCGIFMTU) return unlock(s, ok(env, enif_make_int(env, r.ifr_mtu)));
     return unlock(s, ok(env, write_flags(env, interface_flags, interface_flag_count, (unsigned short)r.ifr_flags, true)));
 }
+#ifdef __linux__
+/* prim_socket encodes the keys as individual flag numbers. Validate the
+ * whole map before applying any part of it, including on numeric requests. */
+static bool flag_changes(ErlNifEnv *env, ERL_NIF_TERM map, unsigned short *set, unsigned short *clear)
+{
+    size_t size, found = 0;
+    if (!enif_get_map_size(env, map, &size)) return false;
+    *set = *clear = 0;
+    for (size_t i = 0; i < interface_flag_count; i++) {
+        int64_t flag = interface_flags[i].number;
+        ERL_NIF_TERM t;
+        bool on;
+        if (!flag || !enif_get_map_value(env, map, enif_make_int64(env, flag), &t)) continue;
+        if (!read_truth(env, t, &on)) return false;
+        found++;
+        /* lower_up, dormant and echo have no bit in ifr_flags. OTP
+         * submits the unchanged low word for these, even on a clear. */
+        if (flag > USHRT_MAX) continue;
+        if (on) *set |= (unsigned short)flag;
+        else *clear |= (unsigned short)flag;
+    }
+    return found == size;
+}
+#endif
 ENTRY(change_interface)
 {
     unsigned long request;
@@ -1601,11 +2319,29 @@ ENTRY(change_interface)
     struct Address to;
     if (!read_request(env, a[1], &request)) return badarg(env);
     OPEN(s);
-    if (request != SIOCSIFADDR && request != SIOCSIFBRDADDR && request != SIOCSIFDSTADDR && request != SIOCSIFFLAGS && request != SIOCSIFMTU) return unlock(s, posix(env, ENOTSUP));
+#ifdef __linux__
+    bool queue = request == SIOCSIFTXQLEN;
+    unsigned length;
+    if ((queue || request == SIOCSIFFLAGS) && !enif_get_string_length(env, a[2], &length, ERL_NIF_LATIN1)) return unlock(s, badarg(env));
+#else
+    bool queue = false;
+#endif
+    if (!queue && request != SIOCSIFADDR && request != SIOCSIFBRDADDR && request != SIOCSIFDSTADDR && request != SIOCSIFFLAGS && request != SIOCSIFMTU)
+        return unlock(s, posix(env, ENOTSUP));
     if (!read_interface(env, a[2], &r)) return unlock(s, badarg(env));
     if (request == SIOCSIFMTU) {
         if (!enif_get_int(env, a[3], &r.ifr_mtu)) return unlock(s, invalid(env, "mtu"));
+#ifdef __linux__
+    } else if (queue) {
+        if (!enif_get_int(env, a[3], &r.ifr_qlen)) return unlock(s, invalid(env, "txqlen"));
+#endif
     } else if (request == SIOCSIFFLAGS) {
+#ifdef __linux__
+        unsigned short set, clear;
+        if (!flag_changes(env, a[3], &set, &clear)) return unlock(s, badarg(env));
+        if (ioctl(s->fd, SIOCGIFFLAGS, &r) < 0) return unlock(s, posix(env, errno));
+        r.ifr_flags = (short)(((unsigned short)r.ifr_flags & ~clear) | set);
+#else
         if (ioctl(s->fd, SIOCGIFFLAGS, &r) < 0) return unlock(s, posix(env, errno));
         for (size_t i = 0; i < interface_flag_count; i++) {
             ERL_NIF_TERM t;
@@ -1614,6 +2350,7 @@ ENTRY(change_interface)
             if (!flag || !enif_is_map(env, a[3]) || !enif_get_map_value(env, a[3], enif_make_int64(env, flag), &t) || !read_truth(env, t, &on)) continue;
             r.ifr_flags = (short)(on ? r.ifr_flags | flag : r.ifr_flags & ~flag);
         }
+#endif
     } else {
         if (!enif_is_map(env, a[3]) || !read_address(env, a[3], &to)) return unlock(s, invalid(env, "sockaddr"));
         memcpy(&r.ifr_addr, &to.at.any, sizeof r.ifr_addr);
@@ -1670,6 +2407,9 @@ ENTRY(about_all)
     for (int i = 0; i < KINDS; i++) counts[i] = enif_make_int64(env, there[i]);
     counts[KINDS] = enif_make_int(env, 64);
     ERL_NIF_TERM backend[] = {name(env, "unix_essio"), name(env, "undefined")};
+#ifdef HAVE_LINUX_SCTP
+    if (have_sctp && interface_minor() >= 18) backend[1] = sctp_backend(env);
+#endif
     ERL_NIF_TERM values[] = {
         MAP(env, names, counts), truth(env, debugs), no, truth(env, registers), truth(env, tells_overflow), truth(env, true), enif_make_int(env, MOST_PIECES),
         make_map(env, ((const char *const[]){"name", "sctp"}), backend, interface_minor() < 18 ? 1 : 2),
@@ -1707,25 +2447,41 @@ static ERL_NIF_TERM write_options(ErlNifEnv *env)
     static const struct { const char *name; int level; } levels[] = {
         {"socket", SOL_SOCKET}, {"ip", IPPROTO_IP}, {"ipv6", IPPROTO_IPV6}, {"tcp", IPPROTO_TCP}, {"udp", IPPROTO_UDP},
     };
-    ERL_NIF_TERM all[COUNT(levels)];
+    ERL_NIF_TERM all[COUNT(levels) + 1];
     for (size_t l = 0; l < COUNT(levels); l++) {
         ERL_NIF_TERM list = enif_make_list_from_array(env, NULL, 0);
         for (size_t i = COUNT(options); i-- > 0;) {
             const struct Option *o = &options[i];
-            if (o->level != levels[l].level || (interface_minor() < 18 && !strcmp(o->name, "timestampns"))) continue;
+            if (o->level != levels[l].level || !available_in_release(o)) continue;
             list = enif_make_list_cell(env, o->number < 0 ? name(env, o->name) : pair(env, name(env, o->name), enif_make_int(env, o->number)), list);
         }
         ERL_NIF_TERM three[] = {name(env, levels[l].name), enif_make_int(env, levels[l].level), list};
         all[l] = enif_make_tuple_from_array(env, three, 3);
     }
-    return enif_make_list_from_array(env, all, COUNT(all));
+    size_t n = COUNT(levels);
+#ifdef HAVE_LINUX_SCTP
+    if (have_sctp) all[n++] = write_sctp_options(env);
+#endif
+    return enif_make_list_from_array(env, all, n);
 }
 /* First those that are always there, and then what the system lists. */
 static ERL_NIF_TERM write_protocols(ErlNifEnv *env)
 {
-    static const struct Flag sure[] = {{"ip", IPPROTO_IP}, {"tcp", IPPROTO_TCP}, {"udp", IPPROTO_UDP}, {"igmp", IPPROTO_IGMP}, {"ipv6", IPPROTO_IPV6}};
+    static const struct Flag sure[] = {
+        {"ip", IPPROTO_IP}, {"tcp", IPPROTO_TCP}, {"udp", IPPROTO_UDP}, {"igmp", IPPROTO_IGMP}, {"ipv6", IPPROTO_IPV6},
+#ifdef HAVE_LINUX_SCTP
+        {"sctp", IPPROTO_SCTP},
+#endif
+#if defined(__linux__) && defined(IPPROTO_MPTCP)
+        /* Linux exposes MPTCP as a socket protocol even when getprotoent omits it. */
+        {"mptcp", IPPROTO_MPTCP},
+#endif
+    };
     ERL_NIF_TERM none = enif_make_list_from_array(env, NULL, 0), back = none;
     for (size_t i = 0; i < COUNT(sure); i++) {
+#ifdef HAVE_LINUX_SCTP
+        if (!have_sctp && sure[i].number == IPPROTO_SCTP) continue;
+#endif
         ERL_NIF_TERM own = name(env, sure[i].name);
         back = enif_make_list_cell(env, pair(env, enif_make_list_from_array(env, &own, 1), enif_make_int64(env, sure[i].number)), back);
     }
@@ -1741,7 +2497,7 @@ static ERL_NIF_TERM write_protocols(ErlNifEnv *env)
 ENTRY(supports)
 {
     if (count == 0) {
-        static const struct { const char *name; bool is; } all[] = {{"sctp", false}, {"ipv6", true}, {"local", true}, {"netns", false}, {"sendfile", true}};
+        const struct { const char *name; bool is; } all[] = {{"sctp", have_sctp}, {"ipv6", true}, {"local", true}, {"netns", have_netns}, {"sendfile", true}};
         ERL_NIF_TERM list[COUNT(all)];
         for (size_t i = 0; i < COUNT(all); i++) list[i] = pair(env, name(env, all[i].name), truth(env, all[i].is));
         return enif_make_list_from_array(env, list, COUNT(all));
@@ -1806,6 +2562,11 @@ static int load(ErlNifEnv *env, void **data, ERL_NIF_TERM info)
 {
     (void)data;
     make_atoms(env, atoms);
+#ifdef HAVE_LINUX_SCTP
+    have_sctp = sctp_build != 0 && load_sctp();
+    for (size_t i = 0; i < message_flag_count; i++)
+        if (!strcmp(message_flags[i].name, "notification")) message_flags[i].number = have_sctp ? MSG_NOTIFICATION : 0;
+#endif
     ERL_NIF_TERM t;
     ErlNifResourceTypeInit does = {.dtor = drop_socket, .stop = stopped, .down = went_down, .members = 3};
     if (!enif_is_map(env, info) || !enif_get_map_value(env, info, name(env, "registry"), &t) || !enif_get_local_pid(env, t, &registry)) return 1;
@@ -1827,8 +2588,8 @@ static ErlNifFunc functions[] = {
     {"nif_setopt", 5, set_option, 0}, {"nif_getopt", 3, get_option, 0}, {"nif_sockname", 1, name_of_socket, 0}, {"nif_peername", 1, name_of_peer, 0},
     {"nif_ioctl", 2, ask_plain, 0}, {"nif_ioctl", 3, ask_about_interface, 0}, {"nif_ioctl", 4, change_interface, 0}, {"nif_cancel", 3, cancel, 0},
     /* Only in OTP 29. */
-    {"nif_getopt", 5, get_option, 0}, {"nif_recvmmsg", 6, receive_messages, 0}, {"nif_bind", 3, not_here, 0}, {"nif_sendmmsg", 4, not_here, 0},
-    {"nif_peeloff", 2, not_here, 0}, {"nif_socknames", 2, not_here, 0}, {"nif_peernames", 2, not_here, 0},
+    {"nif_getopt", 5, get_option, 0}, {"nif_recvmmsg", 6, receive_messages, 0}, {"nif_bind", 3, bind_many, 0}, {"nif_sendmmsg", 4, send_messages, 0},
+    {"nif_peeloff", 2, peel, 0}, {"nif_socknames", 2, local_names, 0}, {"nif_peernames", 2, peer_names, 0},
 };
 enum { ONLY_NEW = 7 };
 static ErlNifEntry entry = {

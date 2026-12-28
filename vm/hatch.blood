@@ -64,7 +64,7 @@ priv fn hatch_out(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>)
         if well { make_reachable(mut vm, h.module, h.unit, h.targets) } else { vm.give_up(h.module) }
         for w in h.waiting {
             let m: Message = if w.number == 0 { .Wake } else { vm.loaded(w.number, if well { .Ok(h.module) } else { .Err(.OnLoad) }) }
-            signal(mut vm.core.blobs, mut cx, w.process, move m)
+            signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, w.process, move m)
         }
     }
 }

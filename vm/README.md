@@ -18,10 +18,12 @@ of `erlang` are Erlang code, too, such as `spawn/1` with a fun. For those the di
 
 `erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. [`scripts/otp.sh`](../scripts/otp.sh)
 makes an installation of OTP out of links to an existing one, with this VM under that name. Everything above it is OTP's own, and so is what
-starts `erl`, such as `elixir` and `mix`:
+starts `erl`, such as `elixir` and `mix`. Supply the OTP root (the directory containing `bin`, `erts-*` and
+`lib`) directly. Keep it in place for the linked files. Packaging does not run OTP or need its original
+`beam.smp`.
 
 ```sh
-scripts/otp.sh "$(erl -noshell -eval 'io:put_chars(code:root_dir()), halt().')" vm-cli /tmp/otp
+scripts/otp.sh /path/to/otp vm-cli /tmp/otp
 /tmp/otp/bin/erl -noshell -eval 'io:format("~p~n", [application:which_applications()]), halt().'
 PATH=/tmp/otp/bin:$PATH mix new hello
 ```
@@ -253,6 +255,10 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 Known, and not hidden by the tests above:
 
 - **One core.** `erlang:system_info(schedulers)` says 1. Stage 0.5 changes that.
+  On Linux, `cpu_quota` and `decentralized_counter_groups_map` describe the host at startup.
+  The latter uses the available physical cores and the limits from `+S`, `+SP` and `+dcg`. These flags
+  do not start more schedulers here. `+ssrct` skips the topology. Changes after startup and an explicit
+  topology from `+sct` are not supported. [Compare these answers with OTP](../compat/regressions/linux_cpu.py).
 - **Priorities are remembered and have no effect.** All processes take turns in one queue, and all ports in another.
 - **`kernel` runs only if OTP was booted.** A function that is started directly, as in the first example, has no `application`, no `logger`,
   no code server and no files. `~p` cannot print an atom there, because OTP asks `kernel` how.
@@ -261,7 +267,35 @@ Known, and not hidden by the tests above:
   native libraries that ask for such a thread run on the only one there is.
 - **`crypto:strong_rand_bytes/1` is built in as long as OTP was not booted**, because AtomVM's tests call it. After booting it is OTP's own.
 - **A crash dump is short.** It has the reason and the version, and nothing about processes.
-- **Sockets have what macOS offers.** SCTP does not exist, nor do the options, the control messages and the reading of many messages at once
+- **SCTP on Linux is optional.** [Packaging](../scripts/otp.sh) never runs the original emulator.
+  The installed OTP modules alone do not identify its build. To match a known build, append
+  `--with-sctp` or `--without-sctp` after the destination (check `HAVE_SCTP_H` in the matching
+  generated ERTS `config.h` on the tested builds). Either choice replaces the previous decision.
+  On Linux both write `erts-*/bin/sctp_configured` for the socket NIF. Only the enabled choice
+  also writes `sctp_inet` for the driver. Three arguments preserve these markers independently,
+  including an older driver-only marker. Outside Linux neither marker is written.
+
+  Without markers, the driver stays off. Even if stock would register it, the driver list omits
+  `sctp_inet` and `gen_sctp:open/2` returns `{error,eprotonosupport}`. The socket NIF still
+  detects SCTP at runtime. On a working Linux SCTP kernel this can advertise support even for a
+  disabled donor on OTP 28.5, and on 29.1.2 with the library. Without the library an unmarked
+  29.1.2 package reports no support and issues no warning, unlike an enabled build.
+  Use `--without-sctp` to disable both interfaces explicitly.
+
+  For [the regression comparison](../compat/regressions/run.py), list the SCTP-enabled OTP major
+  releases in `SCTP_OTP`, separated by spaces. This passes `--with-sctp` for those releases so
+  `first_port/0` can compare the full driver list.
+  At boot, the driver needs a glibc build with Linux SCTP headers, a working IPv4 sequenced-packet socket
+  and `libsctp.so.1` with the address, peeloff and version 3 connectx APIs. Direct module runs lack the driver.
+  [sctp.erl](../compat/otp/sctp.erl) exercises OTP 28.5 and 29.1.2 on IPv4 and IPv6 loopback. It checks
+  association notifications, send and receive records, streams, active and passive modes, multihoming, peeloff,
+  shutdown, abort and errors. The listener gets `comm_up` on its own port. TCP-style accept is unavailable.
+  Primary-address changes, adaptation-layer settings, peer address parameters and delayed acknowledgment settings
+  are still missing. The tests do not cover congestion, FD adoption, all error notifications or remote networks.
+  With an explicit or inherited enable and a working kernel, OTP 29.1.2 without the library still
+  supports ordinary SCTP sockets and reports a timestamped warning.
+  The address list, multibind, multiconnect and peeloff functions are unavailable in that case.
+- **Sockets have what macOS offers.** This leaves out options, control messages and reading many messages at once
   that only Linux has. What the module `socket` says of itself is the same as in an OTP that was built on the same system.
 - **Where OTP is wrong about sockets, this VM is not.** With `{packet, 1}` or `{packet, 2}` a packet that is too long for its head is an
   error, `einval`, where OTP sends the end of the length and all of the packet. `gen_tcp:unrecv(S, "")` changes nothing, where OTP answers `emsgsize` next
@@ -274,6 +308,12 @@ Known, and not hidden by the tests above:
 - **A native library or a driver can crash this VM**, as it can crash the BEAM. Nothing here protects from that.
 - **What a driver can tell apart**: long data may reach `outputv` in fewer or more pieces, if it had been cut out of longer binaries. The numbers of ports
   are larger, for they share them with processes. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
+- **Linux driver errors depend on the OTP build.** OTP 28 compiled its error names from its build headers.
+  For `EFTYPE` the default matches the stock Linux OTP 28.5 tested here (`unknown`). To target an OTP 28 that
+  reports `eftype`, compile [drivers.c](nif/drivers.c) with `-DBLOOM_OTP28_HAS_EFTYPE` and headers defining
+  `EFTYPE`. OTP 29 uses the running libc's `strerrorname_np` for this name. Where that function is unavailable,
+  Bloom falls back to its build headers. [Compare all 256 driver error codes](../compat/regressions/linux_driver_errno.py)
+  with the target emulator.
 - **Nobody is warned** when a program switches on the functions that are only for tests, `erts_debug:set_internal_state/2`.
 - **How many atoms and tables there can be** is only what programs are told: `+t` and `+e` choose the numbers of `system_info`, and nothing ends at them. Where
   the BEAM stops because its table of atoms is full, this VM goes on. The limits for processes and ports, `+P` and `+Q`, hold as on the BEAM.

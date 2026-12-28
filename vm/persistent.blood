@@ -36,15 +36,15 @@ priv fn persistent_store(mut core: Core, mut p: Process, a: Args, replace: bool)
     let hash = hash_of(p.heap, a.a)
     if persistent_at(core, p.heap, a.a, hash) is .Some(i) {
         let same = if core.persistent.get_view(hash) is .Some(all) { p.heap.equal(all[i].value, a.b, true) } else { false }
-        if same { return .Some(atom(OK)) }
+        if same { return .Some(atom(core.atoms.ids.id(OK))) }
         if !replace { return .None }
         let value = p.heap.literal(a.b)
         let _ = core.persistent.modify(hash) { mut all => all[i].value = value }
-        return .Some(atom(OK))
+        return .Some(atom(core.atoms.ids.id(OK)))
     }
     let new = Persistent { key: p.heap.literal(a.a), value: p.heap.literal(a.b) }
     if core.persistent.contains(hash) { let _ = core.persistent.modify(hash) { mut all => all.push(new) } } else { let _ = core.persistent.insert(hash, [new].to_vec()) }
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn persistent_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { persistent_store(mut core, mut p, a, true) }
 priv fn persistent_put_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { persistent_store(mut core, mut p, a, false) }

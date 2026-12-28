@@ -13,23 +13,66 @@ pub struct Terminal {
 }
 
 priv fn install_terminal(mut vm: Vm) {
-    let m = "prim_tty"
-    vm.host_module(m)
-    vm.native(m, "isatty", 1, tty_is_terminal)
-    vm.native(m, "tty_create", 1, tty_create)
-    vm.native(m, "tty_init", 2, tty_init)
-    vm.native(m, "setlocale", 1, tty_locale)
-    vm.act(m, "tty_select", 2, act_tty_select)
-    vm.native(m, "tty_encoding", 1, tty_encoding)
-    vm.native(m, "tty_is_open", 2, tty_is_open)
-    vm.native(m, "write_nif", 2, tty_write)
-    vm.act(m, "read_nif", 3, act_tty_read)
-    vm.native(m, "tty_window_size", 1, tty_window_size)
-    vm.native(m, "sizeof_wchar", 0, tty_wide_size)
-    vm.act(m, "wcwidth", 1, act_tty_width)
-    // What sort of terminal it is, by the old library and by the new one.
-    vm.native(m, "tgetent_nif", 1, tty_no_description)
-    vm.native(m, "setupterm_nif", 0, tty_no_description)
+    vm.host_module("prim_tty")
+    // Direct callers can use these two exports even without a prim_tty BEAM.
+    // During boot the module supplies its own exports in file order.
+    if !vm.world.booted {
+        vm.native("prim_tty", "isatty", 1, tty_is_terminal)
+        vm.native("prim_tty", "sizeof_wchar", 0, tty_wide_size)
+    }
+}
+
+priv fn terminal_native(mut world: World, export: u32, run: fn(World, mut Core, mut Process, move Args) -> Option<Term>) -> Target {
+    let i = world.natives.len().to_u32()
+    world.natives.push(Native { export, looks: .No, run })
+    .Native(i)
+}
+
+priv fn terminal_act(mut world: World, export: u32, run: fn(World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, move Args) -> Option<Term>) -> Target {
+    let i = world.acts.len().to_u32()
+    world.acts.push(Act { export, looks: .No, run })
+    .Act(i)
+}
+
+/// Bind only the NIFs declared by the loaded prim_tty. The termcap and terminfo
+/// stubs have different names and arities. Neither is a public export.
+priv fn load_terminal(mut vm: Vm, unit: u32) {
+    for i in vm.world.modules[unit.to_u64()].foreign {
+        let f = vm.world.functions[vm.core.foreign[i.to_u64()].function.to_u64()]
+        let pc = f.from.to_u64() + 1
+        if !(vm.world.code[pc] is .Foreign { .. }) { continue }
+        let export = vm.world.exports.len().to_u32()
+        let name = vm.core.atoms.name(f.function)
+        let target: Target = match (name, f.arity) {
+            ("tty_select", 2) => terminal_act(mut vm.world, export, act_tty_select)
+            ("read_nif", 3) => terminal_act(mut vm.world, export, act_tty_read)
+            ("wcwidth", 1) => terminal_act(mut vm.world, export, act_tty_width)
+            ("isatty", 1) => terminal_native(mut vm.world, export, tty_is_terminal)
+            ("tty_create", 1) => terminal_native(mut vm.world, export, tty_create)
+            ("tty_init", 2) => terminal_native(mut vm.world, export, tty_init)
+            ("setlocale", 1) => terminal_native(mut vm.world, export, tty_locale)
+            ("tty_encoding", 1) => terminal_native(mut vm.world, export, tty_encoding)
+            ("tty_is_open", 2) => terminal_native(mut vm.world, export, tty_is_open)
+            ("write_nif", 2) => terminal_native(mut vm.world, export, tty_write)
+            ("tty_window_size", 1) => terminal_native(mut vm.world, export, tty_window_size)
+            ("sizeof_wchar", 0) => terminal_native(mut vm.world, export, tty_wide_size)
+            ("tgetent_nif", 1) => terminal_native(mut vm.world, export, tty_no_description)
+            ("setupterm_nif", 0) => terminal_native(mut vm.world, export, tty_setupterm)
+            _ => continue
+        }
+        // Like a built-in reached from inside the module, without adding
+        // private names to the public export index.
+        vm.world.exports.push(Export { module: f.module, function: f.function, arity: f.arity, target })
+        vm.world.code[pc] = .Builtin { export }
+    }
+}
+
+priv fn terminal_loaded(mut core: Core) {
+    // prim_tty's native load callback creates its option and result atoms
+    // even when input is disabled. The resource type is called tty.
+    for name in ["canon", "echo", "ebadf", "undefined", "error", "true", "stdout", "ok", "input", "false", "stdin", "stderr", "select", "raw", "sig", "tty"] {
+        let _ = core.atoms.intern(name)
+    }
 }
 
 /// 0 to 2 for the name of a standard file.
@@ -53,7 +96,7 @@ priv fn tty_create(world: World, mut core: Core, mut p: Process, move a: Args) -
     if file == 0 { return .None }
     core.unique += 1
     let r = p.heap.resource(core.unique, TERMINAL, [file.to_u8()].to_vec())
-    .Some(p.heap.tuple([atom(OK), r]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), r]))
 }
 /// Sets how lines are read. Nothing changes for one that reads whole lines or nothing.
 priv fn tty_init(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -62,7 +105,7 @@ priv fn tty_init(world: World, mut core: Core, mut p: Process, move a: Args) -> 
     let raw = core.atoms.intern("raw")
     let input = atom(core.atoms.intern("input"))
     let mode = map_get(world, core, p.heap, a.b, input)?
-    .Some(if mode.is(raw) { p.heap.tuple([atom(ERROR), atom(ENOTSUP)]) } else { atom(OK) })
+    .Some(if mode.is(raw) { p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))]) } else { atom(core.atoms.ids.id(OK)) })
 }
 priv fn tty_locale(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = tty_file(p.heap, a.a)?
@@ -80,7 +123,7 @@ priv fn act_tty_width(world: World, mut core: Core, mut p: Process, mut cx: acto
 }
 priv fn tty_encoding(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = tty_file(p.heap, a.a)?
-    .Some(atom(UTF8))
+    .Some(atom(core.atoms.ids.id(UTF8)))
 }
 priv fn tty_is_open(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = tty_file(p.heap, a.a)?
@@ -88,17 +131,27 @@ priv fn tty_is_open(world: World, mut core: Core, mut p: Process, move a: Args) 
 }
 priv fn tty_window_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = tty_file(p.heap, a.a)?
-    .Some(p.heap.tuple([atom(ERROR), atom(ENOTSUP)]))
+    .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))]))
+}
+/// With no TERM, setupterm fails before looking up a description. On
+/// Linux a non-terminal standard output leaves ENOTTY from the tty probe.
+/// Do not infer a system error for a real terminal or a named description.
+priv fn tty_setupterm(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if std.os.linux() && variable(core, b"TERM") is .None && core.terminal.is_terminal[1] is .Some(false) {
+        let why = p.heap.tuple([atom(core.atoms.intern("setupterm")), atom(core.atoms.intern("enotty"))])
+        return .Some(p.heap.tuple([atom(ERROR), why]))
+    }
+    tty_no_description(world, mut core, mut p, move a)
 }
 /// Nobody here knows any terminals yet, so programs take them for plain ones.
-priv fn tty_no_description(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(ENOTSUP)])) }
+priv fn tty_no_description(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])) }
 priv fn tty_wide_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(4)) }
 
 priv fn tty_write(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let file = tty_file(p.heap, a.a)?
     let bytes = vector_bytes(p.heap, a.b)?
     if file == 1 { core.output.push_bytes(bytes) } else { core.log.push_bytes(bytes) }
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 
 /// Sends `{select, Terminal, Reference, ready_input}` once there is something to read.
@@ -106,7 +159,7 @@ priv fn act_tty_select(world: World, mut core: Core, mut p: Process, mut cx: act
     let _ = tty_file(p.heap, a.a)?
     if !p.heap.is_kind(a.b, KIND_REFERENCE) { return .None }
     tell_when_ready(mut core, mut p, cx, a)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn tell_when_ready(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args) {
     core.unique += 1
@@ -118,7 +171,7 @@ priv fn tell_when_ready(mut core: Core, mut p: Process, cx: actor.Context<Proces
 priv fn act_tty_read(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if host_answer(mut p) is .Some(t) {
         if t.is_atom() { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("closed"))])) }
-        if p.heap.is_tuple(t) && p.heap.field(t, 0).is(OK) {
+        if p.heap.is_tuple(t) && p.heap.field(t, 0).is(core.atoms.ids.id(OK)) {
             p.keep(0, t)
             tell_when_ready(mut core, mut p, cx, a)
             return p.forget(0)

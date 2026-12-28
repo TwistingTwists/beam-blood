@@ -2,7 +2,7 @@ namespace vm
 
 /// A random term of about `size` parts. Parts are picked from those made before, so subterms are shared.
 priv fn random_term(mut vm: Vm, mut h: Heap, mut seed: u64, size: u64) -> Term {
-    let made: Vec<Term> = [NIL, atom(OK), small(-1)]
+    let made: Vec<Term> = [NIL, atom(vm.core.atoms.ids.id(OK)), small(-1)]
     for _ in 0..size {
         let r = next(mut seed)
         let a = made[next(mut seed) % made.len()]
@@ -343,4 +343,21 @@ test "MD5 and ChaCha20 give the published values" {
     assert some.len() == 70 && hex(some[0..4]) == "9f07e7be"
     let .Some(more) = r.bytes(4) else { assert false; return }
     assert more != some[0..4].to_vec()
+}
+
+test "atom bindings stay with their own VM" {
+    let older = Vm.new()
+    let newer = Vm.for_release("29", true)
+    assert older.world.release == "28" && newer.world.release == "29"
+    assert older.core.atoms.name(older.core.atoms.ids.id(OK)) == "ok"
+    assert newer.core.atoms.name(newer.core.atoms.ids.id(OK)) == "ok"
+    assert older.core.atoms.name(older.world.ids.id(ERLANG)) == "erlang"
+    assert newer.core.atoms.name(newer.world.ids.id(ERLANG)) == "erlang"
+    if std.os.linux() {
+        assert older.core.atoms.ids.id(OK) != newer.core.atoms.ids.id(OK)
+        assert older.core.atoms.find("badfield") is .None
+        assert newer.core.atoms.find("badfield") is .Some(_)
+        let late = older.core.atoms.intern("badfield")
+        assert late != (newer.core.atoms.find("badfield") ?? late)
+    }
 }

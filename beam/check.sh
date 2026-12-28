@@ -3,7 +3,7 @@
 # and over freshly compiled fixtures, then feeds it damaged files.
 #
 #   beam/check.sh            needs `erl`, `erlc`, `escript`, `elixir` and `elixirc` on PATH
-#   UPDATE=1 beam/check.sh   writes opcodes.blood and opcode_usage.tsv instead of comparing them
+#   UPDATE=1 beam/check.sh   refreshes the tables for this OTP (28 uses fixtures/otp28)
 #
 # Nothing is left behind: all output goes to a temporary directory.
 set -eu
@@ -15,12 +15,31 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 
 otp=$(erl -noshell -eval 'io:put_chars(code:lib_dir()), halt().')
 elixir=$(dirname "$(elixir -e 'IO.write(:code.lib_dir(:elixir))')")
-echo "OTP $(cat "$(dirname "$otp")"/releases/*/OTP_VERSION), Elixir $(cat "$elixir/../VERSION" 2>/dev/null || elixir --short-version)"
+version=$(cat "$(dirname "$otp")"/releases/*/OTP_VERSION)
+echo "OTP $version, Elixir $(cat "$elixir/../VERSION" 2>/dev/null || elixir --short-version)"
 
 # 1. The opcode table is what this OTP says it is.
 escript "$here/gen_opcodes.escript" > "$work/opcodes.blood"
-if [ -n "${UPDATE:-}" ]; then cp "$work/opcodes.blood" "$here/opcodes.blood"; fi
-cmp -s "$work/opcodes.blood" "$here/opcodes.blood" || fail "opcodes.blood is not what gen_opcodes.escript writes"
+# The reader always builds with the newest table. An OTP 28 refresh must never
+# remove the seven newer opcodes, or replace the newer installation's usage counts.
+opcodes=$here/opcodes.blood
+usage=$here/opcode_usage.tsv
+case "$version" in
+  28.*)
+    opcodes=$here/fixtures/otp28/opcodes.blood.expected
+    usage=$here/fixtures/otp28/opcode_usage.tsv
+    # Check every shared entry in the actual reader too, even opcodes no fixture uses.
+    shared() {
+      awk '/^pub const OPCODE_(NAMES|ARITIES):/ { left = 185 }
+           /^    / && left > 0 { print; left-- }' "$1"
+    }
+    shared "$here/opcodes.blood" > "$work/reader"
+    shared "$work/opcodes.blood" > "$work/shared"
+    cmp -s "$work/reader" "$work/shared" || fail "the reader disagrees with OTP 28 on opcode names or arities"
+    ;;
+esac
+if [ -n "${UPDATE:-}" ]; then cp "$work/opcodes.blood" "$opcodes"; fi
+cmp -s "$work/opcodes.blood" "$opcodes" || fail "$opcodes is not what gen_opcodes.escript writes"
 
 # 2. The program and the fixtures do not depend on each other. Each fixture is compiled into a
 # directory of its own, since the variants share a module name.
@@ -57,8 +76,8 @@ set --
 for dir in "$otp"/*/ebin; do set -- "$@" "otp=$dir"; done
 for dir in "$elixir"/*/ebin; do set -- "$@" "elixir=$dir"; done
 escript "$here/compare.escript" "$work/beam-cli" "$work/usage.tsv" "$@" || fail "installed modules differ"
-if [ -n "${UPDATE:-}" ]; then cp "$work/usage.tsv" "$here/opcode_usage.tsv"; fi
-cmp -s "$work/usage.tsv" "$here/opcode_usage.tsv" || fail "opcode_usage.tsv is not what this run measured"
+if [ -n "${UPDATE:-}" ]; then cp "$work/usage.tsv" "$usage"; fi
+cmp -s "$work/usage.tsv" "$usage" || fail "$usage is not what this run measured"
 
 # 4. Damaged files: every truncation, as it is and with the size in the container put right, random single bytes, and extreme values in every aligned word.
 # A trap ends the program with status 101 and stops this script.

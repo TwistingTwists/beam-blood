@@ -119,7 +119,9 @@ priv fn install_disk(mut vm: Vm) {
     vm.native(m, "internal_native2name", 1, native_path_name)
     vm.native(m, "internal_normalize_utf8", 1, native_path_normalize)
     vm.native(m, "is_translatable", 1, native_path_is_text)
+}
 
+priv fn install_buffer(mut vm: Vm) {
     let b = "prim_buffer"
     vm.host_module(b)
     vm.native(b, "new", 0, buffer_new)
@@ -146,7 +148,7 @@ priv fn on_disk(mut core: Core, mut p: Process, cx: actor.Context<Process, Messa
 pub fn Vm.did(mut vm: Vm, from: actor.Pid, number: u64, move done: DiskDone) -> Message {
     let h = Heap.new()
     std.mem.swap(mut h.blobs, mut vm.core.blobs)
-    let good = atom(OK)
+    let good = atom(vm.core.atoms.ids.id(OK))
     let t = match move done {
         .Failed(name) => h.tuple([atom(ERROR), atom(vm.core.atoms.intern(name))])
         .Fine => good
@@ -369,7 +371,7 @@ priv fn native_file_advise(world: World, mut core: Core, mut p: Process, move a:
     if open_file(core, p.heap, a.a, mut closed) is .None { return no_file(mut core, mut p.heap, closed) }
     if !is_number(p.heap, a.b) || !is_number(p.heap, a.c) { return .None }
     let good = as_natural(p.heap, a.b).is_some() && as_natural(p.heap, a.c).is_some() && a.d.is_atom()
-    if good { if core.atoms.name(a.d.as_atom() ?? UNDEFINED) is "normal" | "random" | "sequential" | "will_need" | "dont_need" | "no_reuse" { return .Some(atom(OK)) } }
+    if good { if core.atoms.name(a.d.as_atom() ?? UNDEFINED) is "normal" | "random" | "sequential" | "will_need" | "dont_need" | "no_reuse" { return .Some(atom(core.atoms.ids.id(OK))) } }
     invalid(mut core, mut p.heap)
 }
 priv fn act_file_about(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -468,7 +470,7 @@ priv fn act_path_read(world: World, mut core: Core, mut p: Process, mut cx: acto
     let .Some(path) = path_of(p.heap, a.a) else { return invalid(mut core, mut p.heap) }
     on_disk(mut core, mut p, cx, .ReadWhole { path: move path })
 }
-priv fn native_no_device(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(ENOTSUP)])) }
+priv fn native_no_device(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])) }
 
 /// The bytes of a name with a 0 at the end. A binary is taken as it is.
 priv fn native_path_bytes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -563,21 +565,21 @@ priv fn buffer_write(world: World, mut core: Core, mut p: Process, move a: Args)
     let (i, _) = buffer_at(p.heap, a.a)?
     let bytes = vector_bytes(p.heap, a.b)?
     p.heap.blobs.all[i].bytes.push_bytes(bytes)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn buffer_skip(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let (i, from) = buffer_at(p.heap, a.a)?
     let n = a.b.as_count()?
     if n > p.heap.blobs.all[i].bytes.len() - from { return .None }
     buffer_drop(mut p.heap, i, from, n)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn buffer_find(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let (i, from) = buffer_at(p.heap, a.a)?
     let wanted = a.b.as_count()?
     if wanted > 255 { return .None }
     let found = std.bytes.find_byte_opt(p.heap.blobs.all[i].bytes[from..], wanted.to_u8())
-    .Some(if found is .Some(at) { p.heap.tuple([atom(OK), count(at)]) } else { atom(core.atoms.intern("not_found")) })
+    .Some(if found is .Some(at) { p.heap.tuple([atom(core.atoms.ids.id(OK)), count(at)]) } else { atom(core.atoms.intern("not_found")) })
 }
 priv fn buffer_lock(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let (i, _) = buffer_at(p.heap, a.a)?
@@ -589,5 +591,5 @@ priv fn buffer_unlock(world: World, mut core: Core, mut p: Process, move a: Args
     let (i, _) = buffer_at(p.heap, a.a)?
     if p.heap.blobs.all[i].bytes[0] == 0 { return core.fail(atom(core.atoms.intern("lock_order_violation"))) }
     p.heap.blobs.all[i].bytes[0] = 0
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }

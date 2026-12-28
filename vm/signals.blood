@@ -256,13 +256,13 @@ priv fn alias_drop(mut aliases: Vec<Alias>, reference: u64) -> bool {
 }
 
 /// Ends a monitor. False if there was none.
-priv fn demonitor(mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
+priv fn demonitor(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
     let .Ok(i) = watch_at(p.watching, reference) else { return false }
     let target = p.watching[i].target
     let _ = try p.watching.remove(i)
     p.forget(reference)
     if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
-    if target & ~PORT != 0 { signal(mut p.heap.blobs, mut cx, target, .Demonitor { reference }) }
+    if target & ~PORT != 0 { signal(ids, mut p.heap.blobs, mut cx, target, .Demonitor { reference }) }
     true
 }
 
@@ -303,26 +303,26 @@ priv fn Core.scratch_out(mut core: Core, root: Term) -> Fragment {
 
 /// Puts `m` into the mailbox of `to`. This is the only way out of a process: with several cores it is here that a
 /// signal takes the way to another.
-priv fn signal(mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, to: u64, move m: Message) {
+priv fn signal(ids: AtomLayout, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, to: u64, move m: Message) {
     match move cx.send(pid_of(to), move m) {
         .Ok(_) => {}
-        .Err(e) => undelivered(mut blobs, mut cx, to, actor.SendError.into_message(move e))
+        .Err(e) => undelivered(ids, mut blobs, mut cx, to, actor.SendError.into_message(move e))
     }
 }
 
 /// Answers for a process that is no more. Whoever only told it something need not know.
-priv fn undelivered(mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, dead: u64, move m: Message) {
+priv fn undelivered(ids: AtomLayout, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, dead: u64, move m: Message) {
     match move m {
-        .Tie { from, version } => if version & 1 == 1 { signal(mut blobs, mut cx, from, .Exit { from: dead, link: true, alias: 0, urgent: false, reason: Fragment.of(atom(NOPROC)) }) } else { signal(mut blobs, mut cx, from, .Untied { from: dead, version }) }
-        .Monitor { from, reference } | .Suspend { from, reference } => signal(mut blobs, mut cx, from, .Down { reference, reason: Fragment.of(atom(NOPROC)) })
+        .Tie { from, version } => if version & 1 == 1 { signal(ids, mut blobs, mut cx, from, .Exit { from: dead, link: true, alias: 0, urgent: false, reason: Fragment.of(atom(ids.id(NOPROC))) }) } else { signal(ids, mut blobs, mut cx, from, .Untied { from: dead, version }) }
+        .Monitor { from, reference } | .Suspend { from, reference } => signal(ids, mut blobs, mut cx, from, .Down { reference, reason: Fragment.of(atom(ids.id(NOPROC))) })
         .Ask { from, number, what } => {
             if move what is .Info(items) { blobs.drop(move items) }
-            signal(mut blobs, mut cx, from, .Answer { number, answer: Fragment.of(atom(UNDEFINED)) })
+            signal(ids, mut blobs, mut cx, from, .Answer { number, answer: Fragment.of(atom(UNDEFINED)) })
         }
         .Do { from, reference, work, data } => {
             blobs.drop(move data)
             // `{Reference, Answer}`, without a heap to make it on.
-            if reference != 0 { signal(mut blobs, mut cx, from, .Small { root: TAG_BOXED, n: 5, words: [header(KIND_TUPLE, 2), 3 << 4 | TAG_BOXED, atom(if work & 255 == INFORM { UNDEFINED } else { BADARG }).word, header(KIND_REFERENCE, 1), reference, 0] }) }
+            if reference != 0 { signal(ids, mut blobs, mut cx, from, .Small { root: TAG_BOXED, n: 5, words: [header(KIND_TUPLE, 2), 3 << 4 | TAG_BOXED, atom(if work & 255 == INFORM { UNDEFINED } else { BADARG }).word, header(KIND_REFERENCE, 1), reference, 0] }) }
         }
         m => blobs.drop_message(move m)
     }
@@ -377,7 +377,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
                 .Reply => { let _ = try p.aliases.remove(i) }
                 .ReplyDemonitor => {
                     let _ = try p.aliases.remove(i)
-                    let _ = demonitor(mut p, mut cx, reference)
+                    let _ = demonitor(core.atoms.ids, mut p, mut cx, reference)
                 }
                 _ => {}
             }
@@ -388,13 +388,13 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .Alarm => p.alarm = std.i64.MAX
         .Tie { from, version } => {
             p.links.heard(from, version)
-            if version & 1 == 0 { signal(mut p.heap.blobs, mut cx, from, .Untied { from: p.me, version }) }
+            if version & 1 == 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, from, .Untied { from: p.me, version }) }
         }
         .Untied { from, version } => p.links.confirmed(from, version)
         .Exit { from, link, alias, urgent, reason } => {
             // Neither a link nor an alias need be there any more.
             let how: Option<bool> = if link { if p.links.broken(from) is .Some(l) { .Some(l.urgent) } else { .None } } else if alias == 0 { .Some(false) } else if alias_at(p.aliases, alias) is .Some(i) { .Some(urgent && p.aliases[i].urgent) } else { .None }
-            if how is .Some(first) { exit_heard(mut p, from, link, first, move reason) } else { p.heap.blobs.drop(move reason) }
+            if how is .Some(first) { exit_heard(core.atoms.ids, mut p, from, link, first, move reason) } else { p.heap.blobs.drop(move reason) }
         }
         .Monitor { from, reference } => if watcher_at(p.watched, reference) is .Err(i) { let _ = try p.watched.insert(i, Watcher { reference, from }) }
         .Demonitor { reference } => if watcher_at(p.watched, reference) is .Ok(i) { let _ = try p.watched.remove(i) }
@@ -403,11 +403,11 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .Resume { reference } => if hold_at(p.holds, reference) is .Some(i) { let _ = try p.holds.remove(i) }
         .Suspended { reference } => if hold_at(p.holds, reference) is .Some(i) {
             p.holds[i].known = true
-            held(mut p, reference, atom(SUSPENDED), truth(true))
+            held(mut p, reference, atom(core.atoms.ids.id(SUSPENDED)), truth(true))
         }
         .Ask { from, number, what } => {
             let answer = answer_to(world, mut core, mut p, move what)
-            signal(mut p.heap.blobs, mut cx, from, .Answer { number, answer })
+            signal(core.atoms.ids, mut p.heap.blobs, mut cx, from, .Answer { number, answer })
         }
         .Answer { number, answer } => if p.asking == number {
             let t = p.heap.import(move answer)
@@ -428,9 +428,9 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
 }
 
 /// An exit signal, whose link if it had one is already gone.
-priv fn exit_heard(mut p: Process, from: u64, link: bool, urgent: bool, move reason: Fragment) {
-    if !link && reason.root.is(KILL) {
-        p.doom = .Some(atom(KILLED))
+priv fn exit_heard(ids: AtomLayout, mut p: Process, from: u64, link: bool, urgent: bool, move reason: Fragment) {
+    if !link && reason.root.is(ids.id(KILL)) {
+        p.doom = .Some(atom(ids.id(KILLED)))
     } else if p.traps_exits {
         let why = p.heap.import(move reason)
         let who = p.heap.address(from)
@@ -453,7 +453,7 @@ priv fn down_heard(core: Core, mut p: Process, reference: u64, move reason: Frag
     if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
     let first = p.forget(reference) ?? atom(DOWN)
     let r = p.heap.reference(reference, if w.is_alias { p.me } else { 0 })
-    let what = if w.target & PORT != 0 { PORT_TYPE } else { PROCESS }
+    let what = if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }
     let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node)]) }
     let why = p.heap.import(move reason)
     let m = p.heap.tuple([first, r, atom(what), who, why])
@@ -470,12 +470,12 @@ priv fn held(mut p: Process, reference: u64, message: Term, answer: Term) {
 }
 
 /// Tells those who have suspended this process that it does not run any more.
-priv fn tell_holders(mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+priv fn tell_holders(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     for i in 0..p.holds.len() {
         let h = p.holds[i]
         if h.mine || h.known { continue }
         p.holds[i].known = true
-        signal(mut p.heap.blobs, mut cx, h.other, .Suspended { reference: h.reference })
+        signal(ids, mut p.heap.blobs, mut cx, h.other, .Suspended { reference: h.reference })
     }
 }
 
@@ -487,7 +487,7 @@ priv fn ask(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Messa
     if p.asking == 0 {
         core.unique += 1
         p.asking = core.unique
-        signal(mut p.heap.blobs, mut cx, to, .Ask { from: p.me, number: p.asking, what: move what })
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Ask { from: p.me, number: p.asking, what: move what })
     } else if p.forget(0) is .Some(answer) {
         p.asking = 0
         return .Some(answer)
@@ -504,13 +504,13 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     for l in p.links.all {
         if l.version & 1 == 0 { continue }
         let why = p.heap.blobs.another(reason)
-        signal(mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }
     for w in p.watched {
         let why = p.heap.blobs.another(reason)
-        signal(mut p.heap.blobs, mut cx, w.from, .Down { reference: w.reference, reason: move why })
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.from, .Down { reference: w.reference, reason: move why })
     }
-    for w in p.watching { if w.target & ~PORT != 0 { signal(mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
+    for w in p.watching { if w.target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
 }
 /// The same for a port, which can last longer than others know of it.
 priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {
@@ -535,11 +535,11 @@ priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
     }
     farewell(mut core, mut p, mut cx, reason)
     if p.me & PORT != 0 { port_ends(mut core, mut p, mut cx) }
-    for h in p.holds { signal(mut p.heap.blobs, mut cx, h.other, if h.mine { .Resume { reference: h.reference } } else { .Down { reference: h.reference, reason: Fragment.of(atom(NOPROC)) } }) }
+    for h in p.holds { signal(core.atoms.ids, mut p.heap.blobs, mut cx, h.other, if h.mine { .Resume { reference: h.reference } } else { .Down { reference: h.reference, reason: Fragment.of(atom(core.atoms.ids.id(NOPROC))) } }) }
     while cx.receive() is .Some(event) {
         if move event is .Message(m) {
             if m is .Inherit { table, .. } { drop_table(mut core, mut p.heap.blobs, table) }
-            undelivered(mut p.heap.blobs, mut cx, p.me, move m)
+            undelivered(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, move m)
         }
     }
     if core.net_kernel == p.me {

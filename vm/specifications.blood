@@ -217,8 +217,8 @@ priv fn read_all(world: World, core: Core, h: Heap, mut r: Reader, t: Term, from
 /// A term that says what to compute.
 priv fn read_expression(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> u32 {
     if t.is_atom() {
-        if t.is(WHOLE_ROW) { return r.step(.Whole) }
-        if t.is(ALL_VARIABLES) { return r.step(.All) }
+        if t.is(core.atoms.ids.id(WHOLE_ROW)) { return r.step(.Whole) }
+        if t.is(core.atoms.ids.id(ALL_VARIABLES)) { return r.step(.All) }
         let .Some(n) = variable_number(core.atoms, t) else { return r.step(.Constant(t)) }
         for i in 0..r.names.len() { if r.names[i] == n { return r.step(.Variable(i.to_u32())) } }
         return r.bad("Variable $$${n} is unbound.")
@@ -262,11 +262,11 @@ priv fn plain_list(atoms: Atoms, h: Heap, t: Term) -> bool {
     let t = t
     while t.is_cons() {
         let x = h.head(t)
-        if is_pointer(x.word) || x.is_atom() && (x.is(WHOLE_ROW) || x.is(ALL_VARIABLES) || variable_number(atoms, x) is .Some(_)) { return false }
+        if is_pointer(x.word) || x.is_atom() && (x.is(atoms.ids.id(WHOLE_ROW)) || x.is(atoms.ids.id(ALL_VARIABLES)) || variable_number(atoms, x) is .Some(_)) { return false }
         t = h.tail(t)
     }
     // What the list ends with may be a variable, too.
-    !is_pointer(t.word) && !(t.is_atom() && (t.is(WHOLE_ROW) || t.is(ALL_VARIABLES) || variable_number(atoms, t) is .Some(_)))
+    !is_pointer(t.word) && !(t.is_atom() && (t.is(atoms.ids.id(WHOLE_ROW)) || t.is(atoms.ids.id(ALL_VARIABLES)) || variable_number(atoms, t) is .Some(_)))
 }
 
 /// `{Function, Argument, …}`.
@@ -334,7 +334,7 @@ priv fn read_call(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> 
     }
     let all = read_all(world, core, h, mut r, t, 1)
     let at = r.together(all)
-    let .Native(native) = world.target_of(world.named(ERLANG, h.field(t, 0).as_atom() ?? NONE, n.to_u32())) else { return r.bad("Function ${name}/${n} does_not_exist.") }
+    let .Native(native) = world.target_of(world.named(core.atoms.ids.id(ERLANG), h.field(t, 0).as_atom() ?? NONE, n.to_u32())) else { return r.bad("Function ${name}/${n} does_not_exist.") }
     r.step(.Call { native, at, n: n.to_u32() })
 }
 
@@ -387,7 +387,7 @@ priv fn run_spec(world: World, mut core: Core, mut p: Process, s: Spec, row: Fra
         a.whole = ABSENT
         a.noted.clear()
         a.said = ABSENT
-        if head_fits(mut p.heap, s, c.head, row, mut a) {
+        if head_fits(world, core.limits, mut p.heap, s, c.head, row, mut a) {
             let holds = true
             for g in c.guards {
                 if !(evaluate(world, mut core, mut p, s, c, g, row, mut a, false) is .Some(t) && t.is(TRUE)) {
@@ -415,7 +415,7 @@ priv fn whole_row(mut h: Heap, s: Spec, row: Fragment) -> Term {
     h.list(items, NIL)
 }
 
-priv fn head_fits(mut h: Heap, s: Spec, at: u32, row: Fragment, mut a: Attempt) -> bool {
+priv fn head_fits(world: World, limits: Limits, mut h: Heap, s: Spec, at: u32, row: Fragment, mut a: Attempt) -> bool {
     match s.steps[at.to_u64()] {
         .Any => true
         .Tuple { at, n } => {
@@ -436,21 +436,21 @@ priv fn head_fits(mut h: Heap, s: Spec, at: u32, row: Fragment, mut a: Attempt) 
                     }
                     _ => {}
                 }
-                if !fits_step(h, s, step, part(mut h, row, i), mut a) { return false }
+                if !fits_step(world, limits, h, s, step, part(mut h, row, i), mut a) { return false }
             }
             true
         }
         _ => {
             // The head is still in the form of the row.
-            if s.steps[at.to_u64()] is .Constant(_) { return fits_step(h, s, at, h.import_copy(row), mut a) }
+            if s.steps[at.to_u64()] is .Constant(_) { return fits_step(world, limits, h, s, at, h.import_copy(row), mut a) }
             a.whole = whole_row(mut h, s, row)
-            fits_step(h, s, at, a.whole, mut a)
+            fits_step(world, limits, h, s, at, a.whole, mut a)
         }
     }
 }
 
 /// Whether a term looks as a step of a head demands.
-priv fn fits_step(h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {
+priv fn fits_step(world: World, limits: Limits, h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {
     let at = at
     let t = t
     loop {
@@ -466,13 +466,13 @@ priv fn fits_step(h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {
                 return old.word == t.word || h.equal(old, t, true)
             }
             .Cons { head, tail } => {
-                if !t.is_cons() || !fits_step(h, s, head, h.head(t), mut a) { return false }
+                if !t.is_cons() || !fits_step(world, limits, h, s, head, h.head(t), mut a) { return false }
                 at = tail
                 t = h.tail(t)
             }
             .Tuple { at, n } => {
                 if !h.is_tuple(t) || h.size(t) != n.to_u64() { return false }
-                for i in 0..n.to_u64() { if !fits_step(h, s, s.parts[at.to_u64() + i], h.field(t, i), mut a) { return false } }
+                for i in 0..n.to_u64() { if !fits_step(world, limits, h, s, s.parts[at.to_u64() + i], h.field(t, i), mut a) { return false } }
                 return true
             }
             .Map { at, n } => {
@@ -480,8 +480,8 @@ priv fn fits_step(h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {
                 let i = at.to_u64()
                 while i < at.to_u64() + n.to_u64() {
                     let .Constant(key) = s.steps[s.parts[i].to_u64()] else { return false }
-                    let .Some(value) = find_in_map(h, t, key) else { return false }
-                    if !fits_step(h, s, s.parts[i + 1], value, mut a) { return false }
+                    let .Some(value) = find_in_map(world, limits, h, t, key) else { return false }
+                    if !fits_step(world, limits, h, s, s.parts[i + 1], value, mut a) { return false }
                     i += 2
                 }
                 return true
@@ -491,8 +491,8 @@ priv fn fits_step(h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {
     }
 }
 
-priv fn find_in_map(h: Heap, m: Term, key: Term) -> Option<Term> {
-    if h.is_tree(m) { return tree_get(h, h.field(m, 1), key) }
+priv fn find_in_map(world: World, limits: Limits, h: Heap, m: Term, key: Term) -> Option<Term> {
+    if h.is_tree(m) { return tree_get(world, limits, h, h.field(m, 1), key) }
     for i in 0..h.map_size(m) { if is_key(h, flat_key(h, m, i), key) { return .Some(h.field(m, i + 1)) } }
     .None
 }
@@ -648,7 +648,7 @@ priv fn ets_match_spec_run_r(world: World, mut core: Core, mut p: Process, move 
 }
 
 priv fn native_match_spec_test(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let calls = if a.c.is(TRACE) { true } else if core.atoms.name(a.c.as_atom()?) == "table" { false } else { return .None }
+    let calls = if a.c.is(core.atoms.ids.id(TRACE)) { true } else if core.atoms.name(a.c.as_atom()?) == "table" { false } else { return .None }
     let against = if calls { p.heap.tuple(p.heap.items(a.a)?) } else { a.a }
     let r = read_spec(world, core, mut p.heap, a.b, if calls { .Calls } else { .Table })
     let errors: Vec<Term> = []
@@ -662,7 +662,7 @@ priv fn native_match_spec_test(world: World, mut core: Core, mut p: Process, mov
     if !r.wrong.is_empty() { return .Some(p.heap.tuple([atom(ERROR), errors])) }
     if !p.heap.is_tuple(against) {
         // Only a head that takes anything fits.
-        return .Some(p.heap.tuple([atom(OK), truth(false), NIL, errors]))
+        return .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), truth(false), NIL, errors]))
     }
     let row = p.heap.export(against)
     let t = Attempt.new(r.spec)
@@ -676,5 +676,5 @@ priv fn native_match_spec_test(world: World, mut core: Core, mut p: Process, mov
         if t.noted.contains(.ExceptionTrace) { flags.push(atom(core.atoms.intern("exception_trace"))) }
     }
     let flags = p.heap.list(flags, NIL)
-    .Some(p.heap.tuple([atom(OK), answer, flags, errors]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), answer, flags, errors]))
 }

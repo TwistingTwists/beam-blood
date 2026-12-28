@@ -1,8 +1,18 @@
 /* The native half of OTP's module `prim_net`: names of hosts and services, and the interfaces of this computer. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* NI_IDN and setns */
+#endif
 #include "addresses.h"
+#ifdef __linux__
+#include <fcntl.h>
+#include <net/if_arp.h>
+#include <netpacket/packet.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#endif
 #include <errno.h>
 #include <ifaddrs.h>
-#include <net/if.h>
 #include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +86,12 @@ static ERL_NIF_TERM not_found(ErlNifEnv *env, int code)
 }
 ENTRY(name_of_address)
 {
-    static const struct Flag names[] = {{"namereqd", NI_NAMEREQD}, {"dgram", NI_DGRAM}, {"nofqdn", NI_NOFQDN}, {"numerichost", NI_NUMERICHOST}, {"numericserv", NI_NUMERICSERV}};
+    static const struct Flag names[] = {
+        {"namereqd", NI_NAMEREQD}, {"dgram", NI_DGRAM}, {"nofqdn", NI_NOFQDN}, {"numerichost", NI_NUMERICHOST}, {"numericserv", NI_NUMERICSERV},
+#ifdef NI_IDN
+        {"idn", NI_IDN},
+#endif
+    };
     struct Address at;
     ERL_NIF_TERM list = a[1], first;
     int flags = 0;
@@ -124,11 +139,34 @@ ENTRY(addresses_of_name)
     return ok(env, in_order(env, back));
 }
 
+#ifdef __linux__
+/* getifaddrs gives a sockaddr_ll here, longer than a generic sockaddr. */
+static ERL_NIF_TERM packet_address(ErlNifEnv *env, const struct sockaddr_ll *a)
+{
+    static const char *const kinds[] = {
+        [PACKET_HOST] = "host", [PACKET_BROADCAST] = "broadcast", [PACKET_MULTICAST] = "multicast",
+        [PACKET_OTHERHOST] = "otherhost", [PACKET_OUTGOING] = "outgoing",
+    };
+    unsigned type = a->sll_hatype, kind = a->sll_pkttype;
+    size_t len = a->sll_halen;
+    if (len > sizeof a->sll_addr) len = sizeof a->sll_addr;
+    ERL_NIF_TERM values[] = {
+        name(env, "packet"), enif_make_uint(env, ntohs(a->sll_protocol)), enif_make_int(env, a->sll_ifindex),
+        type == ARPHRD_LOOPBACK ? name(env, "loopback") : type == ARPHRD_ETHER ? name(env, "ether") : enif_make_uint(env, type),
+        kind < sizeof kinds / sizeof *kinds ? name(env, kinds[kind]) : enif_make_uint(env, kind), make_bytes(env, a->sll_addr, len),
+    };
+    return MAP(env, ((const char *const[]){"family", "protocol", "ifindex", "hatype", "pkttype", "addr"}), values);
+}
+#endif
+
 /* An address of an interface. It may be shorter than its kind says, for of a mask the system only gives the bytes that are not 0. */
 static bool interface_address(ErlNifEnv *env, const struct sockaddr *a, ERL_NIF_TERM *to)
 {
     struct sockaddr_storage whole = {0};
     if (!a) return false;
+#ifdef __linux__
+    if (a->sa_family == AF_PACKET) return *to = packet_address(env, (const struct sockaddr_ll *)a), true;
+#endif
     size_t size = a->sa_family == AF_INET ? sizeof(struct sockaddr_in) : a->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr), there = size;
 #ifdef __APPLE__
     /* Without a length there is none, although there is a pointer. */
@@ -139,17 +177,63 @@ static bool interface_address(ErlNifEnv *env, const struct sockaddr *a, ERL_NIF_
     memcpy(&whole, a, there);
     return *to = write_address(env, (struct sockaddr *)&whole, size), true;
 }
+#if defined(__linux__) && defined(SYS_setns) && defined(CLONE_NEWNET)
+struct NamespaceInterfaces {
+    int target, error;
+    struct ifaddrs *all;
+};
+
+/* As in prim_socket, only a disposable worker may enter another network namespace. */
+static void *interfaces_in_namespace(void *arg)
+{
+    struct NamespaceInterfaces *job = arg;
+    if (setns(job->target, CLONE_NEWNET) || getifaddrs(&job->all)) job->error = errno;
+    return NULL;
+}
+
+static int namespace_interfaces(const char *path, struct ifaddrs **all)
+{
+    int target = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (target < 0) return errno;
+    struct NamespaceInterfaces job = {.target = target};
+    pthread_t worker;
+    int code = pthread_create(&worker, NULL, interfaces_in_namespace, &job);
+    if (!code) {
+        pthread_join(worker, NULL);
+        code = job.error;
+        *all = job.all;
+    }
+    close(target);
+    return code;
+}
+#endif
+
 ENTRY(interfaces)
 {
     struct ifaddrs *all;
     (void)count;
     if (!enif_is_map(env, a[0])) return badarg(env);
+#if defined(__linux__) && defined(SYS_setns) && defined(CLONE_NEWNET)
+    ERL_NIF_TERM value;
+    if (enif_get_map_value(env, a[0], name(env, "netns"), &value)) {
+        char *path;
+        if (!read_string(env, value, NULL, &path)) return badarg(env);
+        int code = namespace_interfaces(path, &all);
+        free(path);
+        if (code) return problem(env, code);
+    } else
+#endif
     if (getifaddrs(&all)) return problem(env, errno);
     ERL_NIF_TERM back = enif_make_list_from_array(env, NULL, 0);
     for (struct ifaddrs *i = all; i; i = i->ifa_next) {
         /* `simplex` has no name in these. */
         const char *keys[5] = {"name", "flags"};
-        ERL_NIF_TERM values[5] = {string(env, i->ifa_name), write_flags(env, interface_flags, interface_flag_count, i->ifa_flags & ~(int64_t)IFF_SIMPLEX, false)};
+        unsigned flags = i->ifa_flags & ~IFF_SIMPLEX;
+#ifdef __linux__
+        /* Like gifflags, OTP's getifaddrs only lists the low 16 bits. */
+        flags = (unsigned short)flags;
+#endif
+        ERL_NIF_TERM values[5] = {string(env, i->ifa_name), write_flags(env, interface_flags, interface_flag_count, flags, false)};
         size_t n = 2;
         if (interface_address(env, i->ifa_addr, &values[n])) keys[n++] = "addr";
         if (interface_address(env, i->ifa_netmask, &values[n])) keys[n++] = "netmask";

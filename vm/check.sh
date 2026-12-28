@@ -12,6 +12,16 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/vm-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 export ERL_CRASH_DUMP=/dev/null
+# Supply the stock build decision to every boot path without changing either installation.
+if [ "$(uname -s)" = Linux ]; then
+  python3 "$root/compat/otp/oracle.py" "$work/primary"
+  if [ -n "${OTHER_OTP:-}" ]; then
+    PATH=$OTHER_OTP:$PATH python3 "$root/compat/otp/oracle.py" "$work/other"
+    if [ -d "$work/other" ]; then OTHER_OTP=$work/other/bin; fi
+  fi
+  if [ -d "$work/primary" ]; then PATH=$work/primary/bin:$PATH; fi
+  unset SCTP_OTP
+fi
 (cd "$root" && scripts/blood --db "$work/db" build vm.cli.main -o "$work/vm" > "$work/build.log" 2>&1) || { cat "$work/build.log" >&2; exit 1; }
 export VM="$work/vm"
 
@@ -29,13 +39,19 @@ finish() {
 }
 damaged="test_bs.erl test_map.erl test_binary_match.erl test_funs0.erl floatmath.erl"
 
+# Stock can print startup warnings before answering these setup queries.
+otp_info() {
+  answer=$(erl -noshell -eval "io:put_chars($1), halt().") || return 1
+  printf '%s\n' "$answer" | tail -n 1
+}
+
 status=0
 usual=$PATH
 export PATH
 for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
-  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
-  library=$(erl -noshell -eval 'io:put_chars(code:lib_dir()), halt().')
+  release=$(otp_info 'erlang:system_info(otp_release)')
+  library=$(otp_info 'code:lib_dir()')
   run "tests-$release" "$root/compat/atomvm/run.py"
   run "tests-collecting-$release" env HEAP=0 "$root/compat/atomvm/run.py"
   run "load-$release" load "$library"/*/ebin/*.beam
@@ -56,7 +72,7 @@ finish
 # OTP itself: programs that `erl` starts, and AtomVM's library tests on OTP's own libraries.
 for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
-  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  release=$(otp_info 'erlang:system_info(otp_release)')
   run "otp-$release" "$root/compat/otp/boot.py"
   run "native-$release" "$root/compat/otp/compare.py" native drivers programs secrets encodings
   run "native-collecting-$release" env HEAP=0 ROOM=60 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings
@@ -78,7 +94,7 @@ finish
 # Apart from the others, and from each other: here programs wait some milliseconds for each other, and on a busy computer that is too short.
 for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
-  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  release=$(otp_info 'erlang:system_info(otp_release)')
   run "sockets-$release" "$root/compat/otp/compare.py" sockets
   run "secure-$release" "$root/compat/otp/secure.py"
   run "sockets-collecting-$release" env HEAP=0 FEWER=10 "$root/compat/otp/compare.py" sockets
@@ -90,7 +106,7 @@ done
 finish
 for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
-  release=$(erl -noshell -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')
+  release=$(otp_info 'erlang:system_info(otp_release)')
   run "processes-$release" "$root/compat/otp/compare.py" cases random binaries
   run "short-turns-$release" env BUDGET=7 "$root/compat/otp/compare.py" cases random
 done

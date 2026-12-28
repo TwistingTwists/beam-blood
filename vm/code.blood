@@ -522,8 +522,8 @@ priv struct Loaded {
     /// Its share of [[World.lambdas]], and of the literals.
     lambdas: u32, lambdas_end: u32,
     literals: Shelf,
-    /// The chunks `module_info` reads, as terms.
-    attributes: Term, compile: Term,
+    /// Keep metadata encoded until requested. Decoding it interns atoms.
+    attributes: Vec<u8>, compile: Vec<u8>,
     md5: Vec<u8>,
     /// Where it came from.
     path: str,
@@ -604,10 +604,13 @@ pub struct World {
     priv acts: Vec<Act>,
     /// Modules of OTP whose machine code is a part of this engine.
     priv hosted: Vec<u32>,
+    /// Registrations that need the names from a module's atom table first.
+    priv installers: Vec<(str, fn(mut Vm))>,
     /// Modules the host does not have.
     priv missing: Map<u32, bool>,
     /// The OTP release whose modules run here and the version of its runtime system, for programs that ask.
     pub release: str,
+    priv ids: AtomLayout,
     pub version: str,
     /// Which virtual machine programs are told that this is. AtomVM's tests tell by it whose libraries they are to expect:
     /// OTP's on "BEAM" and AtomVM's on "ATOM".
@@ -817,21 +820,38 @@ priv const HOST: u64 = 0x1_0000_0000
 priv const X_REGISTERS: u64 = 1024
 priv const FLOAT_REGISTERS: u64 = 1024
 
-pub fn Vm.new() -> Vm {
+pub fn Vm.new() -> Vm { Vm.with_drivers(false) }
+
+/// Select the driver's atom table before the first module or built-in is installed.
+pub fn Vm.with_drivers(sctp: bool) -> Vm { Vm.for_release("28", sctp) }
+
+/// Choose both the static prefix and its bindings before installing built-ins.
+pub fn Vm.for_release(release: str, sctp: bool) -> Vm { Vm.configured(release, sctp, false) }
+
+/// Let OTP modules introduce their own names before installing their built-ins.
+pub fn Vm.for_boot(release: str, sctp: bool) -> Vm {
+    let vm = Vm.configured(release, sctp, true)
+    vm.host_module("erl_tracer")
+    vm
+}
+
+priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
+    let ids = atom_layout(release)
     let world = World {
+        ids,
         code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched, .Returned], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
-        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], flocks: [], flock_index: Map.new(), modules: [], free_units: [], rooms: [], free_rooms: 0, module_index: Map.new(), old: Map.new(), preloaded: [], booted: false,
-        natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096, ahead: 0xffff_ffff,
+        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], flocks: [], flock_index: Map.new(), modules: [], free_units: [], rooms: [], free_rooms: 0, module_index: Map.new(), old: Map.new(), preloaded: [], booted,
+        natives: [], acts: [], hosted: [], installers: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: release.clone(), version: "16.4", first_heap: 4096, ahead: 0xffff_ffff,
     }
     let core = Core {
-        atoms: Atoms.new(), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
+        atoms: Atoms.with_drivers(sctp, ids), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
         spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), net_kernel: 0, node_watchers: [],
-        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
+        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
     }
     let vm = Vm { world: move world, core: move core }
     install(mut vm)
-    let apply = vm.export(ERLANG, APPLY, 3)
+    let apply = vm.export(ids.id(ERLANG), APPLY, 3)
     let apply = vm.unseen(apply)
     vm.world.code[BEGIN.to_u64()] = .CallExternalOnly { export: apply }
     vm
@@ -867,7 +887,7 @@ fn World.named(world: World, module: u32, function: u32, arity: u32) -> Export {
 /// The export for a call by names. `apply/3` itself is a part of such a call for the BEAM, so no trace shows it.
 fn World.applied(world: World, module: u32, function: u32, arity: u32) -> Export {
     let e = world.named(module, function, arity)
-    if arity == 3 && function == APPLY && module == ERLANG { Export { target: world.target_of(e), ..e } } else { e }
+    if arity == 3 && function == APPLY && module == world.ids.id(ERLANG) { Export { target: world.target_of(e), ..e } } else { e }
 }
 
 /// Where an export leads, whether somebody traces it or not.
@@ -897,6 +917,25 @@ fn Vm.host_module(mut vm: Vm, module: str) { vm.world.hosted.push(vm.core.atoms.
 
 /// Tells the engine that this module does not exist.
 pub fn Vm.give_up(mut vm: Vm, module: u32) { let _ = vm.world.missing.insert(module, true) }
+
+/// A direct call can need these exports before any module has been loaded.
+/// During OTP boot, let the module itself introduce the names in file order.
+fn Vm.install_with(mut vm: Vm, module: str, add: fn(mut Vm)) {
+    if vm.world.booted { vm.world.installers.push((module.clone(), add)) } else { add(mut vm) }
+}
+
+/// Install once. Later versions reuse the same built-in targets.
+fn Vm.install_pending(mut vm: Vm, module: str) {
+    for i in 0..vm.world.installers.len() {
+        if vm.world.installers[i].0 != module { continue }
+        let add = vm.world.installers[i].1
+        let last = vm.world.installers.len() - 1
+        vm.world.installers.swap(i, last)
+        vm.world.installers.truncate(last)
+        add(mut vm)
+        return
+    }
+}
 
 /// Adds built-in functions. A module loaded later does not replace them.
 fn Vm.native(mut vm: Vm, module: str, function: str, arity: u32, run: fn(World, mut Core, mut Process, move Args) -> Option<Term>) {

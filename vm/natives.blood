@@ -23,9 +23,10 @@ priv fn install(mut vm: Vm) {
     install_persistent(mut vm)
     install_versions(mut vm)
     install_tracing(mut vm)
-    install_disk(mut vm)
-    install_codecs(mut vm)
-    install_terminal(mut vm)
+    vm.install_with("prim_file", install_disk)
+    vm.install_with("prim_buffer", install_buffer)
+    vm.install_with("zlib", install_codecs)
+    vm.install_with("prim_tty", install_terminal)
     install_expressions(mut vm)
     install_counters(mut vm)
     install_internal(mut vm)
@@ -421,10 +422,10 @@ priv fn native_keysearch(world: World, mut core: Core, mut p: Process, move a: A
 /// A map, or the failure that says what is there instead.
 priv fn need_map(mut core: Core, mut p: Process, m: Term) -> Option<()> {
     if p.heap.is_map(m) { return .Some(()) }
-    let _ = core.fail(p.heap.tuple([atom(BADMAP), m]))
+    let _ = core.fail(p.heap.tuple([atom(core.atoms.ids.id(BADMAP)), m]))
     .None
 }
-priv fn no_key(mut core: Core, mut p: Process, key: Term) -> Option<Term> { core.fail(p.heap.tuple([atom(BADKEY), key])) }
+priv fn no_key(mut core: Core, mut p: Process, key: Term) -> Option<Term> { core.fail(p.heap.tuple([atom(core.atoms.ids.id(BADKEY)), key])) }
 
 priv fn native_is_map_key(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     need_map(mut core, mut p, a.b)?
@@ -441,7 +442,7 @@ priv fn native_map_get(world: World, mut core: Core, mut p: Process, move a: Arg
 priv fn native_maps_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_map_get(world, mut core, mut p, a) }
 priv fn native_maps_find(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     need_map(mut core, mut p, a.b)?
-    .Some(if map_get(world, core, p.heap, a.b, a.a) is .Some(v) { p.heap.tuple([atom(OK), v]) } else { atom(ERROR) })
+    .Some(if map_get(world, core, p.heap, a.b, a.a) is .Some(v) { p.heap.tuple([atom(core.atoms.ids.id(OK)), v]) } else { atom(ERROR) })
 }
 priv fn native_maps_is_key(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_is_map_key(world, mut core, mut p, a) }
 priv fn native_maps_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -467,12 +468,14 @@ priv fn native_maps_keys(world: World, mut core: Core, mut p: Process, move a: A
     need_map(mut core, mut p, a.a)?
     let items: Vec<Term> = []
     for e in p.heap.entries(a.a) { items.push(e.key) }
+    if world.release == "28" && p.heap.is_tree(a.a) { items.reverse() }
     .Some(p.heap.list(items, NIL))
 }
 priv fn native_maps_values(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     need_map(mut core, mut p, a.a)?
     let items: Vec<Term> = []
     for e in p.heap.entries(a.a) { items.push(e.value) }
+    if world.release == "28" && p.heap.is_tree(a.a) { items.reverse() }
     .Some(p.heap.list(items, NIL))
 }
 priv fn native_maps_merge(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -496,18 +499,19 @@ priv fn native_maps_from_keys(world: World, mut core: Core, mut p: Process, move
     .Some(map_of(world, core, mut p.heap, move entries, mut unique))
 }
 
-/// What `maps:iterator/1` and its relatives go through: `{K, V, Next}`, or with a list as the third argument all
-/// that are left in front of it. `Next` is another such tuple, `none`, or `[Path | Map]`, with which this is called again.
-/// `Path` says where in the tree to go on, as [[path_to]] makes it, or is a list of the keys that are left. For a flat map, which is
+/// Iterator mode returns `{K, V, Next}`. List mode prepends pairs to the accumulator
+/// and prefixes `[Path, Map | Pairs]` if there is another page. `Next` is another such tuple, `none`, or `[Path | Map]`, with which this is called again.
+/// `Path` says where in the tree to go on, as [[page]] makes it, or is a list of the keys that are left. For a flat map, which is
 /// answered at once, it is 0, and any other number up to that of its keys does the same.
 priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_map(a.b) { return .None }
     let listed = a.c.is_cons() || a.c.is_nil()
+    if !listed && core.atoms.name(a.c.as_atom()?) != "iterator" { return .None }
     let next = atom(NONE)
     let found: Vec<Entry> = []
-    if a.a.is_cons() || a.a.is_nil() {
+    if !listed && (a.a.is_cons() || a.a.is_nil()) {
         let t = a.a
-        while t.is_cons() && (listed || found.len() < STRIDE) {
+        while t.is_cons() && found.len() < STRIDE {
             let key = p.heap.head(t)
             found.push(Entry { key, value: map_get(world, core, p.heap, a.b, key)? })
             t = p.heap.tail(t)
@@ -515,12 +519,18 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
         if t.is_cons() { next = p.heap.cons(t, a.b) } else if !t.is_nil() { return .None }
     } else {
         if p.heap.is_tree(a.b) {
-            // As OTP does, of a negative one it takes the bits.
+            // Sixteen ranks fit in one unsigned word. OTP takes the raw
+            // payload of a negative small and rejects negative bignums.
             let path = if p.heap.is_kind(a.a, KIND_POSITIVE) { p.heap.word(a.a, 1) } else if a.a.is_small() { a.a.word >> 4 } else { return .None }
-            let from = hash_at(p.heap, p.heap.field(a.b, 1), path)?
-            if !gather(p.heap, p.heap.field(a.b, 1), FIRST_SHIFT, from, if listed { std.u64.MAX } else { STRIDE }, mut found) {
-                let least = term_hash(p.heap, found[found.len() - 1].key) + 1
-                next = p.heap.cons(count(path_to(p.heap, p.heap.field(a.b, 1), least)), a.b)
+            // Pairs are prepended. Only OTP 29 list paths count from the end.
+            let backwards = listed && world.release != "28"
+            match page(p.heap, p.heap.field(a.b, 1), FIRST_SHIFT, path, backwards, STRIDE, mut found) {
+                .Invalid => return .None
+                .Done => {}
+                .More(rest) => {
+                    let offset = p.heap.unsigned(rest)
+                    if listed { next = offset } else { next = p.heap.cons(offset, a.b) }
+                }
             }
         } else {
             let i = p.heap.map_size(a.b)
@@ -551,11 +561,11 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
     let i = found.len()
     if listed {
         let pairs = a.c
-        while i > 0 {
-            i -= 1
-            let pair = p.heap.tuple([found[i].key, found[i].value])
+        for e in found {
+            let pair = p.heap.tuple([e.key, e.value])
             pairs = p.heap.cons(pair, pairs)
         }
+        if !next.is_atom() { pairs = p.heap.list([next, a.b], pairs) }
         return .Some(pairs)
     }
     while i > 0 {
@@ -583,32 +593,32 @@ priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Ar
     let value: Term = if p.heap.is_kind(f, KIND_EXPORT) {
         let e = world.named_by(p.heap, f)
         match (what.word >> 4).to_u32() {
-            MODULE => atom(e.module)
-            NAME => atom(e.function)
+            key_id if key_id == core.atoms.ids.id(MODULE) => atom(e.module)
+            key_id if key_id == core.atoms.ids.id(NAME) => atom(e.function)
             ARITY => count(e.arity.to_u64())
-            TYPE => atom(EXTERNAL)
-            ENV => NIL
-            PID | INDEX | NEW_INDEX | UNIQ | NEW_UNIQ => atom(UNDEFINED)
+            key_id if key_id == core.atoms.ids.id(TYPE) => atom(core.atoms.ids.id(EXTERNAL))
+            key_id if key_id == core.atoms.ids.id(ENV) => NIL
+            key_id if key_id == core.atoms.ids.id(PID) || key_id == core.atoms.ids.id(INDEX) || key_id == core.atoms.ids.id(NEW_INDEX) || key_id == core.atoms.ids.id(UNIQ) || key_id == core.atoms.ids.id(NEW_UNIQ) => atom(UNDEFINED)
             _ => if core.atoms.name(what.as_atom()?) == "refc" { atom(UNDEFINED) } else { return .None }
         }
     } else {
         let l = identity(world, p.heap, f)
         match (what.word >> 4).to_u32() {
-            MODULE => atom(l.module)
-            NAME => if l.function is .Some(name) { atom(name) } else { NIL }
+            key_id if key_id == core.atoms.ids.id(MODULE) => atom(l.module)
+            key_id if key_id == core.atoms.ids.id(NAME) => if l.function is .Some(name) { atom(name) } else { NIL }
             ARITY => count(l.arity.to_u64())
-            TYPE => atom(LOCAL)
-            ENV => {
+            key_id if key_id == core.atoms.ids.id(TYPE) => atom(core.atoms.ids.id(LOCAL))
+            key_id if key_id == core.atoms.ids.id(ENV) => {
                 let items: Vec<Term> = []
                 for i in 0..l.free.to_u64() { items.push(p.heap.field(f, i + 1)) }
                 p.heap.list(items, NIL)
             }
-            INDEX => l.old_index
-            NEW_INDEX => count(l.index.to_u64())
-            UNIQ => l.uniq
-            NEW_UNIQ => p.heap.binary(l.digest)
+            key_id if key_id == core.atoms.ids.id(INDEX) => l.old_index
+            key_id if key_id == core.atoms.ids.id(NEW_INDEX) => count(l.index.to_u64())
+            key_id if key_id == core.atoms.ids.id(UNIQ) => l.uniq
+            key_id if key_id == core.atoms.ids.id(NEW_UNIQ) => p.heap.binary(l.digest)
             // Nobody remembers who made it. The BEAM names the first process.
-            PID => p.heap.address(FIRST_PROCESS)
+            key_id if key_id == core.atoms.ids.id(PID) => p.heap.address(FIRST_PROCESS)
             _ => return .None
         }
     }
@@ -622,7 +632,7 @@ priv fn native_error_with(world: World, mut core: Core, mut p: Process, move a: 
     core.failure.arguments = .Some(a.b)
     // Only `error/3` has options, and only one of them means anything: what explains the error to people.
     for o in p.heap.items(a.c) ?? [] {
-        if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(ERROR_INFO) && p.heap.is_map(p.heap.field(o, 1)) { core.failure.about = .Some(o) }
+        if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(core.atoms.ids.id(ERROR_INFO)) && p.heap.is_map(p.heap.field(o, 1)) { core.failure.about = .Some(o) }
     }
     core.fail_with(ERROR, a.a)
 }

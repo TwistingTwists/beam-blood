@@ -126,7 +126,7 @@ priv fn options(h: Heap, list: Term, names: [u32], defaults: [bool]) -> Option<V
 }
 
 priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, wrapped: bool) -> Option<Term> {
-    let .Some(how) = options(p.heap, a.d, [ABS], [false]) else { return core.because(BADOPT) }
+    let .Some(how) = options(p.heap, a.d, [core.atoms.ids.id(ABS)], [false]) else { return core.because(core.atoms.ids.id(BADOPT)) }
     // Later than this no clock here can say.
     let ms = a.a.as_small() ?? std.i64.MAX
     if ms > 9_000_000_000_000 || ms < 0 && !how[0] {
@@ -166,16 +166,16 @@ priv fn time_left(core: Core, cx: actor.Context<Process, Message, Fragment>, ref
 }
 
 /// Answers at once, or with a message if the caller wants that.
-priv fn tell_timer(mut p: Process, a: Args, what: u32, left: Term, how: Vec<bool>) -> Term {
-    if !how[0] { return if how[1] { left } else { atom(OK) } }
+priv fn tell_timer(ids: AtomLayout, mut p: Process, a: Args, what: u32, left: Term, how: Vec<bool>) -> Term {
+    if !how[0] { return if how[1] { left } else { atom(ids.id(OK)) } }
     if how[1] {
         let m = p.heap.tuple([atom(what), a.a, left])
         p.inbox.push(m)
     }
-    atom(OK)
+    atom(ids.id(OK))
 }
 priv fn act_cancel_timer(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let how = options(p.heap, a.b, [ASYNC, INFO], [false, true])?
+    let how = options(p.heap, a.b, [ASYNC, core.atoms.ids.id(INFO)], [false, true])?
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     let left = truth(false)
     if p.heap.as_reference(a.a) is .Some(reference) {
@@ -185,12 +185,12 @@ priv fn act_cancel_timer(world: World, mut core: Core, mut p: Process, mut cx: a
             p.heap.blobs.drop(move message)
         }
     }
-    .Some(tell_timer(mut p, a, CANCEL_TIMER, left, how))
+    .Some(tell_timer(core.atoms.ids, mut p, a, core.atoms.ids.id(CANCEL_TIMER), left, how))
 }
 priv fn act_read_timer(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let how = options(p.heap, a.b, [ASYNC], [false])?
     how.push(true)
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     let left = if p.heap.as_reference(a.a) is .Some(reference) { time_left(core, cx, reference) } else { truth(false) }
-    .Some(tell_timer(mut p, a, READ_TIMER, left, how))
+    .Some(tell_timer(core.atoms.ids, mut p, a, core.atoms.ids.id(READ_TIMER), left, how))
 }

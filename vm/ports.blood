@@ -158,7 +158,7 @@ priv fn text_of(h: Heap, t: Term) -> Option<str> { (try std.text.from_utf8_slice
 
 /// Opens a port. The answer is a reference with which the port or what is wrong comes as a message, or an atom that says what is wrong.
 priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let .Some(s) = port_settings(core, p.heap, a.b) else { return .Some(atom(BADOPT)) }
+    let .Some(s) = port_settings(core, p.heap, a.b) else { return .Some(atom(core.atoms.ids.id(BADOPT))) }
     if !p.heap.is_tuple(a.a) || p.heap.size(a.a) == 0 { return .Some(atom(BADARG)) }
     let kind = core.atoms.name(p.heap.field(a.a, 0).as_atom() ?? UNDEFINED).clone()
     let direct = kind == "spawn_executable"
@@ -191,7 +191,7 @@ priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: acto
         }
         if kind == "spawn_driver" { return .Some(atom(BADARG)) }
     }
-    if !world.has_gate { return .Some(atom(ENOTSUP)) }
+    if !world.has_gate { return .Some(atom(core.atoms.intern("enotsup"))) }
     let arguments: Vec<Vec<u8>> = []
     let program = name.clone()
     if direct {
@@ -275,23 +275,23 @@ priv fn ask_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     let reference = core.unique
     let data = p.heap.export(data)
     pay_for(mut cx, data)
-    signal(mut p.heap.blobs, mut cx, to, .Do { from: p.me, reference, work, data })
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Do { from: p.me, reference, work, data })
     cx.pass_turn(pid_of(to))
     p.look = p.inbox.len()
     .Some(p.heap.reference(reference, 0))
 }
 
 priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if !port_has_answered(mut p) { return .None }
+    if !port_has_answered(core.atoms.ids, mut p) { return .None }
     let force = false
     let nosuspend = false
     let t = a.c
     while t.is_cons() {
         let o = p.heap.head(t)
-        if o.is(NOSUSPEND) { nosuspend = true } else if core.atoms.name(o.as_atom() ?? UNDEFINED) == "force" { force = true } else { return .Some(atom(BADOPT)) }
+        if o.is(core.atoms.ids.id(NOSUSPEND)) { nosuspend = true } else if core.atoms.name(o.as_atom() ?? UNDEFINED) == "force" { force = true } else { return .Some(atom(core.atoms.ids.id(BADOPT))) }
         t = p.heap.tail(t)
     }
-    if !t.is_nil() { return .Some(atom(BADOPT)) }
+    if !t.is_nil() { return .Some(atom(core.atoms.ids.id(BADOPT))) }
     let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
     let door = front(core, to)
     let can: u64 = if door is .Some(d) { d.can } else { 0 }
@@ -350,13 +350,13 @@ priv fn port_information(world: World, mut core: Core, mut p: Process, what: Ter
     if !what.is_nil() {
         let item = p.heap.field(what, 0)
         let .Some(value) = port_item(world, mut core, mut p, item, more) else { return atom(BADARG) }
-        return if item.is(REGISTERED_NAME) && value.is_nil() { NIL } else { p.heap.tuple([item, value]) }
+        return if item.is(core.atoms.ids.id(REGISTERED_NAME)) && value.is_nil() { NIL } else { p.heap.tuple([item, value]) }
     }
     let all: Vec<Term> = []
     for name in ["registered_name", "name", "links", "id", "connected", "input", "output", "os_pid"] {
         let item = atom(core.atoms.intern(name))
         let value = port_item(world, mut core, mut p, item, more) ?? NIL
-        if !(item.is(REGISTERED_NAME) && value.is_nil()) { all.push(p.heap.tuple([item, value])) }
+        if !(item.is(core.atoms.ids.id(REGISTERED_NAME)) && value.is_nil()) { all.push(p.heap.tuple([item, value])) }
     }
     p.heap.list(all, NIL)
 }
@@ -376,7 +376,7 @@ priv fn port_item(world: World, mut core: Core, mut p: Process, item: Term, more
         "os_pid" => if of_driver && p.heap.field(more, 1).as_count().is_some() { p.heap.field(more, 1) } else { atom(UNDEFINED) }
         "monitors" => {
             let all: Vec<Term> = []
-            if of_driver { for who in p.heap.items(p.heap.field(more, 2)) ?? [] { all.push(p.heap.tuple([atom(PROCESS), who])) } }
+            if of_driver { for who in p.heap.items(p.heap.field(more, 2)) ?? [] { all.push(p.heap.tuple([atom(core.atoms.ids.id(PROCESS)), who])) } }
             p.heap.list(all, NIL)
         }
         "memory" => count(8 * p.heap.used() + std.mem.size_of<Process>() + if of_driver { p.heap.field(more, 3).as_count() ?? 0 } else { 0 })
@@ -408,7 +408,7 @@ priv fn tell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Mess
     let me = p.heap.address(p.me)
     let m = p.heap.tuple([me, what])
     let packed = pack(mut core, mut p.heap, mut cx, m)
-    signal(mut p.heap.blobs, mut cx, to, move packed)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
 }
 
 /// The number a port has in its text and in the external format.
@@ -443,14 +443,14 @@ priv fn console(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
         make_room(world, mut core, mut p, 0)
         let m = p.inbox[p.first]
         p.take()
-        if !(p.heap.is_tuple(m) && p.heap.size(m) == 4 && p.heap.field(m, 0).is(IO_REQUEST) && p.heap.as_address(p.heap.field(m, 1)) is .Some(_)) { continue }
+        if !(p.heap.is_tuple(m) && p.heap.size(m) == 4 && p.heap.field(m, 0).is(core.atoms.intern("io_request")) && p.heap.as_address(p.heap.field(m, 1)) is .Some(_)) { continue }
         p.keep(CONSOLE_FROM, p.heap.field(m, 1))
         p.keep(CONSOLE_AS, p.heap.field(m, 2))
         let what = p.heap.field(m, 3)
         let n = if p.heap.is_tuple(what) { p.heap.size(what) } else { 0 }
-        let answer = p.heap.tuple([atom(ERROR), atom(ENOTSUP)])
-        if n >= 2 && p.heap.field(what, 0).is(PUT_CHARS) {
-            let latin1 = n % 2 == 1 && p.heap.field(what, 1).is(LATIN1)
+        let answer = p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])
+        if n >= 2 && p.heap.field(what, 0).is(core.atoms.intern("put_chars")) {
+            let latin1 = n % 2 == 1 && p.heap.field(what, 1).is(core.atoms.ids.id(LATIN1))
             // `{put_chars, Encoding, ...}` or the older `{put_chars, ...}`, and then the text or what makes it.
             let from: u64 = if n == 3 || n == 5 { 2 } else { 1 }
             if n >= 4 {
@@ -464,14 +464,14 @@ priv fn console(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
                 return BEGIN
             }
             answer = print(mut core, mut p, p.heap.field(what, from), latin1)
-        } else if what.is(GETOPTS) {
-            let encoding = p.heap.tuple([atom(core.atoms.intern("encoding")), atom(UNICODE)])
-            let plain = p.heap.tuple([atom(BINARY), truth(false)])
+        } else if what.is(core.atoms.intern("getopts")) {
+            let encoding = p.heap.tuple([atom(core.atoms.intern("encoding")), atom(core.atoms.ids.id(UNICODE))])
+            let plain = p.heap.tuple([atom(core.atoms.ids.id(BINARY)), truth(false)])
             answer = p.heap.list([plain, encoding], NIL)
-        } else if n == 2 && p.heap.field(what, 0).is(REQUESTS) {
-            answer = atom(OK)
+        } else if n == 2 && p.heap.field(what, 0).is(core.atoms.intern("requests")) {
+            answer = atom(core.atoms.ids.id(OK))
             for one in p.heap.items(p.heap.field(what, 1)) ?? [] {
-                if p.heap.is_tuple(one) && (p.heap.size(one) == 2 || p.heap.size(one) == 3) && p.heap.field(one, 0).is(PUT_CHARS) { answer = print(mut core, mut p, p.heap.field(one, p.heap.size(one) - 1), p.heap.size(one) == 3 && p.heap.field(one, 1).is(LATIN1)) } else { answer = p.heap.tuple([atom(ERROR), atom(ENOTSUP)]) }
+                if p.heap.is_tuple(one) && (p.heap.size(one) == 2 || p.heap.size(one) == 3) && p.heap.field(one, 0).is(core.atoms.intern("put_chars")) { answer = print(mut core, mut p, p.heap.field(one, p.heap.size(one) - 1), p.heap.size(one) == 3 && p.heap.field(one, 1).is(core.atoms.ids.id(LATIN1))) } else { answer = p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))]) }
             }
         }
         console_reply(mut core, mut p, mut cx, answer)
@@ -483,17 +483,17 @@ priv fn console(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
 priv fn console_called(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     p.stack.clear()
     p.cp = FINISH
-    let answer = if core.x[0] == TAG_MOVED { p.heap.tuple([atom(ERROR), atom(PUT_CHARS)]) } else { print(mut core, mut p, Term { word: core.x[0] }, false) }
+    let answer = if core.x[0] == TAG_MOVED { p.heap.tuple([atom(ERROR), atom(core.atoms.intern("put_chars"))]) } else { print(mut core, mut p, Term { word: core.x[0] }, false) }
     console_reply(mut core, mut p, mut cx, answer)
 }
 
 priv fn console_reply(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, answer: Term) {
     let to = p.forget(CONSOLE_FROM) ?? NIL
     let as_what = p.forget(CONSOLE_AS) ?? NIL
-    let m = p.heap.tuple([atom(IO_REPLY), as_what, answer])
+    let m = p.heap.tuple([atom(core.atoms.intern("io_reply")), as_what, answer])
     if p.heap.as_address(to) is .Some(address) {
         let packed = pack(mut core, mut p.heap, mut cx, m)
-        signal(mut p.heap.blobs, mut cx, address, move packed)
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, address, move packed)
     }
 }
 
@@ -501,5 +501,5 @@ priv fn print(mut core: Core, mut p: Process, characters: Term, latin1: bool) ->
     let text: Vec<u8> = []
     let r = read_characters(mut p.heap, characters, latin1, mut text)
     core.output.push_bytes(text)
-    if r is .All { atom(OK) } else { p.heap.tuple([atom(ERROR), atom(PUT_CHARS)]) }
+    if r is .All { atom(core.atoms.ids.id(OK)) } else { p.heap.tuple([atom(ERROR), atom(core.atoms.intern("put_chars"))]) }
 }

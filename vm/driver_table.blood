@@ -107,7 +107,7 @@ priv fn tell_of_driver(mut core: Core, mut h: Heap, mut cx: actor.Context<Proces
     let r = h.reference(reference, 0)
     let m = h.tuple([atom(core.atoms.intern(if up { "UP" } else { "DOWN" })), r, atom(core.atoms.intern("driver")), name, what])
     let packed = pack(mut core, mut h, mut cx, m)
-    signal(mut h.blobs, mut cx, to, move packed)
+    signal(core.atoms.ids, mut h.blobs, mut cx, to, move packed)
 }
 /// Tells all who wait for this.
 priv fn tell_waiting(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, i: u64, why: DriverUse, up: bool, what: Term) {
@@ -188,7 +188,7 @@ priv fn try_load(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
                 let LoadRequest { path, name, kills, .. } = move r
                 core.drivers.push(Driver { at: found.0, can: found.1, name: move name, path: move path, state: .Ready, kills, killing: false, ports: 0, users: [user].to_vec(), next_path: [], next_kills: false })
                 p.set(USES_DRIVERS, 1)
-                about_driver(mut core, mut p.heap, OK, "loaded")
+                about_driver(mut core, mut p.heap, core.atoms.ids.id(OK), "loaded")
             }
             .Err(why) => p.heap.tuple([atom(ERROR), why])
         }
@@ -224,9 +224,9 @@ priv fn try_load(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     }
     core.drivers[i].users.push(user)
     let_leave(mut core, i)
-    if monitor == 0 { return about_driver(mut core, mut p.heap, OK, done) }
+    if monitor == 0 { return about_driver(mut core, mut p.heap, core.atoms.ids.id(OK), done) }
     let reference = await_driver(mut core, mut p, i, .AwaitsLoad)
-    p.heap.tuple([atom(OK), atom(core.atoms.intern(done)), reference])
+    p.heap.tuple([atom(core.atoms.ids.id(OK)), atom(core.atoms.intern(done)), reference])
 }
 fn Driver.users_loaded(d: Driver) -> u64 {
     let n: u64 = 0
@@ -310,7 +310,7 @@ priv fn kill_ports(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Proce
     core.drivers[i].killing = true
     for a in open_ports(core) {
         let mine = if front(core, a) is .Some(d) { d.driver == core.drivers[i].at } else { false }
-        if mine { signal(mut blobs, mut cx, a, .Do { from: 0, reference: 0, work: UNLOADED, data: Fragment.of(NIL) }) }
+        if mine { signal(core.atoms.ids, mut blobs, mut cx, a, .Do { from: 0, reference: 0, work: UNLOADED, data: Fragment.of(NIL) }) }
     }
 }
 
@@ -320,7 +320,7 @@ priv fn act_try_unload(world: World, mut core: Core, mut p: Process, mut cx: act
     let kill = false
     let monitor: u64 = 0
     for o in p.heap.items(a.b)? {
-        if core.atoms.name(o.as_atom() ?? UNDEFINED) == "kill_ports" { kill = true } else if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(MONITOR) { monitor = pending(core, p.heap.field(o, 1))? } else { return .None }
+        if core.atoms.name(o.as_atom() ?? UNDEFINED) == "kill_ports" { kill = true } else if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(core.atoms.ids.id(MONITOR)) { monitor = pending(core, p.heap.field(o, 1))? } else { return .None }
     }
     let name = driver_name(core, p.heap, a.a)?
     let .Some(i) = find_driver(core, name) else { return .Some(about_driver(mut core, mut p.heap, ERROR, "not_loaded")) }
@@ -330,9 +330,9 @@ priv fn act_try_unload(world: World, mut core: Core, mut p: Process, mut cx: act
     let others = has_loaded(core.drivers[i])
     if !others { leave(mut core, mut p.heap, mut cx, i, kill) } else if monitor > 0 { monitor -= 1 }
     let what = if others { "pending_process" } else { "pending_driver" }
-    if monitor == 0 { return .Some(about_driver(mut core, mut p.heap, OK, what)) }
+    if monitor == 0 { return .Some(about_driver(mut core, mut p.heap, core.atoms.ids.id(OK), what)) }
     let reference = await_driver(mut core, mut p, i, .AwaitsUnload)
-    .Some(p.heap.tuple([atom(OK), atom(core.atoms.intern(what)), reference]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), atom(core.atoms.intern(what)), reference]))
 }
 /// No process has it loaded any more.
 priv fn leave(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, i: u64, kill: bool) {
@@ -405,7 +405,7 @@ priv fn native_loaded_drivers(world: World, mut core: Core, mut p: Process, move
     let all: Vec<Term> = []
     for d in core.drivers { all.push(p.heap.string(d.name, NIL)) }
     let list = p.heap.list(all, NIL)
-    .Some(p.heap.tuple([atom(OK), list]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), list]))
 }
 priv fn native_driver_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let i = find_driver(core, driver_name(core, p.heap, a.a)?)?

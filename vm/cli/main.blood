@@ -82,6 +82,12 @@ fn options() -> Options needs { std.sys.Env } fails { Usage } {
                 o.budget = std.num.max(1, std.num.min(n ?? 0, 1_000_000)).to_u32()
                 i += 1
             }
+            "+S" | "+SP" | "+dcg" => {
+                if i + 1 >= args.len() { fail Usage {} }
+                i += 1
+            }
+            "+ssrct" => {}
+            flag if flag.starts_with("+S") || flag.starts_with("+dcg") => {}
             "--stats" => o.stats = true
             "--plain" => o.plain = true
             "--atomvm" => o.atomvm = true
@@ -116,9 +122,9 @@ struct Host {
 fn new_host(move directories: Vec<str>) -> Host { Host { directories, readers: [], streams: Map.new(), fresh: true, parting: false } }
 
 /// An engine that knows its surroundings.
-fn new_runtime(budget: u32) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
+fn new_runtime(budget: u32, move engine: vm.Vm) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
     let most = std.u32.MAX
-    let rt = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(vm.Vm.new(), actor.Config { budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
+    let rt = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(move engine, actor.Config { budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
     match try std.sys.Random.bytes(32) {
         .Ok(key) => rt.engine.core.random.key(key)
         // A program that asks for random bytes is told that there are none.
@@ -137,11 +143,10 @@ fn new_runtime(budget: u32) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.F
 
 /// Runs one function and says how it ended.
 fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
-    let rt = new_runtime(o.budget)?
-    rt.engine.world.release = o.release.clone()
+    let rt = new_runtime(o.budget, vm.Vm.for_release(o.release, false))?
     rt.engine.world.version = o.version.clone()
     rt.engine.world.has_gate = true
-    vm.nif.introduce(mut rt.engine, o.version, o.release)
+    vm.nif.introduce(mut rt.engine, o.version, o.release, false)
     rt.engine.world.machine = o.machine.clone()
     if o.atomvm { rt.engine.serve_atomvm() }
     if o.heap is .Some(words) { rt.engine.world.first_heap = words }
@@ -244,20 +249,24 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         let n: Option<u64> = try std.num.parse_u64(args[i + 1])
         if args[i] == "--heap" { heap = n } else { budget = std.num.max(1, std.num.min(n ?? 0, 1_000_000)).to_u32() }
     }
-    let rt = new_runtime(budget)?
+    let sctp = std.sys.Fs.exists("$programs/sctp_inet")?
+    // Only a requested driver with a usable bindx entry point runs inet_init_sctp.
+    let sctp_atoms = std.os.linux() && sctp && vm.nif.Library.sctp_atoms() != 0
+    let release = "${(major ?? 0) + 12}"
+    let rt = new_runtime(budget, vm.Vm.for_boot(release, sctp_atoms))?
     if heap is .Some(words) { rt.engine.world.first_heap = words }
     if limit is .Some(most) { rt.engine.set_halt_limit(most) }
     if choose_limits(args[0..at - 1], mut rt.engine.core.limits) is .Some(wrong) {
         std.sys.Stdio.eprintln("$wrong\r\nUsage: beam.smp [flags] [ -- [init_args] ]\r")
         return 1
     }
-    rt.engine.world.release = "${(major ?? 0) + 12}"
     rt.engine.world.version = version.clone()
     rt.engine.world.has_gate = true
-    let release = rt.engine.world.release.clone()
-    vm.nif.introduce(mut rt.engine, version, release)
+    if std.sys.Fs.exists("$programs/sctp_configured")? {
+        vm.nif.Library.sctp_build(if sctp { 1 } else { 0 })
+    }
+    vm.nif.introduce(mut rt.engine, version, release, sctp)
     vm.nif.catch_signals()
-    rt.engine.boots()
     let directory = if std.sys.Fs.exists("$programs/preloaded/erl_init.beam")? { "$programs/preloaded" } else { "$root/lib/erts-$version/ebin" }
     for name in vm.PRELOADED {
         let path = std.path.join(directory, "$name.beam")

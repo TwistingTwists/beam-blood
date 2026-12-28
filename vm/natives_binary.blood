@@ -231,7 +231,7 @@ priv fn native_binary_copy(world: World, mut core: Core, mut p: Process, move a:
 priv fn native_binary_copies(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     let n = a.b.as_count()?
-    if times(n, bytes.len() * 8) is .None { return core.fail(atom(SYSTEM_LIMIT)) }
+    if times(n, bytes.len() * 8) is .None { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     let all: Vec<u8> = Vec.with_capacity(n * bytes.len())
     for _ in 0..n { all.push_bytes(bytes) }
     .Some(p.heap.binary(all))
@@ -275,7 +275,7 @@ priv fn search(world: World, core: Core, h: Heap, options: Term, size: u64, spli
     while rest.is_cons() {
         let o = h.head(rest)
         rest = h.tail(rest)
-        if h.is_tuple(o) && h.size(o) == 2 && h.field(o, 0).is(SCOPE) {
+        if h.is_tuple(o) && h.size(o) == 2 && h.field(o, 0).is(core.atoms.ids.id(SCOPE)) {
             let part = h.field(o, 1)
             if !h.is_tuple(part) || h.size(part) != 2 { return .None }
             let (from, to) = part_of(size, h.field(part, 0), h.field(part, 1))?
@@ -298,7 +298,7 @@ priv fn native_binary_match(world: World, mut core: Core, mut p: Process, move a
     let bytes = p.heap.binary_bytes(a.a)?
     let wanted = patterns(world, core, p.heap, a.b)?
     let s = search(world, core, p.heap, or_nil(a.c), bytes.len(), false)?
-    .Some(if find(bytes, s.from, s.to, wanted) is .Some(hit) { p.heap.tuple([count(hit.0), count(hit.1)]) } else { atom(NOMATCH) })
+    .Some(if find(bytes, s.from, s.to, wanted) is .Some(hit) { p.heap.tuple([count(hit.0), count(hit.1)]) } else { atom(core.atoms.ids.id(NOMATCH)) })
 }
 priv fn native_binary_matches(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
@@ -354,11 +354,11 @@ priv fn native_common_prefix(world: World, mut core: Core, mut p: Process, move 
 priv fn native_common_suffix(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { common(p.heap, a.a, true) }
 
 /// The byte order named by an argument that may be missing.
-priv fn little_named(t: Term) -> Option<bool> { if is_absent(t) || t.is(BIG) { .Some(false) } else if t.is(LITTLE) { .Some(true) } else { .None } }
+priv fn little_named(ids: AtomLayout, t: Term) -> Option<bool> { if is_absent(t) || t.is(ids.id(BIG)) { .Some(false) } else if t.is(ids.id(LITTLE)) { .Some(true) } else { .None } }
 
 priv fn native_decode_unsigned(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_binary(a.a) { return .None }
-    .Some(p.heap.integer_from_bits(p.heap.span(a.a), Layout { little: little_named(a.b)?, signed: false }))
+    .Some(p.heap.integer_from_bits(p.heap.span(a.a), Layout { little: little_named(core.atoms.ids, a.b)?, signed: false }))
 }
 priv fn native_encode_unsigned(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_integer(a.a) { return .None }
@@ -366,7 +366,7 @@ priv fn native_encode_unsigned(world: World, mut core: Core, mut p: Process, mov
     if b.negative { return .None }
     let bits = std.num.max((b.bit_length() + 7) / 8, 1) * 8
     let to = p.heap.blank(bits)
-    p.heap.put_integer(to, 0, bits, a.a, little_named(a.b)?)
+    p.heap.put_integer(to, 0, bits, a.a, little_named(core.atoms.ids, a.b)?)
     .Some(p.heap.view_bits(to))
 }
 
@@ -378,8 +378,8 @@ priv const LOCAL_MARK: u32 = 0x6c6f_636c
 priv fn native_binary_to_term(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let used = false
     let safe = false
-    core.failure.cause = .Some(BADOPT)
-    for o in p.heap.items(or_nil(a.b))? { if o.is(USED) { used = true } else if o.is(SAFE) { safe = true } else { return .None } }
+    core.failure.cause = .Some(core.atoms.ids.id(BADOPT))
+    for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(USED)) { used = true } else if o.is(core.atoms.ids.id(SAFE)) { safe = true } else { return .None } }
     core.failure.cause = .None
     let bytes = p.heap.binary_bytes(a.a)?
     let (t, at) = decode_whole(world, mut core, mut p.heap, bytes, safe)?
@@ -447,10 +447,10 @@ priv fn packed_term(world: World, core: Core, p: Process, a: Args, mut level: i3
     let local = false
     let deterministic = false
     for o in p.heap.items(or_nil(a.b))? {
-        if o.is(COMPRESSED) { level = 6 } else if o.is(DETERMINISTIC) { deterministic = true } else if o.is(LOCAL) { local = true } else {
+        if o.is(core.atoms.ids.id(COMPRESSED)) { level = 6 } else if o.is(core.atoms.ids.id(DETERMINISTIC)) { deterministic = true } else if o.is(core.atoms.ids.id(LOCAL)) { local = true } else {
             if !p.heap.is_tuple(o) || p.heap.size(o) != 2 { return .None }
             let n = p.heap.field(o, 1).as_count()?
-            if p.heap.field(o, 0).is(COMPRESSED) && n <= 9 { level = n.to_i32() } else if p.heap.field(o, 0).is(MINOR_VERSION) && n <= 2 { minor = n } else { return .None }
+            if p.heap.field(o, 0).is(core.atoms.ids.id(COMPRESSED)) && n <= 9 { level = n.to_i32() } else if p.heap.field(o, 0).is(core.atoms.ids.id(MINOR_VERSION)) && n <= 2 { minor = n } else { return .None }
         }
     }
     if local && deterministic { return .None }

@@ -66,7 +66,7 @@ priv fn internal_scheduler_wall_time(world: World, mut core: Core, mut p: Proces
     core.set_flag(name, if on { 1 } else { 0 })
     .Some(truth(before == 1))
 }
-priv fn internal_system_check(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if core.atoms.name(a.a.as_atom()?) == "schedulers" { .Some(atom(OK)) } else { .None } }
+priv fn internal_system_check(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if core.atoms.name(a.a.as_atom()?) == "schedulers" { .Some(atom(core.atoms.ids.id(OK))) } else { .None } }
 
 priv fn internal_term_type(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let h = p.heap
@@ -88,12 +88,12 @@ priv fn internal_term_type(world: World, mut core: Core, mut p: Process, move a:
     .Some(atom(core.atoms.intern(name)))
 }
 priv fn internal_map_to_tuple_keys(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if !p.heap.is_map(a.a) { return core.fail(p.heap.tuple([atom(BADMAP), a.a])) }
+    if !p.heap.is_map(a.a) { return core.fail(p.heap.tuple([atom(core.atoms.ids.id(BADMAP)), a.a])) }
     if p.heap.is_tree(a.a) { .None } else { .Some(p.heap.field(a.a, 0)) }
 }
 /// Only for reports about how large maps are laid out. All pairs count as children of the root.
 priv fn internal_map_hashmap_children(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if !p.heap.is_map(a.a) { return core.fail(p.heap.tuple([atom(BADMAP), a.a])) }
+    if !p.heap.is_map(a.a) { return core.fail(p.heap.tuple([atom(core.atoms.ids.id(BADMAP)), a.a])) }
     if !p.heap.is_tree(a.a) { return .None }
     let all: Vec<Term> = []
     for e in p.heap.entries(a.a) { all.push(p.heap.cons(e.key, e.value)) }
@@ -175,14 +175,14 @@ priv fn native_referenced_byte_size(world: World, mut core: Core, mut p: Process
 priv fn native_fun_info_mfa(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_fun(a.a) { return .None }
     let all: Vec<Term> = []
-    for what in [MODULE, NAME, ARITY] { all.push(p.heap.field(native_fun_info(world, mut core, mut p, Args { a: a.a, b: atom(what), c: ABSENT, d: ABSENT })?, 1)) }
+    for what in [core.atoms.ids.id(MODULE), core.atoms.ids.id(NAME), ARITY] { all.push(p.heap.field(native_fun_info(world, mut core, mut p, Args { a: a.a, b: atom(what), c: ABSENT, d: ABSENT })?, 1)) }
     .Some(p.heap.tuple(all))
 }
 
 /// Nodes are not connected yet. Of one that is not there everybody hears at once that it is gone.
 priv fn native_monitor_node(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let .Some(all) = p.heap.items(or_nil(a.c)) else { return core.because(BADOPT) }
-    for o in all { if core.atoms.name(o.as_atom() ?? UNDEFINED) != "allow_passive_connect" { return core.because(BADOPT) } }
+    let .Some(all) = p.heap.items(or_nil(a.c)) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    for o in all { if core.atoms.name(o.as_atom() ?? UNDEFINED) != "allow_passive_connect" { return core.because(core.atoms.ids.id(BADOPT)) } }
     if !a.a.is_atom() { return .None }
     if core.atoms.node == NONODE && !a.a.is(NONODE) { return core.fail(atom(core.atoms.intern("notalive"))) }
     let on = as_truth(a.b)?

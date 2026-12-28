@@ -315,7 +315,7 @@ fn Core.checked(mut core: Core, r: Result<Term, Trouble>) -> Option<Term> {
     match r {
         .Ok(t) => .Some(t)
         .Err(.Badarith) => core.fail(atom(BADARITH))
-        .Err(.SystemLimit) => core.fail(atom(SYSTEM_LIMIT))
+        .Err(.SystemLimit) => core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
     }
 }
 

@@ -51,9 +51,10 @@ finish check
 start test scripts/blood test --timeout=180
 start examples examples
 start purity scripts/purity.sh
+start packaging compat/otp/package.sh
 start experiments experiments/run.sh
 if [ -z "${SKIP_BEAM:-}" ]; then start beam beam/check.sh; start intensity intensity; fi
-finish test examples purity experiments
+finish test examples purity packaging experiments
 if [ -z "${SKIP_BEAM:-}" ]; then
   finish beam intensity
   # Apart from the others, because it keeps every core busy.

@@ -531,11 +531,14 @@ EXPORT int remove_driver_entry(ErlDrvEntry *entry)
 
 /* Those that are always there. */
 extern const struct OwnDriver own_ram_files, own_programs, own_files, own_streams, own_datagrams, own_forker;
+extern const struct OwnDriver *association_driver(void);
 Word vm_nif_own_driver(uint32_t which, Word can[1])
 {
     const struct OwnDriver *const all[] = {&own_ram_files, &own_programs, &own_files, &own_streams, &own_datagrams, &own_forker};
-    struct Driver *r = new_driver(NULL, all[which]->entry);
-    r->start_with = all[which]->start;
+    const struct OwnDriver *own = which == 6 ? association_driver() : all[which];
+    if (!own) return 0;
+    struct Driver *r = new_driver(NULL, own->entry);
+    r->start_with = own->start;
     can[0] = abilities(r);
     return (Word)r;
 }
@@ -899,6 +902,12 @@ EXPORT void dtrace_drvport_str(ErlDrvPort p, char *to)
     write_port(to, d ? d->address : 0);
 }
 
+#ifdef __linux__
+/* OTP 29 can learn names from the running libc even with older build headers.
+ * Keep the lookup optional on systems without this GNU extension. */
+extern const char *strerrorname_np(int) __attribute__((weak));
+#endif
+
 EXPORT char *erl_errno_id(int code)
 {
     switch (code) {
@@ -931,14 +940,75 @@ EXPORT char *erl_errno_id(int code)
     case EMULTIHOP: return "emultihop"; case ENODATA: return "enodata"; case ENOLINK: return "enolink";
     case ENOSR: return "enosr"; case ENOSTR: return "enostr"; case EPROTO: return "eproto";
     case ETIME: return "etime"; case ENOTRECOVERABLE: return "enotrecoverable"; case EOWNERDEAD: return "eownerdead";
+#ifdef __linux__
+    case ECHRNG: return "echrng";
+    case EL2NSYNC: return "el2nsync";
+    case EL3HLT: return "el3hlt";
+    case EL3RST: return "el3rst";
+    case ELNRNG: return "elnrng";
+    case EUNATCH: return "eunatch";
+    case ENOCSI: return "enocsi";
+    case EL2HLT: return "el2hlt";
+    case EBADE: return "ebade";
+    case EBADR: return "ebadr";
+    case EXFULL: return "exfull";
+    case ENOANO: return "enoano";
+    case EBADRQC: return "ebadrqc";
+    case EBADSLT: return "ebadslt";
+    case EBFONT: return "ebfont";
+    case ENONET: return "enonet";
+    case ENOPKG: return "enopkg";
+    case EADV: return "eadv";
+    case ESRMNT: return "esrmnt";
+    case ECOMM: return "ecomm";
+    case EDOTDOT: return "edotdot";
+    case ENOTUNIQ: return "enotuniq";
+    case EBADFD: return "ebadfd";
+    case EREMCHG: return "eremchg";
+    case ELIBACC: return "elibacc";
+    case ELIBBAD: return "elibbad";
+    case ELIBSCN: return "elibscn";
+    case ELIBMAX: return "elibmax";
+    case ELIBEXEC: return "elibexec";
+    case EUCLEAN: return "euclean";
+    case ENOTNAM: return "enotnam";
+    case ENAVAIL: return "enavail";
+    case EREMOTEIO: return "eremoteio";
+#endif
 #ifdef __APPLE__
     case EOPNOTSUPP: return "eopnotsupp"; case EPROCLIM: return "eproclim"; case EBADRPC: return "ebadrpc"; case ERPCMISMATCH: return "erpcmismatch";
     case EPROGUNAVAIL: return "eprogunavail"; case EPROGMISMATCH: return "eprogmismatch"; case EPROCUNAVAIL: return "eprocunavail";
     case EFTYPE: return "eftype";
 #endif
     }
+#if defined(__linux__) && defined(BLOOM_OTP28_HAS_EFTYPE)
+    /* OTP 28 compiled its table from its own headers. Our stock 28.5 lacks this name. */
+    if (code == EFTYPE && interface_minor() < 18) return "eftype";
+#endif
     /* Only OTP 29 knows these, and calls all others by their number. */
     if (interface_minor() < 18) return "unknown";
+#ifdef __linux__
+    switch (code) {
+    case ERESTART: return "erestart";
+    case ESTRPIPE: return "estrpipe";
+    case EISNAM: return "eisnam";
+    case ENOMEDIUM: return "enomedium";
+    case EMEDIUMTYPE: return "emediumtype";
+    case ENOKEY: return "enokey";
+    case EKEYEXPIRED: return "ekeyexpired";
+    case EKEYREVOKED: return "ekeyrevoked";
+    case EKEYREJECTED: return "ekeyrejected";
+    case ERFKILL: return "erfkill";
+    case EHWPOISON: return "ehwpoison";
+    }
+    if (strerrorname_np) {
+        const char *id = strerrorname_np(code);
+        if (id && !strcmp(id, "EFTYPE")) return "eftype";
+    }
+#ifdef EFTYPE
+    else if (code == EFTYPE) return "eftype";
+#endif
+#endif
 #ifdef __APPLE__
     switch (code) {
     case EAUTH: return "eauth"; case ENEEDAUTH: return "eneedauth"; case EPWROFF: return "epwroff"; case EDEVERR: return "edeverr";

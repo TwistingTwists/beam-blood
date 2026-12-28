@@ -112,7 +112,7 @@ priv fn on_codec(mut core: Core, mut p: Process, cx: actor.Context<Process, Mess
 priv fn codec_answer(mut core: Core, mut p: Process, mut there: bool) -> Option<Term> {
     let t = host_answer(mut p)?
     there = true
-    if p.heap.field(t, 0).is(OK) { .Some(p.heap.field(t, 1)) } else { core.fail(p.heap.field(t, 1)) }
+    if p.heap.field(t, 0).is(core.atoms.ids.id(OK)) { .Some(p.heap.field(t, 1)) } else { core.fail(p.heap.field(t, 1)) }
 }
 
 /// The answer of the host to a [[Want.Flow]].
@@ -166,10 +166,10 @@ priv fn codec_term(mut core: Core, mut h: Heap, number: u64, move done: CodecDon
             .Plain => { }
         }
     }
-    if good is .Some(t) { return h.tuple([atom(OK), t]) }
+    if good is .Some(t) { return h.tuple([atom(core.atoms.ids.id(OK)), t]) }
     let name = match code { 0 => "ok", 1 => "stream_end", -2 => "stream_error", -3 => "data_error", -4 => "mem_error", -5 => "buf_error", -6 => "version_error", _ => "unknown_error" }
     let what = atom(core.atoms.intern(name))
-    h.tuple([if code == -2 || code == -3 { atom(ERROR) } else { atom(OK) }, what])
+    h.tuple([if code == -2 || code == -3 { atom(ERROR) } else { atom(core.atoms.ids.id(OK)) }, what])
 }
 
 /// Drops what waits, and the stash with it.
@@ -226,14 +226,14 @@ priv fn act_codec_close(world: World, mut core: Core, mut p: Process, mut cx: ac
     let stash = core.codecs[n].stash.take()
     if move stash is .Some(f) { p.heap.blobs.drop(move f) }
     core.codecs[n].state = .Closed
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn codec_give(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = p.heap.resource_number(a.a, CODEC)?
     let to = p.heap.as_address(a.b)?
     let n = own_codec(mut core, p, a.a)?
     core.codecs[n].owner = to
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 
 priv fn act_deflate_init(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -371,7 +371,7 @@ priv fn codec_enqueue(world: World, mut core: Core, mut p: Process, move a: Args
     if !t.is_cons() && !t.is_nil() { return .None }
     for b in move all { core.codecs[n].queue.push(move b) }
     core.codecs[n].waiting += size
-    .Some(if t.is_nil() { atom(OK) } else { p.heap.tuple([atom(core.atoms.intern("continue")), t]) })
+    .Some(if t.is_nil() { atom(core.atoms.ids.id(OK)) } else { p.heap.tuple([atom(core.atoms.intern("continue")), t]) })
 }
 
 priv fn codec_stash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -380,17 +380,17 @@ priv fn codec_stash(world: World, mut core: Core, mut p: Process, move a: Args) 
     let f = core.codecs[n].stash.take()?
     let t = p.heap.import_copy(f)
     core.codecs[n].stash = .Some(move f)
-    .Some(p.heap.tuple([atom(OK), t]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), t]))
 }
 priv fn codec_clear_stash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = own_codec(mut core, p, a.a)?
     let stash = core.codecs[n].stash.take()
     if move stash is .Some(f) { p.heap.blobs.drop(move f) } else { return wrong_codec(mut core, "error") }
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn codec_set_stash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = own_codec(mut core, p, a.a)?
     if core.codecs[n].stash is .Some(_) { return wrong_codec(mut core, "error") }
     core.codecs[n].stash = .Some(p.heap.export(a.b))
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }

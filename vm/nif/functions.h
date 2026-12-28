@@ -26,6 +26,8 @@ int enif_get_string(ErlNifEnv *, ERL_NIF_TERM, char *, unsigned, int);
 int enif_get_string_length(ErlNifEnv *, ERL_NIF_TERM, unsigned *, int);
 int enif_get_tuple(ErlNifEnv *, ERL_NIF_TERM, int *, const ERL_NIF_TERM **);
 int enif_get_list_cell(ErlNifEnv *, ERL_NIF_TERM, ERL_NIF_TERM *, ERL_NIF_TERM *);
+int enif_get_list_length(ErlNifEnv *, ERL_NIF_TERM, unsigned *);
+int enif_get_map_size(ErlNifEnv *, ERL_NIF_TERM, size_t *);
 int enif_get_map_value(ErlNifEnv *, ERL_NIF_TERM, ERL_NIF_TERM, ERL_NIF_TERM *);
 int enif_get_local_pid(ErlNifEnv *, ERL_NIF_TERM, ErlNifPid *);
 int enif_is_number(ErlNifEnv *, ERL_NIF_TERM);

@@ -123,6 +123,8 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     for name in m.atoms.names { l.atoms.push(vm.core.atoms.intern(name)) }
     l.module = l.atoms[0]
     if wanted is .Some(w) && w != l.module { fail .WrongName }
+    // Translation and local calls must already see the built-in targets.
+    vm.install_pending(m.atoms.names[0])
     let digest = module_md5(m, file)
     let funs: u64 = if m.lambdas is .Some(all) { all.len() } else { 0 }
     let known = flock_at(vm.world, l.module, digest)
@@ -199,8 +201,8 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { l.out.code[(f.from - l.base.code).to_u64() + 1] = .Builtin { export } } }
     }
     if vm.world.ahead > 0 { refine(mut l.out.code, l.out.constants, l.base.constants) }
-    let attributes = chunk_term(mut vm, mut l, m, file, b"Attr")
-    let compile = chunk_term(mut vm, mut l, m, file, b"CInf")
+    let attributes = m.chunk(file, b"Attr") ?? []
+    let compile = m.chunk(file, b"CInf") ?? []
 
     // Nothing can go wrong from here on.
     shelf.words = l.heap.literals.words.len() - shelf.word
@@ -209,8 +211,6 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     if there != shelf {
         let by = shelf.word - there.word << 4
         for i in l.led { l.out.constants[i.to_u64()] -= by }
-        if is_pointer(attributes.word) { attributes = Term { word: attributes.word - by } }
-        if is_pointer(compile.word) { compile = Term { word: compile.word - by } }
     }
     if known is .Some(k) { for i in 0..funs { vm.world.lambdas[l.lambdas.to_u64() + i] = lambdas[i] } } else if funs > 0 {
         vm.world.lambdas.append_copy(lambdas)
@@ -220,13 +220,16 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     let exports: Vec<u32> = []
     for t in targets { exports.push(t.0) }
     let new = Loaded {
-        name: l.module, code: room.from.code, code_end: room.to.code, functions: room.from.functions.to_u64(), functions_end: room.to.functions.to_u64(), attributes, compile, md5: move digest, path: path.clone(),
+        name: l.module, code: room.from.code, code_end: room.to.code, functions: room.from.functions.to_u64(), functions_end: room.to.functions.to_u64(), attributes: move attributes, compile: move compile, md5: move digest, path: path.clone(),
         exports: move exports, foreign: std.mem.replace(mut l.foreign, []), lambdas: l.lambdas, lambdas_end: l.lambdas + funs.to_u32(), literals: there,
     }
     if l.unit.to_u64() == vm.world.modules.len() { vm.world.modules.push(move new) } else {
         vm.world.modules[l.unit.to_u64()] = move new
         let _ = vm.world.free_units.try_pop()
     }
+    // Without a gate the interpreter cannot suspend to bind hosted stubs.
+    // Bind this module's own declarations while the loader still owns World.
+    if !vm.world.has_gate && m.atoms.names[0] == "prim_tty" { load_terminal(mut vm, l.unit) }
     Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, on_load: l.on_load }
 }
 
@@ -251,12 +254,6 @@ priv fn module_md5(m: beam.Module, file: [u8]) -> Vec<u8> {
         }
     }
     md5(all)
-}
-
-/// A chunk that holds one term. `[]` if there is none.
-priv fn chunk_term(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], name: [u8]) -> Term {
-    let .Some(bytes) = m.chunk(file, name) else { return NIL }
-    read_literal(mut vm, mut l, bytes) ?? NIL
 }
 
 priv fn read_literal(mut vm: Vm, mut l: Loader, bytes: [u8]) -> Option<Term> {
@@ -481,8 +478,8 @@ priv fn layout(mut vm: Vm, mut l: Loader, file: [u8]) -> Layout fails { LoadErro
     let t = constant_term(mut l, x, file)?
     let how = Layout { little: false, signed: false }
     for flag in l.heap.items(t) ?? [] {
-        if flag.is(LITTLE) || flag.is(NATIVE) { how.little = true }
-        if flag.is(SIGNED) { how.signed = true }
+        if flag.is(vm.core.atoms.ids.id(LITTLE)) || flag.is(vm.core.atoms.ids.id(NATIVE)) { how.little = true }
+        if flag.is(vm.core.atoms.ids.id(SIGNED)) { how.signed = true }
     }
     how
 }
@@ -628,16 +625,16 @@ priv fn built_in(mut vm: Vm, mut l: Loader, file: [u8], fail_at: u32, arity: u64
     for i in 0..arity + 1 { o[i] = value(mut vm, mut l, file)? }
     let e = vm.world.exports[export.to_u64()]
     if e.arity.to_u64() != arity { fail wrong(l) }
-    if e.module == ERLANG && arity == 2 {
+    if e.module == vm.core.atoms.ids.id(ERLANG) && arity == 2 {
         match vm.core.atoms.name(e.function) {
             "+" => return .Add { a: o[0], b: o[1], to: o[2], miss: fail_at }
             "-" => return .Subtract { a: o[0], b: o[1], to: o[2], miss: fail_at }
             _ => {}
         }
     }
-    if e.module == ERLANG && arity == 0 && vm.core.atoms.name(e.function) == "self" { return .Me { to: o[0] } }
+    if e.module == vm.core.atoms.ids.id(ERLANG) && arity == 0 && vm.core.atoms.name(e.function) == "self" { return .Me { to: o[0] } }
     let .Native(native) = vm.world.target_of(e) else { return .Absent { export } }
-    if e.module == ERLANG && arity == 2 {
+    if e.module == vm.core.atoms.ids.id(ERLANG) && arity == 2 {
         let what: Option<WholeOp> = match vm.core.atoms.name(e.function) {
             "*" => .Some(.Multiply)
             "div" => .Some(.Quotient)
@@ -663,7 +660,7 @@ priv fn import_at(mut vm: Vm, mut l: Loader) -> u32 fails { LoadError } {
     let n = number(mut l)?
     if n >= l.imports.len() { fail wrong(l) }
     let e = vm.world.exports[l.imports[n].to_u64()]
-    if e.module != ERLANG { return l.imports[n] }
+    if e.module != vm.core.atoms.ids.id(ERLANG) { return l.imports[n] }
     // For the BEAM these are instructions where a module calls them, so nobody who traces calls sees them there. Here such a call has an export
     // of its own, which no mark changes.
     match (vm.core.atoms.name(e.function), e.arity) {

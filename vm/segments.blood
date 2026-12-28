@@ -197,7 +197,7 @@ priv fn build_bits(world: World, mut core: Core, mut p: Process, at: u64, n: u64
     if n > 0 && world.segments[at].kind is .Append { first = 1 }
     for i in at + first..at + n {
         total += segment_bits(world, mut core, mut p, world.segments[i])?
-        if total > MAX_BITS { return core.fail(atom(SYSTEM_LIMIT)) }
+        if total > MAX_BITS { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     }
     let to = if first == 1 {
         let s = world.segments[at]
@@ -231,12 +231,12 @@ priv fn bad_segment<T>(world: World, mut core: Core, mut p: Process, s: Segment,
     let cause = p.heap.tuple([count(s.number.to_u64()), atom(core.atoms.intern(kind)), atom(core.atoms.intern(wrong)), value])
     let unique = true
     let entries = [
-        Entry { key: atom(CAUSE), value: cause },
+        Entry { key: atom(core.atoms.ids.id(CAUSE)), value: cause },
         Entry { key: atom(core.atoms.intern("function")), value: atom(core.atoms.intern("format_bs_fail")) },
-        Entry { key: atom(MODULE), value: atom(ERL_ERTS_ERRORS) },
+        Entry { key: atom(core.atoms.ids.id(MODULE)), value: atom(core.atoms.ids.id(ERL_ERTS_ERRORS)) },
     ]
     let map = map_of(world, core, mut p.heap, entries.to_vec(), mut unique)
-    core.failure.about = .Some(p.heap.tuple([atom(ERROR_INFO), map]))
+    core.failure.about = .Some(p.heap.tuple([atom(core.atoms.ids.id(ERROR_INFO)), map]))
     .None
 }
 
@@ -257,12 +257,12 @@ priv fn segment_bits(world: World, mut core: Core, mut p: Process, s: Segment) -
     let size = get(world, core, p, s.size)
     if size.as_count() is .Some(n) {
         let .Some(bits) = times(n, s.unit) else {
-            let _ = core.fail(atom(SYSTEM_LIMIT))
+            let _ = core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
             return .None
         }
         return .Some(bits)
     }
-    if p.heap.is_kind(size, KIND_POSITIVE) { let _ = core.fail(atom(SYSTEM_LIMIT)) }
+    if p.heap.is_kind(size, KIND_POSITIVE) { let _ = core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     bad_segment(world, mut core, mut p, s, "size", size)
 }
 

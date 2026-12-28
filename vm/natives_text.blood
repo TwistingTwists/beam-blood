@@ -105,13 +105,13 @@ priv fn native_atom_to_list(world: World, mut core: Core, mut p: Process, move a
 
 priv fn native_atom_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let text = std.bytes.of_str(core.atoms.name(a.a.as_atom()?))
-    if a.b.is(LATIN1) { return .Some(p.heap.binary(to_latin1(text)?)) }
-    if !a.b.is(UTF8) && !a.b.is(UNICODE) { return .None }
+    if a.b.is(core.atoms.ids.id(LATIN1)) { return .Some(p.heap.binary(to_latin1(text)?)) }
+    if !a.b.is(core.atoms.ids.id(UTF8)) && !a.b.is(core.atoms.ids.id(UNICODE)) { return .None }
     .Some(p.heap.binary(text))
 }
 
 priv fn make_atom(world: World, mut core: Core, mut p: Process, text: [u8], existing: bool) -> Option<Term> {
-    if characters(text) > MAX_ATOM { return if existing { .None } else { core.fail(atom(SYSTEM_LIMIT)) } }
+    if characters(text) > MAX_ATOM { return if existing { .None } else { core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) } }
     let name = (try std.text.from_utf8_slice(text)).ok()?
     .Some(atom(if existing { core.atoms.find(name)? } else { core.atoms.intern(name) }))
 }
@@ -119,13 +119,13 @@ priv fn make_atom(world: World, mut core: Core, mut p: Process, text: [u8], exis
 priv fn native_list_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, list_text(p.heap, a.a, 0x10ffff)?, false) }
 priv fn native_list_to_existing_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, list_text(p.heap, a.a, 0x10ffff)?, true) }
 
-priv fn encoded_text(p: Process, a: Args) -> Option<Vec<u8>> {
+priv fn encoded_text(ids: AtomLayout, p: Process, a: Args) -> Option<Vec<u8>> {
     let bytes = p.heap.binary_bytes(a.a)?
-    if a.b.is(LATIN1) { return .Some(from_latin1(bytes)) }
-    if a.b.is(UTF8) || a.b.is(UNICODE) { .Some(move bytes) } else { .None }
+    if a.b.is(ids.id(LATIN1)) { return .Some(from_latin1(bytes)) }
+    if a.b.is(ids.id(UTF8)) || a.b.is(ids.id(UNICODE)) { .Some(move bytes) } else { .None }
 }
-priv fn native_binary_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(p, a)?, false) }
-priv fn native_binary_to_existing_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(p, a)?, true) }
+priv fn native_binary_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(core.atoms.ids, p, a)?, false) }
+priv fn native_binary_to_existing_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(core.atoms.ids, p, a)?, true) }
 
 // ---- integers
 
@@ -147,7 +147,7 @@ priv fn native_binary_to_integer(world: World, mut core: Core, mut p: Process, m
     if p.heap.binary_bytes(a.a) is .Some(bytes) && as_base(a.b) is .Some(base) {
         if Big.parse(bytes, base) is .Some(n) { return .Some(p.heap.big(n)) }
         // Too many digits: the Erlang part finds out what is wrong with them.
-        if bytes.len() > MAX_BIG_WORDS * 8 { return .Some(atom(BIG)) }
+        if bytes.len() > MAX_BIG_WORDS * 8 { return .Some(atom(core.atoms.ids.id(BIG))) }
     }
     .Some(atom(BADARG))
 }
@@ -169,7 +169,7 @@ priv fn native_list_to_integer(world: World, mut core: Core, mut p: Process, mov
         let value = p.heap.big(n)
         return .Some(p.heap.tuple([value, t]))
     }
-    .Some(atom(if text.len() > MAX_BIG_WORDS * 8 { BIG } else { core.atoms.intern("no_integer") }))
+    .Some(atom(if text.len() > MAX_BIG_WORDS * 8 { core.atoms.ids.id(BIG) } else { core.atoms.intern("no_integer") }))
 }
 
 // ---- floats
@@ -186,14 +186,14 @@ priv fn float_text(world: World, mut core: Core, mut p: Process, t: Term, option
     let compact = false
     let short = false
     for o in p.heap.items(or_nil(options))? {
-        if o.is(COMPACT) { compact = true } else if o.is(SHORT) { short = true } else {
+        if o.is(core.atoms.ids.id(COMPACT)) { compact = true } else if o.is(core.atoms.ids.id(SHORT)) { short = true } else {
             if !p.heap.is_tuple(o) || p.heap.size(o) != 2 { return .None }
             let n = p.heap.field(o, 1).as_count()?
-            if p.heap.field(o, 0).is(DECIMALS) {
+            if p.heap.field(o, 0).is(core.atoms.ids.id(DECIMALS)) {
                 if n > 253 { return .None }
                 decimals = .Some(n)
                 short = false
-            } else if p.heap.field(o, 0).is(SCIENTIFIC) {
+            } else if p.heap.field(o, 0).is(core.atoms.ids.id(SCIENTIFIC)) {
                 if n > 249 { return .None }
                 digits = n
                 decimals = .None
@@ -460,12 +460,12 @@ priv fn valid_prefix(bytes: [u8]) -> (u64, bool) {
 }
 
 /// What the BEAM answers unless it is started with `+pc unicode`.
-priv fn native_printable_range(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(LATIN1)) }
+priv fn native_printable_range(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.ids.id(LATIN1))) }
 
 /// Encodings other than Latin-1 and UTF-8 are left to the Erlang part of the module, as on the BEAM.
 priv fn characters_of(world: World, mut core: Core, mut p: Process, a: Args, as_list: bool) -> Option<Term> {
-    let latin1 = a.b.is(LATIN1)
-    if !latin1 && !a.b.is(UNICODE) && !a.b.is(UTF8) {
+    let latin1 = a.b.is(core.atoms.ids.id(LATIN1))
+    if !latin1 && !a.b.is(core.atoms.ids.id(UNICODE)) && !a.b.is(core.atoms.ids.id(UTF8)) {
         let module = core.atoms.intern("unicode")
         let function = core.atoms.intern(if as_list { "characters_to_list_int" } else { "characters_to_binary_int" })
         core.failure.go = .Some(world.named(module, function, 2))
@@ -477,7 +477,7 @@ priv fn characters_of(world: World, mut core: Core, mut p: Process, a: Args, as_
     .Some(match end {
         .All => done
         .Bad(rest) => p.heap.tuple([atom(ERROR), done, rest])
-        .Partial(rest) => p.heap.tuple([atom(INCOMPLETE), done, rest])
+        .Partial(rest) => p.heap.tuple([atom(core.atoms.ids.id(INCOMPLETE)), done, rest])
         .NotData => return .None
     })
 }

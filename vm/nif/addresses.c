@@ -1,8 +1,10 @@
 #include "addresses.h"
 #include <arpa/inet.h>
-#include <net/if.h>
 #include <string.h>
 #include <sys/un.h>
+#ifdef __linux__
+#include <linux/if.h>
+#endif
 #ifdef __APPLE__
 #include <net/if_dl.h>
 #include <net/if_types.h>
@@ -78,7 +80,7 @@ bool read_v4(ErlNifEnv *env, ERL_NIF_TERM t, struct in_addr *to)
     to->s_addr = htonl((uint32_t)n[0] << 24 | (uint32_t)n[1] << 16 | (uint32_t)n[2] << 8 | (uint32_t)n[3]);
     return true;
 }
-static bool read_v6(ErlNifEnv *env, ERL_NIF_TERM t, struct in6_addr *to)
+bool read_v6(ErlNifEnv *env, ERL_NIF_TERM t, struct in6_addr *to)
 {
     int n[8];
     if (t == name(env, "any")) return *to = in6addr_any, true;
@@ -145,7 +147,7 @@ ERL_NIF_TERM write_v4(ErlNifEnv *env, const struct in_addr *a)
     for (int i = 0; i < 4; i++) all[i] = enif_make_uint(env, b[i]);
     return enif_make_tuple_from_array(env, all, 4);
 }
-static ERL_NIF_TERM write_v6(ErlNifEnv *env, const struct in6_addr *a)
+ERL_NIF_TERM write_v6(ErlNifEnv *env, const struct in6_addr *a)
 {
     ERL_NIF_TERM all[8];
     for (int i = 0; i < 8; i++) all[i] = enif_make_uint(env, (unsigned)a->s6_addr[2 * i] << 8 | a->s6_addr[2 * i + 1]);
@@ -205,18 +207,25 @@ ERL_NIF_TERM write_address(ErlNifEnv *env, const struct sockaddr *a, size_t size
 
 #ifndef __APPLE__
 #define IFF_OACTIVE 0
-#define IFF_SIMPLEX 0
 #define IFF_LINK0 0
 #define IFF_LINK1 0
 #define IFF_LINK2 0
 #endif
+#ifdef __linux__
+#define LINUX_FLAG(bit) (bit)
+#else
+#define LINUX_FLAG(bit) 0
+#endif
 const struct Flag interface_flags[] = {
     {"up", IFF_UP}, {"broadcast", IFF_BROADCAST}, {"debug", IFF_DEBUG}, {"loopback", IFF_LOOPBACK}, {"pointopoint", IFF_POINTOPOINT},
     {"notrailers", IFF_NOTRAILERS}, {"knowsepoch", 0}, {"running", IFF_RUNNING}, {"noarp", IFF_NOARP}, {"promisc", IFF_PROMISC}, {"allmulti", IFF_ALLMULTI},
-    {"lower_up", 0}, {"dormant", 0}, {"echo", 0}, {"oactive", IFF_OACTIVE}, {"simplex", IFF_SIMPLEX}, {"link0", IFF_LINK0}, {"link1", IFF_LINK1},
-    {"link2", IFF_LINK2}, {"multicast", IFF_MULTICAST}, {"master", 0}, {"slave", 0}, {"portsel", 0}, {"automedia", 0}, {"dynamic", 0}, {"monitor", 0},
+    {"lower_up", LINUX_FLAG(IFF_LOWER_UP)}, {"dormant", LINUX_FLAG(IFF_DORMANT)}, {"echo", LINUX_FLAG(IFF_ECHO)},
+    {"oactive", IFF_OACTIVE}, {"simplex", IFF_SIMPLEX}, {"link0", IFF_LINK0}, {"link1", IFF_LINK1}, {"link2", IFF_LINK2},
+    {"master", LINUX_FLAG(IFF_MASTER)}, {"slave", LINUX_FLAG(IFF_SLAVE)}, {"multicast", IFF_MULTICAST},
+    {"portsel", LINUX_FLAG(IFF_PORTSEL)}, {"automedia", LINUX_FLAG(IFF_AUTOMEDIA)}, {"dynamic", LINUX_FLAG(IFF_DYNAMIC)}, {"monitor", 0},
     {"staticarp", 0}, {"dying", 0}, {"renaming", 0}, {"nogroup", 0}, {"private", 0}, {"dhcprunning", 0}, {"ppromisc", 0}, {"cantconfig", 0},
 };
+#undef LINUX_FLAG
 const size_t interface_flag_count = sizeof interface_flags / sizeof *interface_flags;
 
 ERL_NIF_TERM write_flags(ErlNifEnv *env, const struct Flag *all, size_t n, int64_t set, bool rest)

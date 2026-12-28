@@ -45,14 +45,16 @@ priv fn native_iterator_next(world: World, mut core: Core, mut p: Process, move 
     if a.a.is(NONE) || p.heap.is_tuple(a.a) && p.heap.size(a.a) == 3 { return .Some(a.a) }
     if !a.a.is_cons() { return .None }
     let (path, map) = (p.heap.head(a.a), p.heap.tail(a.a))
-    native_map_next(world, mut core, mut p, Args { a: path, b: map, c: atom(NONE), ..a })
+    // The third argument selects iterator mode. `none` is its end marker.
+    let mode = atom(core.atoms.intern("iterator"))
+    native_map_next(world, mut core, mut p, Args { a: path, b: map, c: mode, ..a })
 }
 
-priv fn native_unicode_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_characters_to_list(world, mut core, mut p, Args { b: atom(UTF8), ..a }) }
-priv fn native_unicode_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_characters_to_binary(world, mut core, mut p, Args { b: atom(UTF8), ..a }) }
+priv fn native_unicode_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_characters_to_list(world, mut core, mut p, Args { b: atom(core.atoms.ids.id(UTF8)), ..a }) }
+priv fn native_unicode_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { native_characters_to_binary(world, mut core, mut p, Args { b: atom(core.atoms.ids.id(UTF8)), ..a }) }
 priv fn native_recode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if a.c.is(UTF8) || a.c.is(UNICODE) { return native_characters_to_binary(world, mut core, mut p, a) }
-    if !a.c.is(LATIN1) { return .None }
+    if a.c.is(core.atoms.ids.id(UTF8)) || a.c.is(core.atoms.ids.id(UNICODE)) { return native_characters_to_binary(world, mut core, mut p, a) }
+    if !a.c.is(core.atoms.ids.id(LATIN1)) { return .None }
     let made = native_characters_to_list(world, mut core, mut p, a)?
     let bytes: Vec<u8> = []
     let t = made
@@ -68,15 +70,15 @@ priv fn native_recode(world: World, mut core: Core, mut p: Process, move a: Args
 priv fn native_console_print(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let text = io_bytes(p.heap, a.a)?
     core.output.push_bytes(text)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 
-priv fn native_console_flush(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(OK)) }
+priv fn native_console_flush(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.ids.id(OK))) }
 
 /// `{ok, Path}`.
 priv fn native_directory(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let path = character_list(mut p.heap, std.bytes.of_str(core.directory), NIL)
-    .Some(p.heap.tuple([atom(OK), path]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), path]))
 }
 
 /// Whether to pad, and the characters for 62 and 63. No options are those of the standard.

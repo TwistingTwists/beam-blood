@@ -6,7 +6,7 @@ namespace vm
 /// A module a program has as a binary.
 priv struct Brought { number: u64, module: u32, path: str, bytes: Vec<u8> }
 
-priv fn install_modules(mut vm: Vm) {
+priv fn install_code_server(mut vm: Vm) {
     let m = "code"
     vm.act(m, "ensure_loaded", 1, act_ensure_loaded)
     vm.act(m, "ensure_modules_loaded", 1, act_ensure_all_loaded)
@@ -19,6 +19,10 @@ priv fn install_modules(mut vm: Vm) {
     vm.native(m, "all_loaded", 0, native_all_loaded)
     vm.native(m, "is_loaded", 1, native_is_loaded)
     vm.native("code_server", "is_loaded", 1, native_is_loaded)
+}
+
+priv fn install_modules(mut vm: Vm) {
+    if !vm.world.booted { install_code_server(mut vm) }
     vm.native("erlang", "loaded", 0, native_loaded)
     vm.act("erlang", "load_nif", 2, act_load_nif)
 }
@@ -49,7 +53,7 @@ priv fn load_again(mut core: Core, mut p: Process, cx: actor.Context<Process, Me
 }
 priv fn act_ensure_loaded(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let module = a.a.as_atom()?
-    if p.asking == 0 && world.module_index.contains(module) { return .Some(p.heap.tuple([atom(MODULE), a.a])) }
+    if p.asking == 0 && world.module_index.contains(module) { return .Some(p.heap.tuple([atom(core.atoms.ids.id(MODULE)), a.a])) }
     load_again(mut core, mut p, cx, module)
 }
 /// One after the other: after each the call starts over.
@@ -60,14 +64,14 @@ priv fn act_ensure_all_loaded(world: World, mut core: Core, mut p: Process, mut 
     for m in names {
         if world.module_index.contains(m) { continue }
         if world.missing.contains(m) {
-            without.push(p.heap.tuple([atom(m), atom(NOFILE)]))
+            without.push(p.heap.tuple([atom(m), atom(core.atoms.intern("nofile"))]))
             continue
         }
         if hatching_at(core, m) is .Some(i) { core.hatching[i].waiting.push(Waiter { process: p.me, number: 0 }) } else { core.requests.push(Request { from: cx.self_pid(), what: .Module(m) }) }
         p.pause = true
         return .None
     }
-    if without.is_empty() { return .Some(atom(OK)) }
+    if without.is_empty() { return .Some(atom(core.atoms.ids.id(OK))) }
     let list = p.heap.list(without, NIL)
     .Some(p.heap.tuple([atom(ERROR), list]))
 }
@@ -98,7 +102,7 @@ priv fn load_brought(mut vm: Vm, mut p: Process) {
             vm.core.hatching[i].waiting.push(Waiter { process: p.me, number: b.number })
             continue
         }
-        let t = if done is .Ok(_) { p.heap.tuple([atom(MODULE), atom(b.module)]) } else { p.heap.tuple([atom(ERROR), atom(BADFILE)]) }
+        let t = if done is .Ok(_) { p.heap.tuple([atom(vm.core.atoms.ids.id(MODULE)), atom(b.module)]) } else { p.heap.tuple([atom(ERROR), atom(vm.core.atoms.ids.id(BADFILE))]) }
         p.keep(0, t)
     }
 }
@@ -114,9 +118,9 @@ pub fn Vm.answer_load(mut vm: Vm, from: actor.Pid, number: Option<u64>, outcome:
 }
 
 /// Whether the host has loaded a module as [[Want.File]] or [[Want.Again]] asks, and which.
-fn Vm.loaded(vm: Vm, number: u64, module: Result<u32, LoadFailure>) -> Message {
+fn Vm.loaded(mut vm: Vm, number: u64, module: Result<u32, LoadFailure>) -> Message {
     let h = Heap.new()
-    let t = match module { .Ok(m) => h.tuple([atom(MODULE), atom(m)]), .Err(.NoFile) => h.tuple([atom(ERROR), atom(NOFILE)]), .Err(.BadFile) => h.tuple([atom(ERROR), atom(BADFILE)]), .Err(.OnLoad) => h.tuple([atom(ERROR), atom(ON_LOAD_FAILURE)]) }
+    let t = match module { .Ok(m) => h.tuple([atom(vm.core.atoms.ids.id(MODULE)), atom(m)]), .Err(.NoFile) => h.tuple([atom(ERROR), atom(vm.core.atoms.intern("nofile"))]), .Err(.BadFile) => h.tuple([atom(ERROR), atom(vm.core.atoms.ids.id(BADFILE))]), .Err(.OnLoad) => h.tuple([atom(ERROR), atom(vm.core.atoms.intern("on_load_failure"))]) }
     .Answer { number, answer: h.export_flat(t) }
 }
 @derive(Copy)
@@ -192,7 +196,7 @@ priv fn native_all_loaded(world: World, mut core: Core, mut p: Process, move a: 
 priv fn native_is_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let .Some(i) = world.module_index.lookup(a.a.as_atom()?) else { return .Some(truth(false)) }
     let path = character_list(mut p.heap, std.bytes.of_str(world.modules[i.to_u64()].path), NIL)
-    .Some(p.heap.tuple([atom(FILE), path]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(FILE)), path]))
 }
 priv fn native_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let all: Vec<Term> = []

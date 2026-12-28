@@ -92,8 +92,8 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let module = a.a.as_atom()?
     let function = a.b.as_atom()?
     let arity = p.heap.length(a.c)?
-    if arity > 255 { return core.fail(atom(SYSTEM_LIMIT)) }
-    if is_full(world, mut core, mut p, mut cx) { return core.fail(atom(SYSTEM_LIMIT)) }
+    if arity > 255 { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
+    if is_full(world, mut core, mut p, mut cx) { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     let Birth { link, urgent, monitor, priority, settings, reply, on_success, .. } = move how
     let q = process_new(world, mut core, BEGIN)
     let arguments = p.heap.copy_to(mut q.heap.own, a.c)
@@ -119,7 +119,7 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e
             not_begun(mut core, mut p.heap, move q)
-            return core.fail(atom(SYSTEM_LIMIT))
+            return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
         }
     }
     cx.charge((10 + words / 16).to_u32())
@@ -132,7 +132,7 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let r = if monitor is .Some(w) { add_watch(mut p, reference, pid, NO_NAME, w) } else if reply.is_some() { p.heap.reference(reference, 0) } else { return .Some(t) }
     let .Some(tag) = reply else { return .Some(p.heap.tuple([t, r])) }
     if on_success {
-        let m = p.heap.tuple([tag, r, atom(OK), t])
+        let m = p.heap.tuple([tag, r, atom(core.atoms.ids.id(OK)), t])
         p.inbox.push(m)
     }
     .Some(r)
@@ -152,31 +152,31 @@ priv fn add_watch(mut p: Process, reference: u64, target: u64, name: u32, how: W
 priv fn act_spawn(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth.new()) }
 priv fn act_spawn_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { link: true, ..Birth.new() }) }
 /// A process that belongs to the runtime system. Only what asks for that sees a difference.
-priv fn act_spawn_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { settings: [Setting { name: SYSTEM, value: 1 }].to_vec(), ..Birth.new() }) }
+priv fn act_spawn_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { settings: [Setting { name: core.atoms.ids.id(SYSTEM), value: 1 }].to_vec(), ..Birth.new() }) }
 priv fn act_spawn_opt(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let how = Birth.new()
-    let .Some(all) = p.heap.items(a.d) else { return core.because(BADOPT) }
-    for o in all { if birth_option(world, core, p.heap, mut how, o).is_none() { return core.because(BADOPT) } }
+    let .Some(all) = p.heap.items(a.d) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    for o in all { if birth_option(world, core, p.heap, mut how, o).is_none() { return core.because(core.atoms.ids.id(BADOPT)) } }
     give_birth(world, mut core, mut p, mut cx, a, move how)
 }
 
 /// Reads one option of `spawn_opt/4`. `None` if there is no such.
 priv fn birth_option(world: World, core: Core, h: Heap, mut how: Birth, o: Term) -> Option<()> {
-    if o.is(LINK) { how.link = true } else if o.is(MONITOR) { how.monitor = .Some(PLAIN) } else {
+    if o.is(core.atoms.ids.id(LINK)) { how.link = true } else if o.is(core.atoms.ids.id(MONITOR)) { how.monitor = .Some(PLAIN) } else {
         if !h.is_tuple(o) || h.size(o) != 2 { return .None }
         let name = h.field(o, 0).as_atom()?
         let value = h.field(o, 1)
         match name {
-            LINK => {
+            key_id if key_id == core.atoms.ids.id(LINK) => {
                 how.link = true
-                how.urgent = is_urgent(h, value)?
+                how.urgent = is_urgent(core.atoms.ids, h, value)?
             }
-            MONITOR => how.monitor = .Some(watching_options(h, value)?)
-            PRIORITY => {
-                if !(value.is(LOW) || value.is(NORMAL) || value.is(HIGH) || value.is(MAX)) { return .None }
+            key_id if key_id == core.atoms.ids.id(MONITOR) => how.monitor = .Some(watching_options(core.atoms.ids, h, value)?)
+            key_id if key_id == core.atoms.ids.id(PRIORITY) => {
+                if !(value.is(core.atoms.ids.id(LOW)) || value.is(NORMAL) || value.is(core.atoms.ids.id(HIGH)) || value.is(core.atoms.ids.id(MAX))) { return .None }
                 how.priority = value.as_atom()?
             }
-            MIN_HEAP_SIZE | MIN_BIN_VHEAP_SIZE | MAX_HEAP_SIZE | FULLSWEEP_AFTER | MESSAGE_QUEUE_DATA | ASYNC_DIST => for s in settings_of(world, core, h, name, value)? { how.settings.push(s) }
+            key_id if key_id == core.atoms.ids.id(MIN_HEAP_SIZE) || key_id == core.atoms.ids.id(MIN_BIN_VHEAP_SIZE) || key_id == core.atoms.ids.id(MAX_HEAP_SIZE) || key_id == core.atoms.ids.id(FULLSWEEP_AFTER) || key_id == core.atoms.ids.id(MESSAGE_QUEUE_DATA) || key_id == ASYNC_DIST => for s in settings_of(world, core, h, name, value)? { how.settings.push(s) }
             _ => {
                 if core.atoms.name(name) != "scheduler" || value.as_count()? > 1 { return .None }
                 how.settings.push(Setting { name, value: value.as_count()? })
@@ -187,20 +187,20 @@ priv fn birth_option(world: World, core: Core, h: Heap, mut how: Birth, o: Term)
 }
 
 /// Reads a list of options that can only have `priority`.
-priv fn is_urgent(h: Heap, list: Term) -> Option<bool> {
+priv fn is_urgent(ids: AtomLayout, h: Heap, list: Term) -> Option<bool> {
     let urgent = false
-    for o in h.items(list)? { if o.is(PRIORITY) { urgent = true } else { return .None } }
+    for o in h.items(list)? { if o.is(ids.id(PRIORITY)) { urgent = true } else { return .None } }
     .Some(urgent)
 }
 
 /// Reads the options of `spawn_request/4`. False if there is one it does not have. `None` if this is no list.
 priv fn request_options(world: World, core: Core, h: Heap, mut how: Birth, list: Term) -> Option<bool> {
     let good = true
-    how.reply = .Some(atom(SPAWN_REPLY))
+    how.reply = .Some(atom(core.atoms.ids.id(SPAWN_REPLY)))
     // Those behind a bad one still say what becomes of the answer.
     for o in h.items(list)? {
         let value = if h.is_tuple(o) && h.size(o) == 2 { h.field(o, 1) } else { NIL }
-        if !value.is_nil() && h.field(o, 0).is(REPLY_TAG) { how.reply = .Some(value) } else if !value.is_nil() && h.field(o, 0).is(REPLY) {
+        if !value.is_nil() && h.field(o, 0).is(core.atoms.ids.id(REPLY_TAG)) { how.reply = .Some(value) } else if !value.is_nil() && h.field(o, 0).is(core.atoms.ids.id(REPLY)) {
             let name = core.atoms.name(value.as_atom() ?? UNDEFINED)
             if !(name == "yes" || name == "no" || name == "error_only" || name == "success_only") {
                 good = false
@@ -218,7 +218,7 @@ priv fn no_birth(mut core: Core, mut p: Process, how: Birth, why: u32) -> Term {
     core.unique += 1
     let r = p.heap.reference(core.unique, 0)
     if how.on_error {
-        let m = p.heap.tuple([how.reply ?? atom(SPAWN_REPLY), r, atom(ERROR), atom(why)])
+        let m = p.heap.tuple([how.reply ?? atom(core.atoms.ids.id(SPAWN_REPLY)), r, atom(ERROR), atom(why)])
         p.inbox.push(m)
     }
     r
@@ -229,9 +229,9 @@ priv fn no_birth(mut core: Core, mut p: Process, how: Birth, why: u32) -> Term {
 priv fn act_spawn_request(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let how = Birth.new()
     if a.a.as_atom().is_none() || a.b.as_atom().is_none() || p.heap.length(a.c).is_none() { return .Some(atom(BADARG)) }
-    let .Some(good) = request_options(world, core, p.heap, mut how, a.d) else { return .Some(atom(BADOPT)) }
-    if !good { return .Some(no_birth(mut core, mut p, how, BADOPT)) }
-    if is_full(world, mut core, mut p, mut cx) { return .Some(no_birth(mut core, mut p, how, SYSTEM_LIMIT)) }
+    let .Some(good) = request_options(world, core, p.heap, mut how, a.d) else { return .Some(atom(core.atoms.ids.id(BADOPT))) }
+    if !good { return .Some(no_birth(mut core, mut p, how, core.atoms.ids.id(BADOPT))) }
+    if is_full(world, mut core, mut p, mut cx) { return .Some(no_birth(mut core, mut p, how, core.atoms.ids.id(SYSTEM_LIMIT))) }
     give_birth(world, mut core, mut p, mut cx, a, move how)
 }
 
@@ -241,7 +241,7 @@ priv fn act_spawn_far(world: World, mut core: Core, mut p: Process, mut cx: acto
     let how = Birth.new()
     if !a.a.is_atom() || !p.heap.is_tuple(a.b) || p.heap.size(a.b) != 3 || !p.heap.field(a.b, 0).is_atom() || !p.heap.field(a.b, 1).is_atom() || p.heap.length(p.heap.field(a.b, 2)).is_none() { return .Some(atom(BADARG)) }
     let .Some(good) = request_options(world, core, p.heap, mut how, a.c) else { return .Some(atom(BADARG)) }
-    let r = no_birth(mut core, mut p, how, if good { NOCONNECTION } else { BADOPT })
+    let r = no_birth(mut core, mut p, how, if good { core.atoms.ids.id(NOCONNECTION) } else { core.atoms.ids.id(BADOPT) })
     .Some(if core.atoms.name(a.d.as_atom() ?? UNDEFINED) == "spawn_opt" { p.heap.tuple([r, truth(how.monitor.is_some())]) } else { r })
 }
 /// Every request has been answered before anybody can abandon it.
@@ -253,17 +253,17 @@ fn Core.because(mut core: Core, cause: u32) -> Option<Term> {
     .None
 }
 
-priv fn watching_options(h: Heap, list: Term) -> Option<Watching> {
+priv fn watching_options(ids: AtomLayout, h: Heap, list: Term) -> Option<Watching> {
     let w = PLAIN
     for o in h.items(list)? {
-        if o.is(PRIORITY) {
+        if o.is(ids.id(PRIORITY)) {
             w.urgent = true
             continue
         }
         if !h.is_tuple(o) || h.size(o) != 2 { return .None }
         let value = h.field(o, 1)
-        if h.field(o, 0).is(TAG) { w.tag = .Some(value) } else if h.field(o, 0).is(ALIAS) {
-            w.alias = if value.is(EXPLICIT_UNALIAS) { .Explicit } else if value.is(DEMONITOR) { .Demonitor } else if value.is(REPLY_DEMONITOR) { .ReplyDemonitor } else { return .None }
+        if h.field(o, 0).is(ids.id(TAG)) { w.tag = .Some(value) } else if h.field(o, 0).is(ALIAS) {
+            w.alias = if value.is(ids.id(EXPLICIT_UNALIAS)) { .Explicit } else if value.is(ids.id(DEMONITOR)) { .Demonitor } else if value.is(ids.id(REPLY_DEMONITOR)) { .ReplyDemonitor } else { return .None }
         } else { return .None }
     }
     .Some(w)
@@ -289,39 +289,39 @@ priv fn heap_size_for(n: u64) -> u64 {
 /// The settings that a flag with this value stands for. `None` if it cannot have it.
 priv fn settings_of(world: World, core: Core, h: Heap, name: u32, value: Term) -> Option<Vec<Setting>> {
     let word = match name {
-        MIN_HEAP_SIZE => heap_size_for(value.as_count()?)
-        MIN_BIN_VHEAP_SIZE => std.num.max(heap_size_for(value.as_count()?), 46_422)
-        FULLSWEEP_AFTER => std.num.min(value.as_count()?, 65_535)
-        MESSAGE_QUEUE_DATA => if value.is(ON_HEAP) || value.is(OFF_HEAP) { value.word } else { return .None }
-        SAVE_CALLS => {
+        key_id if key_id == core.atoms.ids.id(MIN_HEAP_SIZE) => heap_size_for(value.as_count()?)
+        key_id if key_id == core.atoms.ids.id(MIN_BIN_VHEAP_SIZE) => std.num.max(heap_size_for(value.as_count()?), 46_422)
+        key_id if key_id == core.atoms.ids.id(FULLSWEEP_AFTER) => std.num.min(value.as_count()?, 65_535)
+        key_id if key_id == core.atoms.ids.id(MESSAGE_QUEUE_DATA) => if value.is(core.atoms.ids.id(ON_HEAP)) || value.is(core.atoms.ids.id(OFF_HEAP)) { value.word } else { return .None }
+        key_id if key_id == core.atoms.ids.id(SAVE_CALLS) => {
             let n = value.as_count()?
             if n > 10_000 { return .None }
             n
         }
-        SENSITIVE | ASYNC_DIST => {
+        key_id if key_id == core.atoms.ids.id(SENSITIVE) || key_id == ASYNC_DIST => {
             let _ = as_truth(value)?
             value.word
         }
-        ERROR_HANDLER => {
+        key_id if key_id == core.atoms.ids.id(ERROR_HANDLER) => {
             let _ = value.as_atom()?
             value.word
         }
-        MAX_HEAP_SIZE => {
+        key_id if key_id == core.atoms.ids.id(MAX_HEAP_SIZE) => {
             let found: Vec<Setting> = []
             if h.is_map(value) {
                 for e in h.entries(value) {
                     let v = e.value
                     match e.key.as_atom() ?? NO_NAME {
-                        SIZE => found.push(Setting { name: MAX_HEAP_SIZE, value: v.as_count()? })
-                        KILL => found.push(Setting { name: KILL, value: if as_truth(v)? { 1 } else { 0 } })
-                        ERROR_LOGGER => found.push(Setting { name: ERROR_LOGGER, value: if as_truth(v)? { 1 } else { 0 } })
-                        INCLUDE_SHARED_BINARIES => found.push(Setting { name: INCLUDE_SHARED_BINARIES, value: if as_truth(v)? { 1 } else { 0 } })
+                        key_id if key_id == core.atoms.ids.id(SIZE) => found.push(Setting { name: core.atoms.ids.id(MAX_HEAP_SIZE), value: v.as_count()? })
+                        key_id if key_id == core.atoms.ids.id(KILL) => found.push(Setting { name: core.atoms.ids.id(KILL), value: if as_truth(v)? { 1 } else { 0 } })
+                        key_id if key_id == core.atoms.ids.id(ERROR_LOGGER) => found.push(Setting { name: core.atoms.ids.id(ERROR_LOGGER), value: if as_truth(v)? { 1 } else { 0 } })
+                        key_id if key_id == core.atoms.ids.id(INCLUDE_SHARED_BINARIES) => found.push(Setting { name: core.atoms.ids.id(INCLUDE_SHARED_BINARIES), value: if as_truth(v)? { 1 } else { 0 } })
                         _ => {}
                     }
                 }
-            } else { found.push(Setting { name: MAX_HEAP_SIZE, value: value.as_count()? }) }
+            } else { found.push(Setting { name: core.atoms.ids.id(MAX_HEAP_SIZE), value: value.as_count()? }) }
             // Less than a process starts with makes no sense.
-            for s in found { if s.name == MAX_HEAP_SIZE && s.value > 0 && s.value < 233 { return .None } }
+            for s in found { if s.name == core.atoms.ids.id(MAX_HEAP_SIZE) && s.value > 0 && s.value < 233 { return .None } }
             return .Some(move found)
         }
         _ => return .None
@@ -332,19 +332,19 @@ priv fn settings_of(world: World, core: Core, h: Heap, name: u32, value: Term) -
 /// The value of a flag as a program sees it.
 priv fn flag_value(world: World, core: Core, mut p: Process, name: u32) -> Option<Term> {
     .Some(match name {
-        TRAP_EXIT => truth(p.traps_exits)
-        PRIORITY => atom(p.priority)
-        MIN_HEAP_SIZE => count(p.setting(name, 233))
-        MIN_BIN_VHEAP_SIZE => count(p.setting(name, 46_422))
-        FULLSWEEP_AFTER => count(p.setting(name, 65_535))
-        SAVE_CALLS => count(p.setting(name, 0))
-        MESSAGE_QUEUE_DATA => Term { word: p.setting(name, atom(ON_HEAP).word) }
-        ERROR_HANDLER => Term { word: p.setting(name, atom(ERROR_HANDLER).word) }
-        SENSITIVE | ASYNC_DIST => Term { word: p.setting(name, truth(false).word) }
-        MAX_HEAP_SIZE => {
+        key_id if key_id == core.atoms.ids.id(TRAP_EXIT) => truth(p.traps_exits)
+        key_id if key_id == core.atoms.ids.id(PRIORITY) => atom(p.priority)
+        key_id if key_id == core.atoms.ids.id(MIN_HEAP_SIZE) => count(p.setting(name, 233))
+        key_id if key_id == core.atoms.ids.id(MIN_BIN_VHEAP_SIZE) => count(p.setting(name, 46_422))
+        key_id if key_id == core.atoms.ids.id(FULLSWEEP_AFTER) => count(p.setting(name, 65_535))
+        key_id if key_id == core.atoms.ids.id(SAVE_CALLS) => count(p.setting(name, 0))
+        key_id if key_id == core.atoms.ids.id(MESSAGE_QUEUE_DATA) => Term { word: p.setting(name, atom(core.atoms.ids.id(ON_HEAP)).word) }
+        key_id if key_id == core.atoms.ids.id(ERROR_HANDLER) => Term { word: p.setting(name, atom(core.atoms.ids.id(ERROR_HANDLER)).word) }
+        key_id if key_id == core.atoms.ids.id(SENSITIVE) || key_id == ASYNC_DIST => Term { word: p.setting(name, truth(false).word) }
+        key_id if key_id == core.atoms.ids.id(MAX_HEAP_SIZE) => {
             let entries = [
-                Entry { key: atom(ERROR_LOGGER), value: truth(p.setting(ERROR_LOGGER, 1) == 1) }, Entry { key: atom(INCLUDE_SHARED_BINARIES), value: truth(p.setting(INCLUDE_SHARED_BINARIES, 0) == 1) },
-                Entry { key: atom(KILL), value: truth(p.setting(KILL, 1) == 1) }, Entry { key: atom(SIZE), value: count(p.setting(MAX_HEAP_SIZE, 0)) },
+                Entry { key: atom(core.atoms.ids.id(ERROR_LOGGER)), value: truth(p.setting(core.atoms.ids.id(ERROR_LOGGER), 1) == 1) }, Entry { key: atom(core.atoms.ids.id(INCLUDE_SHARED_BINARIES)), value: truth(p.setting(core.atoms.ids.id(INCLUDE_SHARED_BINARIES), 0) == 1) },
+                Entry { key: atom(core.atoms.ids.id(KILL)), value: truth(p.setting(core.atoms.ids.id(KILL), 1) == 1) }, Entry { key: atom(core.atoms.ids.id(SIZE)), value: count(p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)) },
             ].to_vec()
             let unique = true
             map_of(world, core, mut p.heap, move entries, mut unique)
@@ -355,7 +355,7 @@ priv fn flag_value(world: World, core: Core, mut p: Process, name: u32) -> Optio
 
 priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && core.atoms.name(p.heap.field(a.a, 0).as_atom()?) == "monitor_nodes" { return watch_nodes(world, mut core, p, a.b, p.heap.field(a.a, 1)) }
-    let .Some(name) = a.a.as_atom() else { return core.because(BADOPT) }
+    let .Some(name) = a.a.as_atom() else { return core.because(core.atoms.ids.id(BADOPT)) }
     if core.atoms.name(name) == "monitor_nodes" { return watch_nodes(world, mut core, p, a.b, NIL) }
     // Which scheduler it has to stay on, or 0. There is one.
     if core.atoms.name(name) == "scheduler" {
@@ -365,15 +365,15 @@ priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a
         p.set(name, n)
         return .Some(count(old))
     }
-    let .Some(old) = flag_value(world, core, mut p, name) else { return core.because(BADOPT) }
+    let .Some(old) = flag_value(world, core, mut p, name) else { return core.because(core.atoms.ids.id(BADOPT)) }
     match name {
-        TRAP_EXIT => p.traps_exits = as_truth(a.b)?
-        PRIORITY => {
-            if !(a.b.is(LOW) || a.b.is(NORMAL) || a.b.is(HIGH) || a.b.is(MAX)) { return .None }
+        key_id if key_id == core.atoms.ids.id(TRAP_EXIT) => p.traps_exits = as_truth(a.b)?
+        key_id if key_id == core.atoms.ids.id(PRIORITY) => {
+            if !(a.b.is(core.atoms.ids.id(LOW)) || a.b.is(NORMAL) || a.b.is(core.atoms.ids.id(HIGH)) || a.b.is(core.atoms.ids.id(MAX))) { return .None }
             p.priority = a.b.as_atom()?
         }
         _ => {
-            let .Some(all) = settings_of(world, core, p.heap, name, a.b) else { return if name == SAVE_CALLS { core.because(NONE) } else { .None } }
+            let .Some(all) = settings_of(world, core, p.heap, name, a.b) else { return if name == core.atoms.ids.id(SAVE_CALLS) { core.because(NONE) } else { .None } }
             for s in all { p.set(s.name, s.value) }
         }
     }
@@ -428,21 +428,21 @@ priv const ONLY_HIDDEN: u32 = 16
 // ---- sending
 
 priv fn native_self(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.raw(KIND_PID, p.me)) }
-priv fn act_send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { if port_has_answered(mut p) && send(world, mut core, mut p, mut cx, a.a, a.b, false) { .Some(a.b) } else { .None } }
+priv fn act_send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { if port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, a.a, a.b, false) { .Some(a.b) } else { .None } }
 priv fn act_send_with(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let connect = true
     let urgent = false
     let nosuspend = false
-    let .Some(all) = p.heap.items(a.c) else { return core.because(BADOPT) }
-    for o in all { if o.is(NOCONNECT) { connect = false } else if o.is(PRIORITY) { urgent = true } else if o.is(NOSUSPEND) { nosuspend = true } else { return core.because(BADOPT) } }
-    if !port_has_answered(mut p) { return .None }
-    if nosuspend && !core.doors.is_empty() && would_wait(core, p.heap, a.a, a.b) { return .Some(atom(NOSUSPEND)) }
+    let .Some(all) = p.heap.items(a.c) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    for o in all { if o.is(core.atoms.ids.id(NOCONNECT)) { connect = false } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else if o.is(core.atoms.ids.id(NOSUSPEND)) { nosuspend = true } else { return core.because(core.atoms.ids.id(BADOPT)) } }
+    if !port_has_answered(core.atoms.ids, mut p) { return .None }
+    if nosuspend && !core.doors.is_empty() && would_wait(core, p.heap, a.a, a.b) { return .Some(atom(core.atoms.ids.id(NOSUSPEND))) }
     if !send(world, mut core, mut p, mut cx, a.a, a.b, urgent) {
-        if p.pause { p.set(SUSPENDED, 2) }
+        if p.pause { p.set(core.atoms.ids.id(SUSPENDED), 2) }
         return .None
     }
     let far = if p.heap.is_tuple(a.a) { !p.heap.field(a.a, 1).is(core.atoms.node) } else { p.heap.is_foreign(a.a) }
-    .Some(atom(if far && !connect { NOCONNECT } else { OK }))
+    .Some(atom(if far && !connect { core.atoms.ids.id(NOCONNECT) } else { core.atoms.ids.id(OK) }))
 }
 
 // ---- links
@@ -450,19 +450,19 @@ priv fn act_send_with(world: World, mut core: Core, mut p: Process, mut cx: acto
 /// The address of a process or port. For one of another node the signal that nobody can reach it is already on its
 /// way, and the answer is 0.
 priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let urgent = if is_urgent(p.heap, or_nil(a.b)) is .Some(u) { u } else { return core.because(BADOPT) }
+    let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.b)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
     let .Some(to) = p.heap.as_address(a.a) else {
         if p.traps_exits {
-            let m = p.heap.tuple([atom(EXIT_SIGNAL), a.a, atom(NOCONNECTION)])
+            let m = p.heap.tuple([atom(EXIT_SIGNAL), a.a, atom(core.atoms.ids.id(NOCONNECTION))])
             p.inbox.push(m)
-        } else { p.doom = .Some(atom(NOCONNECTION)) }
+        } else { p.doom = .Some(atom(core.atoms.ids.id(NOCONNECTION))) }
         return .Some(truth(true))
     }
     if core.tracing.any & (PROCS | ON_LINK | ON_FIRST_LINK) != 0 { traced_link(mut core, mut p, mut cx, to, true) }
     if to == p.me { return .Some(truth(true)) }
-    if !p.traps_exits && !cx.is_alive(pid_of(to)) { return core.fail(atom(NOPROC)) }
-    if p.links.set(to, true) is .Some(version) { signal(mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
+    if !p.traps_exits && !cx.is_alive(pid_of(to)) { return core.fail(atom(core.atoms.ids.id(NOPROC))) }
+    if p.links.set(to, true) is .Some(version) { signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
     p.links.mark(to, urgent)
     .Some(truth(true))
 }
@@ -470,13 +470,13 @@ priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
     if p.heap.as_address(a.a) is .Some(to) {
         if core.tracing.any & PROCS != 0 { traced_link(mut core, mut p, mut cx, to, false) }
-        if p.links.set(to, false) is .Some(version) { signal(mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
+        if p.links.set(to, false) is .Some(version) { signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
     }
     .Some(truth(true))
 }
 
 priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let urgent = if is_urgent(p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(BADOPT) }
+    let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
     if !is_alias && !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
     let alias: u64 = 0
@@ -493,21 +493,21 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         hear(world, mut core, mut p, mut cx)
         let m: Message = .Exit { from: p.me, link: false, alias, urgent, reason: move reason }
         if p.doom.is_none() { arrive(world, mut core, mut p, mut cx, move m) } else { p.heap.blobs.drop_message(move m) }
-    } else { signal(mut p.heap.blobs, mut cx, to, .Exit { from: p.me, link: false, alias, urgent, reason: move reason }) }
+    } else { signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Exit { from: p.me, link: false, alias, urgent, reason: move reason }) }
     .Some(truth(true))
 }
 
 // ---- monitors
 
 priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let w = if is_absent(a.c) { PLAIN } else if watching_options(p.heap, a.c) is .Some(w) { w } else { return core.because(BADOPT) }
+    let w = if is_absent(a.c) { PLAIN } else if watching_options(core.atoms.ids, p.heap, a.c) is .Some(w) { w } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let kind = a.a.as_atom() ?? UNDEFINED
     let target: u64 = 0
     let name = NO_NAME
     let far = false
     match kind {
-        PROCESS | PORT_TYPE => {
-            let is_port = kind == PORT_TYPE
+        key_id if key_id == core.atoms.ids.id(PROCESS) || key_id == core.atoms.ids.id(PORT_TYPE) => {
+            let is_port = kind == core.atoms.ids.id(PORT_TYPE)
             if a.b.as_atom() is .Some(n) { name = n } else if p.heap.is_tuple(a.b) && p.heap.size(a.b) == 2 {
                 name = p.heap.field(a.b, 0).as_atom()?
                 if p.heap.field(a.b, 1).as_atom()? != core.atoms.node { return .None }
@@ -519,7 +519,7 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
                 if is_port != (target & PORT != 0) { target = if is_port { PORT } else { 0 } }
             }
         }
-        TIME_OFFSET => if !a.b.is(CLOCK_SERVICE) { return .None }
+        key_id if key_id == core.atoms.ids.id(TIME_OFFSET) => if !a.b.is(core.atoms.ids.id(CLOCK_SERVICE)) { return .None }
         _ => {
             let cause = core.atoms.intern("badtype")
             return core.because(cause)
@@ -529,13 +529,13 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
     let reference = core.unique
     if far {
         let r = p.heap.reference(reference, 0)
-        let m = p.heap.tuple([w.tag ?? atom(DOWN), r, a.a, a.b, atom(NOCONNECTION)])
+        let m = p.heap.tuple([w.tag ?? atom(DOWN), r, a.a, a.b, atom(core.atoms.ids.id(NOCONNECTION))])
         p.inbox.push(m)
         return .Some(r)
     }
     let r = add_watch(mut p, reference, target, name, w)
     if target == p.me { return .Some(r) }
-    if target & ~PORT != 0 { signal(mut p.heap.blobs, mut cx, target, .Monitor { from: p.me, reference }) } else if name != NO_NAME { signal(mut p.heap.blobs, mut cx, p.me, .Down { reference, reason: Fragment.of(atom(NOPROC)) }) }
+    if target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, .Monitor { from: p.me, reference }) } else if name != NO_NAME { signal(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, .Down { reference, reason: Fragment.of(atom(core.atoms.ids.id(NOPROC))) }) }
     .Some(r)
 }
 
@@ -543,9 +543,9 @@ priv fn act_demonitor(world: World, mut core: Core, mut p: Process, mut cx: acto
     let flush = false
     let info = false
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
-    for o in p.heap.items(or_nil(a.b))? { if o.is(FLUSH) { flush = true } else if o.is(INFO) { info = true } else { return .None } }
+    for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None } }
     let .Some(reference) = p.heap.as_reference(a.a) else { return .Some(truth(!info)) }
-    let was = demonitor(mut p, mut cx, reference)
+    let was = demonitor(core.atoms.ids, mut p, mut cx, reference)
     if flush && !was {
         hear(world, mut core, mut p, mut cx)
         flush_down(mut p, a.a)
@@ -568,7 +568,7 @@ priv fn flush_down(mut p: Process, reference: Term) {
 priv fn native_alias(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let mode: AliasMode = .Explicit
     let urgent = false
-    for o in p.heap.items(or_nil(a.a))? { if o.is(REPLY) { mode = .Reply } else if o.is(EXPLICIT_UNALIAS) { mode = .Explicit } else if o.is(PRIORITY) { urgent = true } else { return .None } }
+    for o in p.heap.items(or_nil(a.a))? { if o.is(core.atoms.ids.id(REPLY)) { mode = .Reply } else if o.is(core.atoms.ids.id(EXPLICIT_UNALIAS)) { mode = .Explicit } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else { return .None } }
     core.unique += 1
     p.aliases.push(Alias { reference: core.unique, mode, urgent })
     .Some(p.heap.reference(core.unique, p.me))
@@ -586,7 +586,7 @@ priv fn own_name(core: Core, p: Process) -> u32 { if p.name != NO_NAME && core.n
 
 /// Answers `true`, or what is in the way as OTP's explanations call it.
 priv fn take_name(mut core: Core, mut p: Process, name: u32) -> u32 {
-    if own_name(core, p) != NO_NAME { return REGISTERED_NAME }
+    if own_name(core, p) != NO_NAME { return core.atoms.ids.id(REGISTERED_NAME) }
     if core.names.contains(name) { return NONE }
     let _ = core.names.insert(name, p.me)
     p.name = name
@@ -643,20 +643,20 @@ priv fn act_tell_alive(world: World, mut core: Core, mut p: Process, mut cx: act
     let alive = act_is_process_alive(world, mut core, mut p, mut cx, a)?
     let m = p.heap.tuple([a.b, alive])
     p.inbox.push(m)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn act_is_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_PID) { return .None }
     // One that has ended is none: `init` asks this of everyone while it kills them.
-    .Some(truth(flag_of(world, mut core, mut p, mut cx, p.heap.as_address(a.a)?, SYSTEM, .None)?.as_count() == .Some(1)))
+    .Some(truth(flag_of(world, mut core, mut p, mut cx, p.heap.as_address(a.a)?, core.atoms.ids.id(SYSTEM), .None)?.as_count() == .Some(1)))
 }
 /// Answers `badarg` instead of failing with it. The number of calls to remember is all that one process can set in another.
 priv fn act_flag_of(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let who = p.heap.as_address(a.a) ?? PORT
     if who & PORT != 0 { return .Some(atom(core.atoms.intern("badtype"))) }
     let n = a.c.as_count() ?? std.u64.MAX
-    if !a.b.is(SAVE_CALLS) || n > 10_000 { return .Some(atom(if who == p.me || cx.is_alive(pid_of(who)) { BADARG } else { core.atoms.intern("badtype") })) }
-    let old = flag_of(world, mut core, mut p, mut cx, who, SAVE_CALLS, .Some(n))?
+    if !a.b.is(core.atoms.ids.id(SAVE_CALLS)) || n > 10_000 { return .Some(atom(if who == p.me || cx.is_alive(pid_of(who)) { BADARG } else { core.atoms.intern("badtype") })) }
+    let old = flag_of(world, mut core, mut p, mut cx, who, core.atoms.ids.id(SAVE_CALLS), .Some(n))?
     .Some(if old.is(UNDEFINED) { atom(core.atoms.intern("badtype")) } else { old })
 }
 priv fn flag_of(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, who: u64, name: u32, value: Option<u64>) -> Option<Term> { if who == p.me { .Some(answer_here(world, mut core, mut p, .Flag { name, value })) } else { ask(mut core, mut p, mut cx, who, .Flag { name, value }) } }
@@ -685,11 +685,11 @@ priv fn act_system_task(world: World, mut core: Core, mut p: Process, mut cx: ac
     let who = p.heap.as_address(a.a)?
     if !p.heap.is_tuple(a.c) || p.heap.size(a.c) < 2 { return .None }
     let kind = p.heap.field(a.c, 0).as_atom()?
-    let what: Question = if kind == GARBAGE_COLLECT && p.heap.size(a.c) > 2 && is_collection(core, p.heap.field(a.c, 2)) { .Collect } else if core.atoms.name(kind) == "check_process_code" && p.heap.size(a.c) > 2 { .RunsOld(p.heap.field(a.c, 2).as_atom()?) } else { return .None }
+    let what: Question = if kind == core.atoms.ids.id(GARBAGE_COLLECT) && p.heap.size(a.c) > 2 && is_collection(core, p.heap.field(a.c, 2)) { .Collect } else if core.atoms.name(kind) == "check_process_code" && p.heap.size(a.c) > 2 { .RunsOld(p.heap.field(a.c, 2).as_atom()?) } else { return .None }
     let done = if who == p.me { answer_here(world, mut core, mut p, move what) } else { ask(mut core, mut p, mut cx, who, move what)? }
     let m = p.heap.tuple([atom(kind), p.heap.field(a.c, 1), truth(done.is(TRUE))])
     p.inbox.push(m)
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 
 /// The answer to a question of another process, as [[undelivered]] would give it for one that is no more.
@@ -773,7 +773,7 @@ priv const ITEMS: [str; 40] = [
 ]
 
 priv fn is_item(core: Core, h: Heap, item: Term) -> bool {
-    if h.is_tuple(item) { return h.size(item) == 2 && h.field(item, 0).is(DICTIONARY) }
+    if h.is_tuple(item) { return h.size(item) == 2 && h.field(item, 0).is(core.atoms.ids.id(DICTIONARY)) }
     let .Some(a) = item.as_atom() else { return false }
     let name = core.atoms.name(a)
     for i in ITEMS { if i == name { return true } }
@@ -785,7 +785,7 @@ priv fn information(world: World, mut core: Core, mut p: Process, what: Term, ru
     if what.is_atom() || p.heap.is_tuple(what) {
         let value = item_value(world, mut core, mut p, what, running)
         // The only item that can be missing.
-        if what.is(REGISTERED_NAME) && value.is_nil() { return NIL }
+        if what.is(core.atoms.ids.id(REGISTERED_NAME)) && value.is_nil() { return NIL }
         return p.heap.tuple([what, value])
     }
     let all: Vec<Term> = []
@@ -814,7 +814,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
     let a = item.as_atom() ?? UNDEFINED
     if flag_value(world, core, mut p, a) is .Some(value) { return value }
     // What the BEAM would call its heap. There the stack is a part of it.
-    let heap = std.num.max(std.num.max(p.limit, p.setting(MIN_HEAP_SIZE, 0)), p.heap.used())
+    let heap = std.num.max(std.num.max(p.limit, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0)), p.heap.used())
     match core.atoms.name(a) {
         "registered_name" => {
             let name = own_name(core, p)
@@ -835,7 +835,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             for w in p.watching {
                 if w.target == 0 && w.name == NO_NAME { continue }
                 let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node)]) }
-                all.push(p.heap.tuple([atom(if w.target & PORT != 0 { PORT_TYPE } else { PROCESS }), who]))
+                all.push(p.heap.tuple([atom(if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }), who]))
             }
             p.heap.list(all, NIL)
         }
@@ -848,7 +848,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "group_leader" => p.heap.address(p.leader)
         "parent" => if p.parent == 0 { atom(UNDEFINED) } else { p.heap.address(p.parent) }
         "initial_call" => mfa_of(mut p.heap, p.initial)
-        "current_function" => if waits_in(mut core, p) is .Some(f) { mfa_of(mut p.heap, f) } else if p.pc == HIBERNATE { mfa_of(mut p.heap, export_key(ERLANG, core.atoms.find("hibernate") ?? UNDEFINED, 3)) } else if world.function_at(p.pc) is .Some(f) { mfa_of(mut p.heap, export_key(f.module, f.function, f.arity)) } else { mfa_of(mut p.heap, p.initial) }
+        "current_function" => if waits_in(mut core, p) is .Some(f) { mfa_of(mut p.heap, f) } else if p.pc == HIBERNATE { mfa_of(mut p.heap, export_key(core.atoms.ids.id(ERLANG), core.atoms.find("hibernate") ?? UNDEFINED, 3)) } else if world.function_at(p.pc) is .Some(f) { mfa_of(mut p.heap, export_key(f.module, f.function, f.arity)) } else { mfa_of(mut p.heap, p.initial) }
         "current_location" => {
             if world.function_at(p.pc) is .Some(f) {
                 let place = location(world, core, mut p.heap, p.pc, NIL)
@@ -877,7 +877,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             for x in p.links.all { if x.urgent && x.version & 1 == 1 { any = true } }
             truth(any)
         }
-        "status" => atom(if running { RUNNING } else if p.is_held() || p.setting(SUSPENDED, 0) != 0 { SUSPENDED } else if p.waits { WAITING } else { RUNNABLE })
+        "status" => atom(if running { core.atoms.ids.id(RUNNING) } else if p.is_held() || p.setting(core.atoms.ids.id(SUSPENDED), 0) != 0 { core.atoms.ids.id(SUSPENDED) } else if p.waits { core.atoms.ids.id(WAITING) } else { core.atoms.ids.id(RUNNABLE) })
         "total_heap_size" | "heap_size" => count(heap)
         "stack_size" => count(p.stack.len())
         "memory" => count(8 * (heap + p.stack.cap() + p.saved.cap() + p.inbox.cap()) + std.mem.size_of<Process>())
@@ -885,7 +885,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "garbage_collection_info" => sizes_of(mut core, mut p, .None)
         "garbage_collection" => {
             let all: Vec<Term> = []
-            for name in [MAX_HEAP_SIZE, MIN_BIN_VHEAP_SIZE, MIN_HEAP_SIZE, FULLSWEEP_AFTER] {
+            for name in [core.atoms.ids.id(MAX_HEAP_SIZE), core.atoms.ids.id(MIN_BIN_VHEAP_SIZE), core.atoms.ids.id(MIN_HEAP_SIZE), core.atoms.ids.id(FULLSWEEP_AFTER)] {
                 let value = flag_value(world, core, mut p, name) ?? NIL
                 all.push(p.heap.tuple([atom(name), value]))
             }
@@ -937,7 +937,7 @@ priv fn act_suspend(world: World, mut core: Core, mut p: Process, mut cx: actor.
     let tag: Option<Term> = .None
     let .Some(all) = p.heap.items(a.b) else { return .Some(atom(BADARG)) }
     for o in all {
-        if o.is(UNLESS_SUSPENDING) { unless = true } else if o.is(ASYNCHRONOUS) { later = true } else if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(ASYNCHRONOUS) {
+        if o.is(core.atoms.ids.id(UNLESS_SUSPENDING)) { unless = true } else if o.is(ASYNCHRONOUS) { later = true } else if p.heap.is_tuple(o) && p.heap.size(o) == 2 && p.heap.field(o, 0).is(ASYNCHRONOUS) {
             later = true
             tag = .Some(p.heap.field(o, 1))
         } else { return .Some(atom(BADARG)) }
@@ -956,10 +956,10 @@ priv fn act_suspend(world: World, mut core: Core, mut p: Process, mut cx: actor.
         core.unique += 1
         reference = core.unique
         p.holds.push(Hold { reference, other: who, mine: true, known: false, count: 1 })
-        signal(mut p.heap.blobs, mut cx, who, .Suspend { from: p.me, reference })
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, who, .Suspend { from: p.me, reference })
     }
     if tag is .Some(t) { if known {
-        let m = p.heap.tuple([t, atom(SUSPENDED)])
+        let m = p.heap.tuple([t, atom(core.atoms.ids.id(SUSPENDED))])
         p.inbox.push(m)
     } else { p.keep(reference, t) } }
     if known || later { return .Some(truth(did)) }
@@ -975,7 +975,7 @@ priv fn act_resume(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         p.holds[i].count -= 1
         if h.count == 1 {
             let _ = try p.holds.remove(i)
-            signal(mut p.heap.blobs, mut cx, who, .Resume { reference: h.reference })
+            signal(core.atoms.ids, mut p.heap.blobs, mut cx, who, .Resume { reference: h.reference })
         }
         return .Some(truth(true))
     }
@@ -1003,5 +1003,5 @@ priv fn act_hibernate(world: World, mut core: Core, mut p: Process, mut cx: acto
         p.pause = true
         return .None
     }
-    .Some(atom(OK))
+    .Some(atom(core.atoms.ids.id(OK)))
 }

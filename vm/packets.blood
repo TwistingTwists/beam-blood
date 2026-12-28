@@ -147,7 +147,7 @@ priv fn native_decode_packet(world: World, mut core: Core, mut p: Process, move 
         _ => p.heap.view_bits(piece_of(s, Extract { from: 0, n: size }))
     }
     let rest = p.heap.view_bits(piece_of(s, Extract { from: size, n: all - size }))
-    .Some(p.heap.tuple([atom(OK), t, rest]))
+    .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), t, rest]))
 }
 priv fn invalid_packet(mut core: Core, mut h: Heap) -> Term { h.tuple([atom(ERROR), atom(core.atoms.intern("invalid"))]) }
 priv fn piece_of(s: Span, part: Extract) -> Span { Span { chunk: s.chunk, first: s.first + 8 * part.from, bits: 8 * part.n } }

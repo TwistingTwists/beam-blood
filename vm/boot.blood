@@ -36,7 +36,7 @@ pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {
     let list = p.heap.list(all, NIL)
     let init = atom(vm.core.atoms.intern("init"))
     call_first(mut vm.core, mut p, "erl_init", [init, list])
-    p.settings.push(Setting { name: SYSTEM, value: 1 })
+    p.settings.push(Setting { name: vm.core.atoms.ids.id(SYSTEM), value: 1 })
     // Nothing goes on without it, so the host has to say why it has ended.
     p.report = true
     move p
@@ -46,13 +46,13 @@ pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {
 pub fn Vm.helpers(mut vm: Vm, first: actor.Pid) -> Vec<Process> {
     let all: Vec<Process> = []
     let kinds = ["erts_code_purger", "erts_literal_area_collector", "erts_dirty_process_signal_handler", "erts_trace_cleaner"]
-    for (kind, priority) in [(0u64, HIGH), (1, HIGH), (2, NORMAL), (2, HIGH), (2, MAX), (3, NORMAL)] {
+    for (kind, priority) in [(0u64, vm.core.atoms.ids.id(HIGH)), (1, vm.core.atoms.ids.id(HIGH)), (2, NORMAL), (2, vm.core.atoms.ids.id(HIGH)), (2, vm.core.atoms.ids.id(MAX)), (3, NORMAL)] {
         let m = kinds[kind]
         let p = process_new(vm.world, mut vm.core, BEGIN)
         p.parent = first.raw()
         p.leader = first.raw()
         p.priority = priority
-        p.settings.push(Setting { name: SYSTEM, value: 1 })
+        p.settings.push(Setting { name: vm.core.atoms.ids.id(SYSTEM), value: 1 })
         call_first(mut vm.core, mut p, m, [])
         all.push(move p)
     }
@@ -92,5 +92,5 @@ priv fn tell_logger(world: World, mut core: Core, mut h: Heap, mut cx: actor.Con
     let text = h.string(std.bytes.of_str(format), NIL)
     let m = h.tuple([atom(core.atoms.intern("log")), atom(ERROR), text, arguments, data])
     let packed = pack(mut core, mut h, mut cx, m)
-    signal(mut h.blobs, mut cx, to, move packed)
+    signal(core.atoms.ids, mut h.blobs, mut cx, to, move packed)
 }

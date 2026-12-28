@@ -81,7 +81,7 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
                 }
                 .Err(e) => {
                     vm.core.log.push_bytes(std.bytes.of_str("Loading of ${vm.core.atoms.name(module)} failed: ${describe(e)}\n"))
-                    p.heap.tuple([atom(ERROR), atom(BADFILE)])
+                    p.heap.tuple([atom(ERROR), atom(vm.core.atoms.ids.id(BADFILE))])
                 }
             }
             .Finish { numbers } => {
@@ -94,7 +94,7 @@ priv fn change_world(mut vm: Vm, mut p: Process) {
                         vm.core.settling.push(move new)
                     } else { make_reachable(mut vm, new.module, new.unit, new.targets) }
                 }
-                if waits.is_empty() { atom(OK) } else {
+                if waits.is_empty() { atom(vm.core.atoms.ids.id(OK)) } else {
                     let list = p.heap.list(waits, NIL)
                     p.heap.tuple([atom(vm.core.atoms.intern("on_load")), list])
                 }
@@ -153,7 +153,7 @@ priv const GONE: u32 = 0x1_0000
 
 /// This version is gone. Its places and its number are for others now.
 priv fn leave_unit(mut vm: Vm, unit: u32) {
-    let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: NIL, compile: NIL, md5: [], path: "" }
+    let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
     let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
     // Unless the same version has been loaded once more.
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { if vm.world.lambdas[i].unit == unit { vm.world.lambdas[i].arity = vm.world.lambdas[i].arity | GONE } }
@@ -219,7 +219,7 @@ priv fn act_finish(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         let _ = seen.insert(m.module, true)
         if world.module_index.contains(m.module) && world.old.contains(m.module) { unpurged.push(m.module) }
     }
-    if runs && numbers.len() > 1 { return core.fail(atom(SYSTEM_LIMIT)) }
+    if runs && numbers.len() > 1 { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     if !twice.is_empty() { return about_modules(mut core, mut p.heap, "duplicated", twice) }
     if !unpurged.is_empty() { return about_modules(mut core, mut p.heap, "not_purged", unpurged) }
     change_code(mut core, mut p, .Finish { numbers: move numbers })

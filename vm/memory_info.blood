@@ -86,7 +86,7 @@ priv fn World.code_bytes(w: World) -> u64 {
 /// `system_info({Question, Allocators})` belongs to the Erlang half.
 priv fn leave_allocators(world: World, mut core: Core, function: str, of: Term) -> Option<Term> {
     core.instead = [of.word, TAG_NIL, TAG_NIL]
-    core.failure.go = .Some(world.named(ERLANG, core.atoms.intern(function), 1))
+    core.failure.go = .Some(world.named(core.atoms.ids.id(ERLANG), core.atoms.intern(function), 1))
     .None
 }
 

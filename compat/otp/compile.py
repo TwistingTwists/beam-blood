@@ -25,7 +25,7 @@ def main():
     try:
         vm = os.environ.get("VM") or os.path.join(work, "vm")
         if "VM" not in os.environ and subprocess.run([os.path.join(ROOT, "scripts", "blood"), "build", "vm.cli.main", "--opt", "3", "-o", vm], cwd=ROOT).returncode: sys.exit("the VM cannot be built")
-        about = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s ~s ~s", [code:root_dir(), code:lib_dir(stdlib), erlang:system_info(otp_release), erlang:system_info(version)]), halt().'], stdout=subprocess.PIPE).stdout.decode()
+        about = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s ~s ~s", [code:root_dir(), code:lib_dir(stdlib), erlang:system_info(otp_release), erlang:system_info(version)]), halt().'], stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()[-1]
         root, library, release, version = about.rsplit(" ", 3)
         sources = sorted(glob.glob(f"{library}/src/*.erl"), key=os.path.getsize, reverse=True)
         if sys.argv[1:] != ["all"]: sources = [s for s in sources if os.path.basename(s)[:-4] in (sys.argv[1:] or SELECTION)]

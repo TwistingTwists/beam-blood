@@ -129,8 +129,38 @@ half_closed(client, S) -> [ssl:send(S, "first"), case ssl:shutdown(S, read_write
 new_keys(server, S) -> back(S, 0);
 new_keys(client, S) -> {ok, [{protocol, V}]} = ssl:connection_information(S, [protocol]), [ssl:send(S, "a"), ssl:recv(S, 1, 30000), case V of 'tlsv1.3' -> ssl:update_keys(S, read_write); _ -> ssl:renegotiate(S) end, ssl:send(S, "b"), ssl:recv(S, 1, 30000)].
 
-datagrams(server, S) -> [begin {ok, D} = ssl:recv(S, 0, 30000), ok = ssl:send(S, D), byte_size(D) end || _ <- [1, 2, 3]];
-datagrams(client, S) -> [begin ok = ssl:send(S, bytes(N)), ssl:recv(S, 0, 30000) =:= {ok, bytes(N)} end || N <- [1, 100, 1000]].
+-define(DTLS_ACK, <<$A>>).
+
+%% Only the confirmed fixture waits for the peer before the ordinary close.
+datagrams(Role, S) ->
+    try confirmed_datagrams(Role, S)
+    catch _:_ -> dtls_failure(exchange_failed, failed)
+    end.
+
+confirmed_datagrams(server, S) ->
+    Sizes = [begin {ok, D} = ssl:recv(S, 0, 30000), ok = ssl:send(S, D), byte_size(D) end || _ <- [1, 2, 3]],
+    case ssl:recv(S, 0, 30000) of
+        {ok, ?DTLS_ACK} -> Sizes;
+        {ok, _} -> dtls_failure(wrong_ack, Sizes);
+        {error, closed} -> dtls_failure(ack_closed, Sizes);
+        {error, timeout} -> dtls_failure(ack_timeout, Sizes);
+        _ -> dtls_failure(ack_error, Sizes)
+    end;
+confirmed_datagrams(client, S) ->
+    Checks = [begin ok = ssl:send(S, bytes(N)), ssl:recv(S, 0, 30000) =:= {ok, bytes(N)} end || N <- [1, 100, 1000]],
+    case Checks of
+        [true, true, true] ->
+            case ssl:send(S, ?DTLS_ACK) of
+                ok -> Checks;
+                _ -> dtls_failure(ack_send_failed, Checks)
+            end;
+        _ -> dtls_failure(echo_mismatch, Checks)
+    end.
+
+%% The oracle checks line counts even when the stock pair fails identically.
+dtls_failure(Reason, Result) ->
+    say("dtls", Reason),
+    Result.
 
 %% ---- HTTP, with and without TLS
 

@@ -24,6 +24,8 @@ pub shareable extern service Library {
     fn width(character: u32) -> i32 = "vm_nif_width"
     fn catch_signal(which: u32, how: u32) = "vm_nif_catch"
     fn signals() -> u32 = "vm_nif_signals"
+    fn sctp_atoms() -> i32 = "vm_nif_sctp_atoms"
+    fn sctp_build(enabled: i32) = "vm_nif_sctp_build"
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
 }
 
@@ -51,7 +53,7 @@ pub layer Open: vm.Gate needs { Library } {
 }
 
 /// Tells libraries which runtime system it is, and the engine which drivers are already there.
-pub fn introduce(mut engine: vm.Vm, version: str, release: str) needs { Library } {
+pub fn introduce(mut engine: vm.Vm, version: str, release: str, sctp: bool) needs { Library } {
     let v = std.bytes.of_str(version)
     let r = std.bytes.of_str(release)
     v.push(0)
@@ -68,6 +70,10 @@ pub fn introduce(mut engine: vm.Vm, version: str, release: str) needs { Library 
     engine.add_own_driver(streams, "tcp_inet", can[0])
     let datagrams = Library.own_driver(4, mut can)
     engine.add_own_driver(datagrams, "udp_inet", can[0])
+    if sctp {
+        let associations = Library.own_driver(6, mut can)
+        if associations != 0 { engine.add_own_driver(associations, "sctp_inet", can[0]) }
+    }
     let ram_files = Library.own_driver(0, mut can)
     engine.add_own_driver(ram_files, "ram_file_drv", can[0])
 }

@@ -38,6 +38,9 @@ static struct enif_resource_type_t *open_type(struct enif_environment_t *env, co
 {
     struct Library *l = env->library;
     if (!l || !l->begins) return NULL;
+    /* OTP looks up a resource type by its Latin-1 atom, even when takeover fails.
+       Keep the existing string lookup for names beyond the atom length limit. */
+    if (strlen(name) <= 255) (void)enif_make_atom(env, name);
     struct enif_resource_type_t *t = types;
     while (t && (t->module != l->module || strcmp(t->name, name) != 0)) t = t->next;
     int way = t ? ERL_NIF_RT_TAKEOVER : ERL_NIF_RT_CREATE;

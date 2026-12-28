@@ -78,6 +78,8 @@ priv enum Outside {
     Nothing,
     /// Load a library: the arguments of `erlang:load_nif/2` wait in [[Process.saved]].
     Load,
+    /// Bind the hosted terminal functions declared by this prim_tty.
+    Terminal { unit: u32 },
     /// Load a driver: the arguments of `erl_ddll:try_load/3` wait in the same place.
     Driver,
     /// Look at the clocks. Then the instruction where the turn stopped comes again.
@@ -498,7 +500,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             let there = cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
             if there {
                 let message = h.export(b)
-                signal(mut h.blobs, mut cx, a.word, .Term(move message))
+                signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Term(move message))
                 // From a thread, which will not ask again.
                 if core.talk[SAID + 4] == 1 { let _ = core.known_outside.insert(a.word, true) }
             }
@@ -515,7 +517,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                     let work = note_command(mut core, a.word, output.size) << 8 | COMMAND
                     let t = output_term(mut h, move output, .None)
                     let data = h.export(t)
-                    signal(mut h.blobs, mut cx, a.word, .Do { from, reference: 0, work, data })
+                    signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Do { from, reference: 0, work, data })
                     core.talk[SAID] = 1
                 }
                 if c.word == 1 { h.rewind(EMPTY) }
@@ -544,11 +546,11 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                 core.talk[SAID] = core.unique
                 core.library_watches.insert(core.unique, a.word)
                 // For a driver, its port hears of it.
-                signal(mut h.blobs, mut cx, a.word, .Monitor { from: if b.word != 0 { b.word } else { HOST }, reference: core.unique })
+                signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Monitor { from: if b.word != 0 { b.word } else { HOST }, reference: core.unique })
             }
         }
         35 => {
-            if core.library_watches.remove(a.word) is .Some(to) { signal(mut h.blobs, mut cx, to, .Demonitor { reference: a.word }) }
+            if core.library_watches.remove(a.word) is .Some(to) { signal(core.atoms.ids, mut h.blobs, mut cx, to, .Demonitor { reference: a.word }) }
         }
         36 => {
             let text = show(world, core, h, a, true)
@@ -572,7 +574,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             core.talk[SAID] = core.next_now()
         }
         // Something happened to a port, or no thread needs some driver any more.
-        43 => if a.word == 0 { look_at_drivers(mut core) } else { signal(mut h.blobs, mut cx, a.word, .Wake) }
+        43 => if a.word == 0 { look_at_drivers(mut core) } else { signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Wake) }
         44 => {
             let name = fetched(c.word, core.talk[SAID + 3])
             core.talk[SAID] = port_of_driver(world, mut core, mut h, mut cx, a.word, b.word, name)
@@ -660,7 +662,17 @@ priv fn resource_term(mut core: Core, mut h: Heap, resource: u64, number: u64) {
 priv fn act_load_nif(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if p.forget(0) is .Some(t) { return .Some(t) }
     let path = text_of(p.heap, a.a)?
-    if world.hosted.contains(world.function_at(p.pc)?.module) { return .Some(atom(OK)) }
+    let module = world.function_at(p.pc)?.module
+    if world.hosted.contains(module) {
+        if core.atoms.name(module) != "prim_tty" { return .Some(atom(core.atoms.ids.id(OK))) }
+        if !world.has_gate {
+            terminal_loaded(mut core)
+            return .Some(atom(core.atoms.ids.id(OK)))
+        }
+        core.outside = .Terminal { unit: world.unit_at(p.pc)? }
+        p.pause = true
+        return .None
+    }
     if !world.has_gate { return .Some(load_failed(mut core, mut p.heap, LibraryError { what: "load_failed", text: std.bytes.of_str("Failed to load NIF library $path: this runtime runs no machine code") })) }
     core.outside = .Load
     p.pause = true
@@ -718,7 +730,13 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             }
             .Signal { which, how } => {
                 Gate.catch_signal(which, reaction_number(how))
-                p.keep(0, atom(OK))
+                p.keep(0, atom(vm.core.atoms.ids.id(OK)))
+                take_saved(mut vm.core, mut p)
+            }
+            .Terminal { unit } => {
+                load_terminal(mut vm, unit)
+                terminal_loaded(mut vm.core)
+                p.keep(0, atom(vm.core.atoms.ids.id(OK)))
                 take_saved(mut vm.core, mut p)
             }
             .Load => {
@@ -752,7 +770,7 @@ priv fn load_library(world: World, mut core: Core, mut p: Process, mut cx: actor
     let .Some(f) = world.function_at(p.pc) else { return NIL }
     let .Some(unit) = world.unit_at(p.pc) else { return NIL }
     match move open_library(world, mut core, mut p, mut cx, f.module, unit, path, info) {
-        .Ok(_) => atom(OK)
+        .Ok(_) => atom(core.atoms.ids.id(OK))
         .Err(e) => load_failed(mut core, mut p.heap, e)
     }
 }

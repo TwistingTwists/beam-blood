@@ -1,0 +1,314 @@
+/// OTP's x64 internal map hash. The NIF and portable hashes are separate.
+namespace vm
+
+@inline
+@overflow(wrap)
+priv fn map_mix(x: u64) -> u64 {
+    let y = (x ^ x >> 33) * 0xff51_afd7_ed55_8ccd
+    y = (y ^ y >> 33) * 0xc4ce_b9fe_1a85_ec53
+    y ^ y >> 33
+}
+
+/// OTP takes low nibbles first. Reverse the nibbles once so bulk sorting
+/// and the persistent tree both consume the same most-significant-first path.
+@inline
+priv fn map_path(hash: u64) -> u64 {
+    let x = hash.swap_bytes()
+    (x & 0x0f0f_0f0f_0f0f_0f0f) << 4 | (x >> 4 & 0x0f0f_0f0f_0f0f_0f0f)
+}
+
+@inline
+priv fn map_word(t: Term) -> u64 {
+    if t.is_small() { t.word | 15 } else if t.is_atom() { t.word >> 4 << 6 | 11 } else { 59 }
+}
+
+/// On x64 the BEAM process and port tables interleave slots across cache
+/// lines. Rotate the table index by three bits, leaving the generation alone.
+/// Both table sizes are powers of two chosen at VM startup.
+@inline
+priv fn table_word(id: u64, size: u64, tag: u64) -> u64 {
+    let index = id & (size - 1)
+    let rotated = (index << 3 & (size - 1)) | index / (size / 8)
+    ((id & ~(size - 1)) | rotated) << 4 | tag
+}
+
+/// Local pids and ports are immediate on BEAM, even inside another key.
+@inline
+priv fn immediate_key(limits: Limits, h: Heap, t: Term) -> Option<u64> {
+    if !is_pointer(t.word) { return .Some(map_word(t)) }
+    if !t.is_boxed() || h.size(t) != 1 { return .None }
+    if h.kind(t) == KIND_PID {
+        let id = address_number(h, t)
+        return .Some(table_word(id >> 32 << 28 | (id & 0x0fff_ffff), limits.processes, 3))
+    }
+    if h.kind(t) == KIND_PORT { return .Some(table_word(address_number(h, t), limits.ports, 7)) }
+    .None
+}
+
+priv fn map_hash(world: World, limits: Limits, h: Heap, t: Term) -> u64 {
+    if immediate_key(limits, h, t) is .Some(word) { return map_path(map_mix(word)) }
+    map_path(boxed_hash(world, limits, h, t))
+}
+
+/// The two lanes of OTP's incremental MurmurHash3 variant. Short binary
+/// remainders affect the lanes directly and do not advance the tick count.
+priv struct MapMixer { a: u64, b: u64, ticks: u64 }
+priv const MAP_C1: u64 = 0x87c3_7b91_1142_53d5
+priv const MAP_C2: u64 = 0x4cf5_ad43_2745_937f
+
+@inline
+@overflow(wrap)
+priv fn lane_a(x: u64) -> u64 {
+    let y = x * MAP_C1
+    (y << 31 | y >> 33) * MAP_C2
+}
+
+@inline
+@overflow(wrap)
+priv fn lane_b(x: u64) -> u64 {
+    let y = x * MAP_C2
+    (y << 33 | y >> 31) * MAP_C1
+}
+
+@inline
+@overflow(wrap)
+priv fn alpha(mut m: MapMixer, x: u64) {
+    let y = m.a ^ lane_a(x)
+    m.a = ((y << 27 | y >> 37) + m.b) * 5 + 0x52dc_e729
+    m.ticks += 1
+}
+
+@inline
+@overflow(wrap)
+priv fn beta(mut m: MapMixer, x: u64) {
+    let y = m.b ^ lane_b(x)
+    m.b = ((y << 31 | y >> 33) + m.a) * 5 + 0x3849_5ab5
+    m.ticks += 1
+}
+
+@overflow(wrap)
+priv fn finish_map_hash(m: MapMixer) -> u64 {
+    let a = m.a ^ m.ticks
+    let b = m.b ^ m.ticks
+    a += b
+    b += a
+    a = map_mix(a)
+    b = map_mix(b)
+    a += b
+    b += a
+    a ^ b
+}
+
+priv fn mix_binary(h: Heap, t: Term, mut m: MapMixer) {
+    let s = h.span(t)
+    let bytes = h.bytes(s.chunk)
+    let at = h.start(s.chunk) * 8 + s.first
+    let end = at + s.bits
+    beta(mut m, s.bits)
+    while at + 128 <= end {
+        alpha(mut m, get_bits(bytes, at, 64).swap_bytes())
+        beta(mut m, get_bits(bytes, at + 64, 64).swap_bytes())
+        at += 128
+    }
+    let n = (end - at) / 8
+    if n > 0 {
+        let bits = std.num.min(n, 8) * 8
+        m.a ^= lane_a((get_bits(bytes, at, bits) << (64 - bits)).swap_bytes())
+        if n > 8 { m.b ^= lane_b((get_bits(bytes, at + 64, (n - 8) * 8) << (128 - n * 8)).swap_bytes()) }
+        at += n * 8
+    }
+    if at < end { alpha(mut m, get_bits(bytes, at, end - at)) }
+}
+
+/// Boxed elements are deferred in encounter order, then visited last first.
+/// The final element of a tuple or flat map is visited directly, without a marker.
+@derive(Copy)
+priv enum MapHashStep { Value(Term), Tail, Node(Term), Leaf(Entry) }
+
+priv fn push_key(limits: Limits, h: Heap, t: Term, mut m: MapMixer, mut stack: Vec<MapHashStep>) {
+    if immediate_key(limits, h, t) is .Some(word) {
+        alpha(mut m, 1)
+        beta(mut m, word)
+    } else {
+        alpha(mut m, 2)
+        stack.push(.Value(t))
+    }
+}
+
+/// Hash a tree used as a key in OTP node order. Bloom stores entries before
+/// children, whereas OTP stores them interleaved in slot order.
+priv fn mix_node(limits: Limits, h: Heap, node: Term, size: u64, delta: u64, mut m: MapMixer, mut stack: Vec<MapHashStep>) {
+    let map = h.field(node, 0).word >> 4
+    let keys = map & 0xffff
+    let nodes = map >> 16
+    if size != 0 {
+        alpha(mut m, delta + (if (keys | nodes) == 0xffff { 8 } else { 9 }))
+        beta(mut m, size)
+    } else if map == 0 {
+        // A collision is represented by a tuple of [Key | Value] cells.
+        let n = h.size(node) / 2
+        alpha(mut m, 6)
+        beta(mut m, n)
+        for i in 0..n {
+            if i + 1 < n { alpha(mut m, 2) }
+            stack.push(.Leaf(Entry { key: h.field(node, 1 + 2 * i), value: h.field(node, 2 + 2 * i) }))
+        }
+        return
+    } else { alpha(mut m, 10 + delta) }
+    let k: u64 = 1
+    let child = 1 + 2 * ones(keys)
+    for i in 0..16u64 {
+        if keys >> i & 1 != 0 {
+            push_key(limits, h, h.field(node, k + 1), mut m, mut stack)
+            push_key(limits, h, h.field(node, k), mut m, mut stack)
+            k += 2
+        } else if nodes >> i & 1 != 0 {
+            stack.push(.Node(h.field(node, child)))
+            child += 1
+        }
+    }
+}
+
+/// A run of bytes is packed four at a time. The first cell may be a
+/// synthetic key/value pair from a collision bucket.
+priv fn mix_cons(limits: Limits, h: Heap, head: Term, tail: Term, mut m: MapMixer, mut stack: Vec<MapHashStep>) {
+    let x = head
+    let t = tail
+    let value: u64 = 0
+    let n: u64 = 0
+    while x.as_count() is .Some(byte) && byte < 256 {
+        value = value << 8 | byte
+        n += 1
+        if n == 4 || !t.is_cons() {
+            alpha(mut m, 5 | n << 8 | value << 32)
+            n = 0
+            value = 0
+        }
+        if !t.is_cons() {
+            stack.push(.Value(t))
+            return
+        }
+        x = h.head(t)
+        t = h.tail(t)
+    }
+    if n != 0 { alpha(mut m, 5 | n << 8 | value << 32) }
+    stack.push(.Value(t))
+    if immediate_key(limits, h, x) is .Some(word) {
+        alpha(mut m, 1 | 3 << 32)
+        beta(mut m, word)
+        if !t.is_cons() { alpha(mut m, 4) }
+    } else {
+        if !t.is_cons() { stack.push(.Tail) }
+        alpha(mut m, 3)
+        stack.push(.Value(x))
+    }
+}
+
+priv fn boxed_hash(world: World, limits: Limits, h: Heap, first: Term) -> u64 {
+    // OTP 29 inserted the record discriminator immediately after the tuple.
+    let delta: u64 = if world.release == "28" { 0 } else { 1 }
+    let m = MapMixer { a: 0, b: 0, ticks: 0 }
+    let stack: Vec<MapHashStep> = [.Value(first)]
+    while stack.try_pop() is .Some(step) {
+        let t = match step {
+            .Value(x) => x
+            .Tail => {
+                beta(mut m, 4)
+                continue
+            }
+            .Node(node) => {
+                mix_node(limits, h, node, 0, delta, mut m, mut stack)
+                continue
+            }
+            .Leaf(e) => {
+                mix_cons(limits, h, e.key, e.value, mut m, mut stack)
+                continue
+            }
+        }
+        if immediate_key(limits, h, t) is .Some(word) {
+            alpha(mut m, 1)
+            beta(mut m, word)
+            continue
+        }
+        if t.is_cons() {
+            mix_cons(limits, h, h.head(t), h.tail(t), mut m, mut stack)
+            continue
+        }
+        let n = h.size(t)
+        let kind = h.kind(t)
+        match kind {
+            KIND_TUPLE | KIND_FUN => {
+                let start: u64 = 0
+                if kind == KIND_TUPLE {
+                    alpha(mut m, 6)
+                    beta(mut m, n)
+                } else {
+                    let id = identity(world, h, t)
+                    alpha(mut m, (12 + delta) | (n - 1) << 32)
+                    beta(mut m, id.index.to_u64() | id.uniq.word >> 4 << 32)
+                    alpha(mut m, 1)
+                    beta(mut m, map_word(atom(id.module)))
+                    start = 1
+                }
+                if start < n {
+                    for i in start..n - 1 { push_key(limits, h, h.field(t, i), mut m, mut stack) }
+                    stack.push(.Value(h.field(t, n - 1)))
+                }
+            }
+            KIND_MAP => {
+                let size = h.map_size(t)
+                if h.is_tree(t) {
+                    mix_node(limits, h, h.field(t, 1), size, delta, mut m, mut stack)
+                } else {
+                    alpha(mut m, 7 + delta)
+                    beta(mut m, size)
+                    for i in 0..size {
+                        push_key(limits, h, h.field(t, i + 1), mut m, mut stack)
+                        let key = flat_key(h, t, i)
+                        if i + 1 == size { stack.push(.Value(key)) } else { push_key(limits, h, key, mut m, mut stack) }
+                    }
+                }
+            }
+            KIND_BITS => {
+                alpha(mut m, 11 + delta)
+                mix_binary(h, t, mut m)
+            }
+            KIND_POSITIVE | KIND_NEGATIVE => {
+                alpha(mut m, (if kind == KIND_NEGATIVE { 14 } else { 15 }) + delta | n << 32)
+                let i: u64 = 1
+                while i < n {
+                    alpha(mut m, h.word(t, i))
+                    beta(mut m, h.word(t, i + 1))
+                    i += 2
+                }
+                if i == n { beta(mut m, h.word(t, i)) }
+            }
+            KIND_FLOAT => {
+                alpha(mut m, 20 + delta)
+                beta(mut m, h.word(t, 1))
+            }
+            KIND_REFERENCE => {
+                if !h.is_foreign(t) {
+                    let r = reference_numbers(h, t)
+                    alpha(mut m, (16 + delta) | r[0] << 32)
+                    beta(mut m, r[1] | r[2] << 32)
+                    if r.len() == 5 { alpha(mut m, r[3] | r[4] << 32) }
+                } else {
+                    alpha(mut m, 17 + delta)
+                    beta(mut m, term_hash(h, t))
+                }
+            }
+            // OTP uses process-local pointers for exports and foreign nodes.
+            // Use stable Bloom identities here; equal terms must follow one path.
+            KIND_EXPORT => {
+                alpha(mut m, 13 + delta)
+                beta(mut m, h.word(t, 1))
+            }
+            _ => {
+                alpha(mut m, kind)
+                beta(mut m, term_hash(h, t))
+            }
+        }
+    }
+    finish_map_hash(m)
+}
