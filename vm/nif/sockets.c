@@ -110,8 +110,8 @@ struct Socket {
     unsigned state;
     /* What we wait for. */
     int selected;
-    /* Somebody else closes the file. */
-    bool foreign;
+    /* An adopted file belongs to its original owner. Ignoring it only suspends selection. */
+    bool foreign, ignored;
     /* The connection is over, and those have not been told yet who send or who receive: each hears it once. */
     bool over, tells_sender, tells_receiver, told_owner, knows;
     int why; /* what those hear who ask for the first time after sending has failed */
@@ -429,7 +429,7 @@ static void await(struct Socket *s, int ways, bool on)
 {
     int change = on ? ways & ~s->selected : ways & s->selected;
     if (!change || s->fd < 0) return;
-    driver_select(s->port, (ErlDrvEvent)(intptr_t)s->fd, change | (on ? ERL_DRV_USE : 0), on);
+    if (!s->ignored) driver_select(s->port, (ErlDrvEvent)(intptr_t)s->fd, change | (on ? ERL_DRV_USE : 0), on);
     s->selected = on ? s->selected | change : s->selected & ~change;
 }
 static void close_file(struct Socket *s)
@@ -439,6 +439,7 @@ static void close_file(struct Socket *s)
     /* The file is closed by `let_go`, once nobody waits for it any more. */
     driver_select(s->port, (ErlDrvEvent)(intptr_t)fd, ERL_DRV_READ | ERL_DRV_WRITE | (s->foreign ? ERL_DRV_USE_NO_CALLBACK : ERL_DRV_USE), 0);
     s->selected = 0, s->fd = -1, s->state = 0;
+    s->foreign = s->ignored = false;
 }
 static void let_go(ErlDrvEvent file, void *reserved)
 {
@@ -1133,7 +1134,7 @@ static void send_stream(ErlDrvData data, ErlIOVec *v)
         /* This side is to be closed when all is written. Whoever sends more than that loses what is left. */
         answer_sender(s, from, &token, HAS_CLOSED);
         drop_token(&token);
-        s->tells_sender = false;
+        /* A read that already saw EOF still has one close to report to the next sender. */
         return send_error(s, HAS_CLOSED);
     }
     for (size_t i = 0; i < n; i++) head[i] = (unsigned char)(size >> 8 * (n - 1 - i));
@@ -1274,6 +1275,7 @@ static ssize_t do_adopt(struct Socket *s, struct Input in, char **to)
     if (a.ss_family != s->family) return refuse(EINVAL, to);
     set_nonblocking(fd);
     s->fd = fd, s->state = IS_OPEN;
+    s->foreign = true;
     if (get4(in.at + 6)) s->state |= IS_BOUND;
     size = sizeof a;
     // Of a socket for datagrams it is not asked whether it has been connected already, so that one has to be connected again.
@@ -2115,8 +2117,10 @@ static ssize_t control(ErlDrvData data, unsigned command, char *from, size_t siz
     case IGNORE_FILE:
         if (size != 1) return refuse(EINVAL, to);
         if (!(s->state & IS_CONNECTED)) return refuse(ENOTCONN, to);
-        if (s->datagrams) return refuse(EINVAL, to);
-        s->foreign = in.at[0];
+        if (s->datagrams || in.at[0] > 1 || s->ignored == in.at[0]) return refuse(EINVAL, to);
+        s->ignored = in.at[0];
+        if (s->ignored) driver_select(s->port, (ErlDrvEvent)(intptr_t)s->fd, ERL_DRV_READ | ERL_DRV_WRITE | ERL_DRV_USE_NO_CALLBACK, 0);
+        else if (s->selected) driver_select(s->port, (ErlDrvEvent)(intptr_t)s->fd, s->selected | ERL_DRV_USE, 1);
         return done(to);
     case SERVICE_NAMED: return find_service(in, true, to);
     case SERVICE_AT: return find_service(in, false, to);

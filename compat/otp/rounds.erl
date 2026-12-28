@@ -48,7 +48,18 @@ one(Module, R) ->
     [{lists:concat([Module, ":", Name]), steps:number(R, I), X} || {{Name, _}, I, X} <- lists:zip3(Cases, lists:seq(1, length(Cases)), Said)].
 
 %% What takes too long is part of the answer.
+%% In a series, give each completed step a fresh timeout for the next one.
+one_case(Module, Do) when is_function(Do, 1) ->
+    Me = self(),
+    one_case(Module, fun() -> Do(fun() -> Me ! {progress, self()} end) end);
 one_case(Module, Do) ->
     Me = self(),
     P = spawn_link(fun() -> process_flag(trap_exit, true), Me ! {said, Module:attempt(Do)} end),
-    receive {said, X} -> X; {'EXIT', P, Why} -> {ended, Why} after 10000 -> exit(P, kill), hangs end.
+    answer(P).
+answer(P) ->
+    receive
+        {progress, P} -> answer(P);
+        {said, X} -> X;
+        {'EXIT', P, Why} -> {ended, Why}
+    after 10000 -> exit(P, kill), hangs
+    end.

@@ -30,6 +30,20 @@ named(Name, N) -> put(ports, [{Name, N} | case get(ports) of undefined -> []; So
 %% What messages come until none has come for a while.
 heard() -> heard(50).
 heard(Ms) -> receive X -> [without_port(X) | heard(Ms)] after Ms -> [] end.
+%% Wait for the replies, then include any extra messages too. one_case bounds the wait.
+replies(0) -> heard(20);
+replies(N) -> receive X -> [without_port(X) | replies(N - 1)] end.
+
+%% Keep the order, including any other socket's messages before the expected one.
+through(Event) ->
+    receive
+        Event -> [Event | heard(20)];
+        X -> [without_port(X) | through(Event)]
+    end.
+
+%% Start the next step's timeout only when this one's answer is complete.
+step(Progress, Reply) -> Progress(), Reply.
+
 %% Only the first of a reply's numbers is always the same.
 without_port({inet_async, _, _, What}) -> {inet_async, What};
 without_port(X) -> X.
@@ -101,11 +115,13 @@ until_written(S) -> case erlang:port_info(S, queue_size) of {queue_size, N} when
 until_closed(S, N) -> case prim_inet:getstatus(S) of {ok, [_ | _]} when N > 0 -> wait(5), until_closed(S, N - 1); _ -> ok end.
 wait(Ms) -> receive after Ms -> ok end.
 
+twice(A, B) -> [A, B, replies(length([ok || {ok, _} <- [A, B]]))].
+
 acts() -> [
     {recv, fun(S) -> gen_tcp:recv(S, 0, 30) end}, {recv_some, fun(S) -> [gen_tcp:recv(S, 4, 30), gen_tcp:recv(S, 100, 30), gen_tcp:recv(S, 1 bsl 27, 30)] end}, {recv_now, fun(S) -> gen_tcp:recv(S, 0, 0) end},
-    {recv_twice, fun(S) -> [prim_inet:async_recv(S, 0, 20), prim_inet:async_recv(S, 0, 10), heard(60)] end},
+    {recv_twice, fun(S) -> twice(prim_inet:async_recv(S, 0, 20), prim_inet:async_recv(S, 0, 10)) end},
     {send, fun(S) -> [gen_tcp:send(S, "out"), wait(20), gen_tcp:send(S, ""), gen_tcp:send(S, [<<"o">>, "u" | <<"t">>])] end}, {send_bad, fun(S) -> gen_tcp:send(S, [a]) end},
-    {accept, fun(S) -> gen_tcp:accept(S, 20) end}, {accept_twice, fun(S) -> [prim_inet:async_accept(S, 20), prim_inet:async_accept(S, 10), heard(60)] end},
+    {accept, fun(S) -> gen_tcp:accept(S, 20) end}, {accept_twice, fun(S) -> twice(prim_inet:async_accept(S, 20), prim_inet:async_accept(S, 10)) end},
     {listen, fun(S) -> prim_inet:listen(S, 5) end}, {bind, fun(S) -> case prim_inet:bind(S, ?HERE, 0) of {ok, N} -> named(new, N), ok; E -> E end end}, {bind_any, fun(S) -> case prim_inet:bind(S, any, 0) of {ok, _} -> ok; E -> E end end},
     {bind_v6, fun(S) -> prim_inet:bind(S, {0, 0, 0, 0, 0, 0, 0, 1}, 0) end},
     {connect, fun(S) -> {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), {prim_inet:connect(S, ?HERE, port(target, L), 100), prim_inet:peername(S)} end},
@@ -124,7 +140,7 @@ acts() -> [
     {close, fun(S) -> [gen_tcp:close(S), gen_tcp:close(S), prim_inet:close(S), erlang:port_info(S)] end}, {port_close, fun(S) -> [port_close(S), heard()] end}, {port_close_twice, fun(S) -> port_close(S), port_close(S) end},
     {close_message, fun(S) -> S ! {self(), close}, heard() end}, {command, fun(S) -> S ! {self(), {command, "cmd"}}, heard() end}, {port_command, fun(S) -> [port_command(S, "abc"), port_command(S, <<0, 0, "abc">>), port_command(S, [<<0, 4, 131, 109>>, "abc"], [nosuspend])] end},
     {info, fun(S) -> [erlang:port_info(S, I) || I <- [name, connected, links, input, output, queue_size, os_pid, registered_name, parallelism]] end},
-    {give_away, fun(S) -> [gen_tcp:controlling_process(S, spawn(fun() -> wait(200) end)), gen_tcp:controlling_process(S, self())] end},
+    {give_away, fun(S) -> Owner = self(), [gen_tcp:controlling_process(S, spawn(fun() -> M = monitor(process, Owner), receive {'DOWN', M, process, Owner, _} -> ok end end)), gen_tcp:controlling_process(S, self())] end},
     {give_to_nobody, fun(S) -> {P, M} = spawn_monitor(fun() -> ok end), receive {'DOWN', M, _, _, _} -> ok end, gen_tcp:controlling_process(S, P) end},
     {control, fun(S) -> [attempt(fun() -> erlang:port_control(S, C, D) end) || C <- [0, 1, 7, 42, 66, 16#03f1a300, 16#03f1a30a, 16#03f1a33d, 16#03f1a3ff], D <- [[], [0, 0, 0, 0]]] end},
     {udp_recv, fun(S) -> [gen_udp:recv(S, 0, 20), gen_udp:recv(S, 2, 20)] end}, {udp_send, fun(S) -> [gen_udp:send(S, ?HERE, 9, "out"), gen_udp:send(S, "out"), gen_udp:send(S, {?HERE, 9}, "out"), gen_udp:send(S, {0, 0, 0, 0, 0, 0, 0, 1}, 9, "out")] end},
@@ -135,7 +151,7 @@ file() -> F = "sockets" ++ integer_to_list(erlang:unique_integer([positive])), o
 %% ---- packets, whole and in pieces
 
 cut_packets() ->
-    [{lists:concat(["packets_", name(Packet), "_", Mode, "_", I]), fun() -> packets(Packet, Mode, Options, Data) end}
+    [{lists:concat(["packets_", name(Packet), "_", Mode, "_", I]), fun(Progress) -> packets(Packet, Mode, Options, Data, Progress) end}
         || {Packet, Data} <- [
             {{packet, raw}, ["some data"]}, {{packet, 1}, [[3, "abc", 0, 5, "hello", 200, "end"]]}, {{packet, 2}, [[0, 3, "abc", 0, 0, 0, 5, "hello", 1, 0, "end"], [200, 200, "end"]]},
             {{packet, 4}, [[<<3:32>>, "abc", <<0:32>>, <<5:32>>, "hello", <<200:32>>, "end"], [<<16#ffffffff:32>>, "abc"], [<<16#4000001:32>>, "abc"], [<<16#7fffffff:32>>]]},
@@ -151,14 +167,14 @@ cut_packets() ->
            Packet =/= {packet, cdr} orelse I < 3].
 name({packet, N}) -> N;
 name({N, _}) -> N.
-packets(Packet, Mode, Options, All) ->
+packets(Packet, Mode, Options, All, Progress) ->
     [{Cut, begin
         {S, P} = pair(Options ++ [Packet, {active, false}] ++ [{packet, line} || element(1, Packet) =:= line_delimiter], [binary, {active, false}, {nodelay, true}]),
         Here = self(),
         Sender = spawn(fun() -> receive go -> [begin gen_tcp:send(P, Piece), wait(2) end || Piece <- pieces(iolist_to_binary(Data), Cut)], Here ! all_sent, receive close -> gen_tcp:close(P) end end end),
         ok = gen_tcp:controlling_process(P, Sender),
         Sender ! go,
-        X = received(Mode, S, 40, Sender), flush(), gen_tcp:close(S), X
+        X = received(Mode, S, 40, Sender), flush(), gen_tcp:close(S), step(Progress, X)
     end} || Data <- All, Cut <- case Packet of {packet, raw} -> [whole]; _ -> [whole, 1, 4] end].
 flush() -> receive _ -> flush() after 0 -> ok end.
 pieces(B, whole) -> [B];
@@ -194,7 +210,7 @@ close_when_sent(Sender) -> receive all_sent -> Sender ! close after 0 -> ok end.
 %% ---- what takes several to do
 
 others() -> [
-    {udp_modes, fun() -> [udp_messages(Options, Way) || Options <- [[], [binary], [binary, {header, 3}], [{header, 3}], [binary, {deliver, port}], [{buffer, 4}], [binary, {buffer, 4}, {recbuf, 5000}], [{read_packets, 1}], [{recbuf, 9000}, {buffer, 3}]], Way <- [passive, active, once, counted]] end},
+    {udp_modes, fun(Progress) -> [step(Progress, udp_messages(Options, Way)) || Options <- [[], [binary], [binary, {header, 3}], [{header, 3}], [binary, {deliver, port}], [{buffer, 4}], [binary, {buffer, 4}, {recbuf, 5000}], [{read_packets, 1}], [{recbuf, 9000}, {buffer, 3}]], Way <- [passive, active, once, counted]] end},
     {udp_extra, fun() -> [udp_extra(inet, ?HERE, Options, Way) || Options <- [[{recvtos, true}], [{recvttl, true}], [{recvtos, true}, {recvttl, true}, {tos, 16}, {ttl, 7}]], Way <- [passive, active]] end},
     {udp_extra_v6, fun() -> [udp_extra(inet6, {0, 0, 0, 0, 0, 0, 0, 1}, Options, Way) || Options <- [[{recvtclass, true}], [{recvtclass, true}, {tclass, 32}]], Way <- [passive, active]] end},
     {udp_send_extra, fun() ->
@@ -222,7 +238,11 @@ others() -> [
         {ok, S} = gen_udp:open(0, [{multicast_if, ?HERE}, {multicast_ttl, 0}, {multicast_loop, true}]), port(here, S),
         [gen_udp:send(S, Group, N, "all"), gen_udp:recv(R, 0, 100), inet:setopts(R, [{drop_membership, {Group, ?HERE}}]), gen_udp:send(S, Group, N, "none"), gen_udp:recv(R, 0, 50)] end},
     {udp_in_use, fun() -> {ok, S} = gen_udp:open(0, [{ip, ?HERE}]), N = port(taken, S), [gen_udp:open(N, [{ip, ?HERE}]), gen_udp:open(N, [{ip, {1, 2, 3, 4}}])] end},
-    {udp_owner, fun() -> {S, R} = udp_pair(inet, ?HERE, [{active, true}]), {ok, N} = inet:port(R), Me = self(), P = spawn(fun() -> Me ! {other, heard(200)} end), [gen_udp:send(S, ?HERE, N, "1"), wait(20), gen_udp:controlling_process(R, P), gen_udp:send(S, ?HERE, N, "2"), heard(400), wait(50), erlang:port_info(R)] end},
+    {udp_owner, fun() ->
+        {S, R} = udp_pair(inet, ?HERE, [{active, true}]), {ok, N} = inet:port(R), Me = self(),
+        {P, Ref} = spawn_monitor(fun() -> Me ! {other, replies(2)} end),
+        [gen_udp:send(S, ?HERE, N, "1"), until_received(R), gen_udp:controlling_process(R, P),
+            gen_udp:send(S, ?HERE, N, "2"), replies_from(P, Ref), until_released(R), erlang:port_info(R)] end},
 
     {connect_ways, fun() ->
         {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), N = port(listening, L),
@@ -240,13 +260,18 @@ others() -> [
     {accept_several, fun() ->
         {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}, {active, false}]), {ok, N} = inet:port(L), Me = self(),
         Ps = [spawn(fun() -> {ok, A} = gen_tcp:accept(L), {ok, D} = gen_tcp:recv(A, 0), Me ! {D, erlang:port_info(A, connected) =:= {connected, self()}}, gen_tcp:recv(A, 0), Me ! {over, D} end) || _ <- lists:seq(1, 5)], wait(30),
-        exit(hd(Ps), kill), wait(10), Cs = [begin {ok, C} = gen_tcp:connect(?HERE, N, []), gen_tcp:send(C, [$a + I]), C end || I <- lists:seq(1, 4)], X = lists:sort(heard()), [gen_tcp:close(C) || C <- Cs], [X, lists:sort(heard())] end},
+        exit(hd(Ps), kill), wait(10), Cs = [begin {ok, C} = gen_tcp:connect(?HERE, N, []), gen_tcp:send(C, [$a + I]), C end || I <- lists:seq(1, 4)], X = lists:sort(replies(4)), [gen_tcp:close(C) || C <- Cs], [X, lists:sort(replies(4))] end},
     {accept_closed, fun() -> {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), Me = self(), [spawn(fun() -> Me ! {said, gen_tcp:accept(L, T)} end) || T <- [infinity, 1000]], wait(30), {gen_tcp:close(L), heard(), gen_tcp:accept(L)} end},
-    {accept_timeouts, fun() -> {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), Me = self(), [spawn(fun() -> Me ! {T, gen_tcp:accept(L, T)} end) || T <- [150, 50, 100, 0]], heard(120) end},
+    {accept_timeouts, fun() ->
+        {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), Me = self(),
+        Times = [150, 50, 100, 0],
+        [spawn(fun() -> Me ! {T, gen_tcp:accept(L, T)} end) || T <- Times],
+        %% The four callers can be scheduled in any order. Keep every reply, keyed by its timeout.
+        [receive {T, _} = Reply -> Reply end || T <- lists:sort(Times)] ++ heard(0) end},
     {accept_late, fun() -> {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}, {active, true}]), {ok, N} = inet:port(L), {ok, C} = gen_tcp:connect(?HERE, N, []), gen_tcp:send(C, "early"), gen_tcp:close(C), wait(20), {ok, _} = gen_tcp:accept(L, 0), heard() end},
     {accept_owner_gone, fun() -> {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), {ok, N} = inet:port(L), P = spawn(fun() -> gen_tcp:accept(L) end), wait(20), exit(P, kill), wait(20), {ok, C} = gen_tcp:connect(?HERE, N, [{active, false}]), {ok, A} = gen_tcp:accept(L, 200), gen_tcp:send(A, "to me"), gen_tcp:recv(C, 0, 100) end},
 
-    {large, fun() -> [large(Options, Size) || Options <- [[], [{packet, 4}], [{buffer, 100000}], [{active, true}], [{sndbuf, 5000}, {recbuf, 5000}], [{delay_send, true}], [{high_watermark, 100}, {low_watermark, 10}]], Size <- [100000, 3000000]] end},
+    {large, fun(Progress) -> [step(Progress, large(Options, Size, Progress)) || Options <- [[], [{packet, 4}], [{buffer, 100000}], [{active, true}], [{sndbuf, 5000}, {recbuf, 5000}], [{delay_send, true}], [{high_watermark, 100}, {low_watermark, 10}]], Size <- [100000, 3000000]] end},
     {large_receive, fun() -> {C, A} = pair([binary, {active, false}]), spawn_link(fun() -> gen_tcp:send(C, binary:copy(<<"0123456789">>, 100000)) end), [begin {ok, X} = gen_tcp:recv(A, N, 5000), {byte_size(X), erlang:phash2(X)} end || N <- [1, 10, 100000, 1, 899888]] end},
     {send_timeout, fun() -> [slow(Options) || Options <- [[{send_timeout, 50}], [{send_timeout, 50}, {send_timeout_close, true}]]] end},
     {send_busy_closed, fun() -> {C, A} = pair([binary, {active, false}]), Me = self(), P = spawn(fun() -> receive go -> Me ! {sent, fill(C)} end end), gen_tcp:controlling_process(C, P), P ! go, wait(50), gen_tcp:close(A), heard(100) end},
@@ -263,27 +288,54 @@ others() -> [
     {linger, fun() -> {C, A} = pair([binary, {active, false}, {linger, {true, 0}}]), gen_tcp:send(C, "lost"), gen_tcp:close(C), wait(20), {_, _} = {gen_tcp:recv(A, 0, 100), gen_tcp:recv(A, 0, 100)} end},
     {empty_queue, fun() -> {C, A} = pair([binary, {active, false}, {high_watermark, 10000000}]), gen_tcp:send(C, binary:copy(<<"sub">>, 1000000)), X = prim_inet:subscribe(C, [subs_empty_out_q]), {element(1, X), heard(20), element(1, rest_hash(A, 200)), heard(), prim_inet:subscribe(C, [subs_empty_out_q])} end},
 
-    {half_closed, fun() -> [begin {C, A} = pair(Options), [gen_tcp:shutdown(C, write), wait(20), heard(), gen_tcp:send(A, "still"), wait(20), gen_tcp:recv(C, 0, 50), gen_tcp:recv(A, 0, 50), gen_tcp:recv(A, 0, 50), inet:getopts(A, [active]), prim_inet:getstatus(A), gen_tcp:send(A, "more"), wait(20), gen_tcp:recv(C, 0, 50), inet:setopts(A, [{active, true}]), heard(), inet:setopts(A, [{active, false}]), gen_tcp:recv(A, 0, 50), gen_tcp:recv(A, 0, 50), inet:setopts(A, [{active, once}]), heard(), inet:getopts(A, [active]), gen_tcp:close(A), gen_tcp:recv(C, 0, 50)] end
+    {half_closed, fun(Progress) -> [step(Progress, begin
+        {C, A} = pair(Options), Active = proplists:get_value(active, Options),
+        [gen_tcp:shutdown(C, write), wait(20), case Active of false -> heard(); _ -> through({tcp_closed, A}) end,
+            gen_tcp:send(A, "still"), case Active of false -> wait(20); _ -> until_received(C) end,
+            gen_tcp:recv(C, 0, 50), gen_tcp:recv(A, 0, 50), gen_tcp:recv(A, 0, 50), inet:getopts(A, [active]), prim_inet:getstatus(A),
+            gen_tcp:send(A, "more"), case Active of 2 -> until_received(C, 2); _ -> wait(20) end,
+            gen_tcp:recv(C, 0, 50), inet:setopts(A, [{active, true}]),
+            case Active of false -> through({tcp_closed, A}); true -> replies(2); once -> replies(1); 2 -> through({tcp_passive, C}) end,
+            inet:setopts(A, [{active, false}]), gen_tcp:recv(A, 0, 50), gen_tcp:recv(A, 0, 50), inet:setopts(A, [{active, once}]),
+            heard(), inet:getopts(A, [active]), gen_tcp:close(A), gen_tcp:recv(C, 0, 50)]
+        %% In active mode the last recv returns einval. Collect this pair's EOF here
+        %% before it can appear among the next pair's messages.
+        ++ case Active of true -> [through({tcp_closed, C})]; _ -> [] end
+    end)
         || Options <- [[{active, false}], [{active, false}, {exit_on_close, false}], [{active, true}, {exit_on_close, false}], [{active, once}, {exit_on_close, false}], [{active, 2}, {exit_on_close, false}]]] end},
     {reset, fun() -> [begin {C, A} = pair(Options), inet:setopts(C, [{linger, {true, 0}}]), gen_tcp:close(C), wait(20), [heard(), gen_tcp:recv(A, 0, 50), gen_tcp:recv(A, 0, 50), gen_tcp:send(A, "x"), gen_tcp:send(A, "x"), heard()] end || Active <- [true, false, once], Options <- [[{active, Active}, {show_econnreset, S}, {exit_on_close, E}] || S <- [true, false], E <- [true, false]]] end},
     {reset_send, fun() -> [begin {C, A} = pair([{active, Active}, {show_econnreset, Show}]), gen_tcp:send(A, "unread"), wait(10), gen_tcp:close(C), wait(20), heard(), [gen_tcp:send(A, "1"), wait(20), gen_tcp:send(A, "2"), gen_tcp:send(A, "3"), gen_tcp:recv(A, 0, 50), gen_tcp:recv(A, 0, 50), heard()] end || Active <- [false], Show <- [true, false]] end},
     %% Nobody waits for what is written later. The next one who sends or receives hears that it has failed.
-    {fails_late, fun() -> [begin
+    {fails_late, fun(Progress) -> [step(Progress, begin
         {C, A} = pair([{active, Active}, {delay_send, Delay}, {show_econnreset, Show}, {exit_on_close, Exit}]), inet:setopts(A, [{active, false}]), gen_tcp:send(C, "hello"), until_written(C), X = [gen_tcp:shutdown(C, write), gen_tcp:send(C, "hello")], until_closed(C, 200),
         {X, prim_inet:getstatus(C), [case W of send -> gen_tcp:send(C, "hello"); recv -> gen_tcp:recv(C, 0, 20); other -> gen_tcp:recv(A, 0, 1000) end || W <- Then], prim_inet:getstatus(C), heard()}
-    end || Active <- [false, true, once], Delay <- [true, false], Show <- [true, false], Exit <- [true, false], Then <- [[send, send, recv, recv], [recv, send, recv, send], [other, send]]] end},
+    end) || Active <- [false, true, once], Delay <- [true, false], Show <- [true, false], Exit <- [true, false], Then <- [[send, send, recv, recv], [recv, send, recv, send], [other, send]]] end},
     %% This side is to be closed when all is written, but somebody sends more.
-    {shuts_later, fun() -> [begin
+    {shuts_later, fun(Progress) -> [step(Progress, begin
         {C, A} = pair([binary, {active, Active}, {delay_send, Delay}, {show_econnreset, Show}, {exit_on_close, false}, {sndbuf, 100000}, {recbuf, 100000}]), inet:setopts(A, [{active, false}]), gen_tcp:send(C, binary:copy(<<"m">>, 3000000)), {queue_size, Q} = erlang:port_info(C, queue_size),
         X = [Q > 0, gen_tcp:shutdown(C, How), prim_inet:getstatus(C)],
-        Y = [case W of send -> gen_tcp:send(C, "hello"); recv -> gen_tcp:recv(C, 0, 20); _ -> gen_tcp:shutdown(C, W) end || W <- Then], {queue_size, Q1} = erlang:port_info(C, queue_size),
-        Z = prim_inet:getstatus(C), {case rest_hash(A) of {3000000, _, _} = All -> All; {_, _, E} -> E end, X, Y, Q1 > 0, Z, prim_inet:getstatus(C), gen_tcp:send(C, "hello"), heard()}
-    end || How <- [write, read_write], Active <- [false, true], Delay <- [true, false], Show <- [true, false], Then <- [[], [send, send, recv, recv], [recv, send, recv, send], [write, send, write], [read, send]]] end},
-    {shuts_both, fun() -> [begin
+        %% After shutting down reads, let the active side see EOF before the next send.
+        {Y, Early} = case {Active, Then} of
+            {true, [read, send]} ->
+                Read = gen_tcp:shutdown(C, read),
+                Closed = receive {tcp_closed, C} = Message -> Message end,
+                {[Read, gen_tcp:send(C, "hello")], [Closed]};
+            _ ->
+                {[case W of send -> gen_tcp:send(C, "hello"); recv -> gen_tcp:recv(C, 0, 20); _ -> gen_tcp:shutdown(C, W) end || W <- Then], []}
+        end, {queue_size, Q1} = erlang:port_info(C, queue_size),
+        Z = prim_inet:getstatus(C), {case rest_hash(A) of {3000000, _, _} = All -> All; {_, _, E} -> E end, X, Y, Q1 > 0, Z, prim_inet:getstatus(C), gen_tcp:send(C, "hello"), Early ++ heard()}
+    end) || How <- [write, read_write], Active <- [false, true], Delay <- [true, false], Show <- [true, false], Then <- [[], [send, send, recv, recv], [recv, send, recv, send], [write, send, write], [read, send]]] end},
+    {shuts_both, fun(Progress) -> [step(Progress, begin
         {C, A} = pair([binary, {active, false}, {exit_on_close, false}, {sndbuf, 100000}, {recbuf, 100000}]), gen_tcp:send(C, binary:copy(<<"m">>, 3000000)),
         X = [[gen_tcp:shutdown(C, H) || H <- How], gen_tcp:recv(C, 0, 20), gen_tcp:send(A, "to you"), wait(20), gen_tcp:recv(C, 0, 20), gen_tcp:recv(C, 0, 20)], Y = case rest_hash(A) of {3000000, _, _} = All -> All; {_, _, E} -> E end, inet:setopts(C, [{active, Active}]),
-        {X, Y, gen_tcp:recv(C, 0, 20), gen_tcp:send(A, "and more"), gen_tcp:recv(C, 0, 20), gen_tcp:recv(C, 0, 20), heard(), prim_inet:getstatus(C), gen_tcp:close(A), heard(), gen_tcp:recv(C, 0, 20)}
-    end || How <- [[write], [read_write], [write, read_write], [read_write, write], [read_write, read], [read, write]], Active <- [false, true]] end},
+        %% Active readers get either the data or EOF now. Only the former still await EOF.
+        First = gen_tcp:recv(C, 0, 20), Sent = gen_tcp:send(A, "and more"),
+        Next = gen_tcp:recv(C, 0, 20), Last = gen_tcp:recv(C, 0, 20),
+        Messages = case Active of true -> replies(1); false -> heard() end,
+        More = Active andalso not lists:member({tcp_closed, C}, Messages),
+        {X, Y, First, Sent, Next, Last, Messages, prim_inet:getstatus(C), gen_tcp:close(A),
+            case More of true -> replies(1); false -> heard() end, gen_tcp:recv(C, 0, 20)}
+    end) || How <- [[write], [read_write], [write, read_write], [read_write, write], [read_write, read], [read, write]], Active <- [false, true]] end},
     {shuts_before_a_file, fun() -> [begin
         {C, A} = pair([binary, {active, false}, {sndbuf, 100000}, {recbuf, 100000}]), F = file(), file:write_file(F, "from a file"), Me = self(), gen_tcp:send(C, binary:copy(<<"m">>, 3000000)), X = gen_tcp:shutdown(C, How),
         gen_tcp:controlling_process(A, spawn(fun() -> wait(50), Me ! {rest, rest_hash(A)} end)), Y = [file:sendfile(F, C), prim_inet:getstatus(C), gen_tcp:send(C, "hello")], {X, Y, receive {rest, Z} -> Z after 5000 -> none end}
@@ -295,15 +347,14 @@ others() -> [
         {X, [case W of send -> gen_tcp:send(C, "hello"); recv -> gen_tcp:recv(C, 0, 20) end || W <- Then], prim_inet:getstatus(C), heard()}
     end || Active <- [false, true], Show <- [true, false], Then <- [[send, send, recv, recv], [recv, send, recv, send]]] end},
     %% Who sends waits if there is too much with what others have left, and only until less than the lower mark is left, not until nothing is.
-    {goes_on, fun() -> [begin
+    {goes_on, fun(Progress) -> [step(Progress, begin
         {C, A} = pair([binary, {active, false}, {sndbuf, 100000}, {recbuf, 100000}, {low_watermark, 500000}, {high_watermark, 1000000}]), Me = self(),
-        P = spawn(fun() -> receive go -> ok end, [begin X = gen_tcp:send(C, binary:copy(<<"m">>, N)), {queue_size, Q} = erlang:port_info(C, queue_size), Me ! {sent, X, [Q > Least || Least <- [1000000, 500000, 100000]]} end || N <- [First, Second]], receive stop -> ok end end),
-        gen_tcp:controlling_process(C, P), P ! go, wait(50),
-        Until = fun F(Waited) -> receive {sent, X, Left} -> {Waited, X, Left} after 1 -> {ok, _} = gen_tcp:recv(A, 20000, 1000), F(true) end end,
-        X = [Until(false), Until(false)], P ! stop, X
-    end || First <- [3000000, 1500000, 1000], Second <- [10, 600000, 3000000]] end},
+        P = spawn(fun() -> [begin receive go -> ok end, X = gen_tcp:send(C, binary:copy(<<"m">>, N)), {queue_size, Q} = erlang:port_info(C, queue_size), Me ! {sent, X, [Q > Least || Least <- [1000000, 500000, 100000]]} end || N <- [First, Second]], receive stop -> ok end end),
+        gen_tcp:controlling_process(C, P),
+        X = [begin P ! go, until_sent(C, A, false) end || _ <- [First, Second]], P ! stop, X
+    end) || First <- [3000000, 1500000, 1000], Second <- [10, 600000, 3000000]] end},
     %% It is closed, and still has something to write: one can ask about it, but not use it.
-    {still_writes, fun() -> [begin
+    {still_writes, fun(Progress) -> [step(Progress, begin
         {C, A} = pair([binary, {active, false}, {sndbuf, 100000}, {recbuf, 100000}]), Me = self(),
         P = spawn(fun() -> receive go -> ok end, gen_tcp:send(C, binary:copy(<<"m">>, 3000000)), Me ! sent, case How of normal -> ok; port_close -> port_close(C), receive x -> ok end; kill -> receive x -> ok end; _ -> exit(How) end end),
         gen_tcp:controlling_process(C, P), P ! go, receive sent -> wait(20) end, How =:= kill andalso exit(P, kill), wait(20),
@@ -314,7 +365,7 @@ others() -> [
             fun() -> erlang:port_set_data(C, x) end, fun() -> erlang:port_get_data(C) end, fun() -> gen_tcp:shutdown(C, write) end, fun() -> inet:setopts(C, [{active, true}]) end, fun() -> port_close(C) end]],
             receive {'DOWN', M, port, C, Y} -> Y after 0 -> none end, attempt(fun() -> link(C) end), heard(10), About()],
         {X, rest_hash(A), wait(20), About(), lists:member(C, erlang:ports())}
-    end || How <- [normal, kill, broken, port_close]] end},
+    end) || How <- [normal, kill, broken, port_close]] end},
 
     {drops_the_rest, fun() -> [begin
         {C, A} = pair([binary, {active, false}, {show_econnreset, true}, {sndbuf, 100000}, {recbuf, 100000}]), Me = self(),
@@ -325,13 +376,25 @@ others() -> [
     end || How <- [close, port_close, normal, broken]] end},
 
     {owner_ends, fun() -> [begin {C, A} = pair([{active, false}]), P = spawn(fun() -> receive go -> exit(Why) end end), gen_tcp:controlling_process(C, P), P ! go, [gen_tcp:recv(A, 0, 200), wait(10), erlang:port_info(C)] end || Why <- [normal, kill, other]] end},
-    {owner_changes, fun() -> [begin {C, A} = pair([{active, Active}]), Me = self(), gen_tcp:send(A, "before"), wait(20), P = spawn(fun() -> X = heard(100), Me ! {other, X, attempt(fun() -> inet:getopts(C, [active]) end)} end), X = gen_tcp:controlling_process(C, P), gen_tcp:send(A, "after"), {X, heard(200)} end || Active <- [true, false, once, 3]] end},
+    {owner_changes, fun() -> [begin
+        {C, A} = pair([{active, Active}]), Me = self(), gen_tcp:send(A, "before"),
+        %% Leave the first message in the old owner's mailbox for controlling_process to move.
+        case Active of false -> ok; _ -> until_received(C) end,
+        N = case Active of false -> 0; once -> 1; _ -> 2 end,
+        P = spawn(fun() -> receive sent -> ok end, Messages = replies(N),
+            Me ! {other, Messages, attempt(fun() -> inet:getopts(C, [active]) end)} end),
+        X = gen_tcp:controlling_process(C, P), gen_tcp:send(A, "after"), P ! sent,
+        {X, replies(case Active of false -> 1; _ -> 2 end)}
+    end || Active <- [true, false, once, 3]] end},
     {link_broken, fun() -> {C, A} = pair([{active, false}]), unlink(C), P = spawn_link(fun() -> link(C), exit(broken) end), [heard(), gen_tcp:recv(A, 0, 50), is_pid(P)] end},
     %% More pieces than the system takes at once, of many sizes.
-    {many_pieces, fun() -> [begin
-        {C, A} = pair([binary, {active, false}, {packet, Packet}]), D = [binary:copy(<<I>>, Size + I) || I <- lists:seq(1, N)], Size0 = iolist_size(D),
-        [gen_tcp:send(C, D), case gen_tcp:recv(A, case Packet of raw -> Size0; _ -> 0 end, 2000) of {ok, X} -> {X =:= iolist_to_binary(D), byte_size(X)}; E -> E end] end || Packet <- [raw, 2, 4], N <- [1, 16, 17, 40, 200], Size <- [0, 65, 100]] end},
-    {many_requests, fun() -> {C, A} = pair([{active, false}]), [prim_inet:async_recv(C, 0, 0) || _ <- lists:seq(1, 65532)], flush(), [{gen_tcp:send(A, [$a + I]), prim_inet:async_recv(C, 0, 100), heard(10)} || I <- lists:seq(1, 6)] end},
+    {many_pieces, fun(Progress) -> [step(Progress, begin
+        {C, A} = pair([binary, {active, false}, {packet, Packet}]),
+        %% This row returns byte counts, never port numbers. They can coincide.
+        erase(ports), D = [binary:copy(<<I>>, Size + I) || I <- lists:seq(1, N)], Size0 = iolist_size(D),
+        [gen_tcp:send(C, D), case gen_tcp:recv(A, case Packet of raw -> Size0; _ -> 0 end, 2000) of {ok, X} -> {X =:= iolist_to_binary(D), byte_size(X)}; E -> E end] end) || Packet <- [raw, 2, 4], N <- [1, 16, 17, 40, 200], Size <- [0, 65, 100]] end},
+    {many_requests, fun(Progress) -> {C, A} = pair([{active, false}]),
+        [begin prim_inet:async_recv(C, 0, 0), case I rem 4096 of 0 -> Progress(); _ -> ok end end || I <- lists:seq(1, 65532)], flush(), [{gen_tcp:send(A, [$a + I]), prim_inet:async_recv(C, 0, 100), heard(10)} || I <- lists:seq(1, 6)] end},
 
     {files, fun() ->
         {C, A} = pair([binary, {active, false}]), F = file(), file:write_file(F, binary:copy(<<"0123456789">>, 50000)), {ok, D} = file:open(F, [read, raw, binary]), Me = self(),
@@ -357,10 +420,10 @@ others() -> [
     %% OTP sends more than has a place in the head, with a wrong head.
     {packet_sizes, fun() -> [begin {C, A} = pair([binary, {active, false}, {packet, P}], [binary, {active, false}]), [{Size, gen_tcp:send(C, binary:copy(<<"x">>, Size)), case gen_tcp:recv(A, 0, 30) of {ok, X} -> binary:part(X, 0, min(6, byte_size(X))); E -> E end} || Size <- [0, 1, 255, 256, 65535, 65536], P =/= 1 orelse Size < 256, P =/= 2 orelse Size < 65536] end || P <- [1, 2, 4, line, http, asn1, raw]] end},
     {put_back, fun() -> {C, A} = pair([{active, false}, {packet, line}], []), gen_tcp:send(A, "one\ntwo"), wait(10), [gen_tcp:recv(C, 0, 50), gen_tcp:unrecv(C, "new\nal"), gen_tcp:unrecv(C, "newer\n"), gen_tcp:recv(C, 0, 50), gen_tcp:recv(C, 0, 50), gen_tcp:send(A, "\n"), gen_tcp:recv(C, 0, 50), inet:setopts(C, [{active, once}]), gen_tcp:unrecv(C, "now\nand\n"), heard(), inet:setopts(C, [{active, true}]), heard()] end},
-    {recv_waits, fun() -> {C, A} = pair([binary, {active, false}]), Me = self(), spawn(fun() -> Me ! {got, gen_tcp:recv(C, 10, 2000)} end), wait(20), [begin gen_tcp:send(A, "abc"), wait(5) end || _ <- [1, 2, 3, 4]], X = heard(), [X, gen_tcp:recv(C, 0, 50)] end},
+    {recv_waits, fun() -> {C, A} = pair([binary, {active, false}]), Me = self(), spawn(fun() -> Me ! {got, gen_tcp:recv(C, 10, 2000)} end), wait(20), [begin gen_tcp:send(A, "abc"), wait(5) end || _ <- [1, 2, 3, 4]], X = replies(1), [X, gen_tcp:recv(C, 0, 50)] end},
     {recv_active, fun() -> {C, _} = pair([binary, {active, true}]), [gen_tcp:recv(C, 0, 20), gen_tcp:recv(C, 0), inet:setopts(C, [{active, once}]), gen_tcp:recv(C, 5, 20)] end},
-    {recv_then_active, fun() -> {C, A} = pair([binary, {active, false}]), {ok, _} = prim_inet:async_recv(C, 0, 1000), [inet:setopts(C, [{active, true}]), gen_tcp:send(A, "to whom"), heard(), gen_tcp:send(A, "and now"), heard()] end},
-    {recv_closed, fun() -> {C, _} = pair([binary, {active, false}]), Me = self(), spawn(fun() -> Me ! {got, gen_tcp:recv(C, 0)} end), wait(20), [gen_tcp:close(C), heard()] end},
+    {recv_then_active, fun() -> {C, A} = pair([binary, {active, false}]), {ok, _} = prim_inet:async_recv(C, 0, 1000), [inet:setopts(C, [{active, true}]), gen_tcp:send(A, "to whom"), replies(1), gen_tcp:send(A, "and now"), replies(1)] end},
+    {recv_closed, fun() -> {C, _} = pair([binary, {active, false}]), Me = self(), spawn(fun() -> Me ! {got, gen_tcp:recv(C, 0)} end), wait(20), [gen_tcp:close(C), replies(1)] end},
     {names_of_ports, fun() -> [inet:getservbyname(N, P) || {N, P} <- [{http, tcp}, {"https", tcp}, {ssh, tcp}, {domain, udp}, {nothing, tcp}, {http, other}]] ++ [inet:getservbyport(N, P) || {N, P} <- [{80, tcp}, {443, tcp}, {53, udp}, {1, other}, {50000, tcp}]] end},
     {names_of_hosts, fun() -> [inet:gethostname(), inet:getaddr("localhost", inet), inet:getaddr({1, 2, 3, 4}, inet), inet:getaddrs("127.0.0.1", inet), inet:getaddr("::1", inet6), inet:getaddr(localhost, inet), element(1, inet:gethostbyname("localhost")), inet:getaddr("not a name", inet)] end},
     {interfaces, fun() -> {ok, L} = inet:getifaddrs(), {ok, Names} = inet:getiflist(), [lists:usort([N || {N, _} <- L]) =:= lists:usort([N || {N, _} <- L] ++ Names), length(Names), [E || {"lo0", _} = E <- L], inet:ifget("lo0", [addr, netmask, flags, mtu, hwaddr, broadaddr, dstaddr]), inet:ifget("nothing", [addr, flags]), inet:ifget("lo0", [other])] end},
@@ -368,16 +431,47 @@ others() -> [
     {names_of_interfaces, fun() -> [[inet:ifget(lists:duplicate(N, $x), [addr, mtu]) || N <- [0, 1, 15, 16, 40, 255, 256]], [attempt(fun() -> inet:ifget(X, [mtu]) end) || X <- [lo0, "lo0" ++ lists:duplicate(20, 0), ["lo", $0], [300], []]],
         [attempt(fun() -> inet:ifset("nothing0", O) end) || O <- [[], [{addr, {1, 2, 3, 4}}], [{addr, {1, 2, 3, 4, 5, 6, 7, 8}}], [{addr, any}], [{netmask, loopback}], [{broadaddr, {1, 2, 3, 4}}, {dstaddr, {1, 2, 3, 4}}], [{mtu, 1500}, {flags, [up]}], [{mtu, x}], [{flags, [down]}], [{hwaddr, "abc"}, {mtu, -1}], [{other, 1}]]],
         [inet:ifset(lists:duplicate(N, $x), [{mtu, 1500}]) || N <- [0, 1, 40, 256]]] end},
-    %% One of those with the same file closes it, or it would be closed again when it already is the file of another case.
+    %% An adopted descriptor is borrowed. Close its aliases before the original owner.
     {adopted, fun() ->
         {C, A} = pair([binary, {active, false}]), {ok, Fd} = inet:getfd(C), {ok, D} = gen_tcp:fdopen(Fd, [binary, {active, false}]),
-        [inet:peername(D) =:= inet:peername(C), gen_tcp:send(D, "through the other"), gen_tcp:recv(A, 0, 100), begin {ok, U} = gen_udp:open(0, [{fd, Fd}, {active, false}]), [prim_inet:getstatus(U), inet:peername(U), prim_inet:ignorefd(U, true)] end, prim_inet:ignorefd(C, true), prim_inet:ignorefd(D, true), gen_tcp:close(D), prim_inet:getstatus(C), gen_tcp:recv(A, 0, 20)] end},
+        Same = inet:peername(D) =:= inet:peername(C), Sent = gen_tcp:send(D, "through the other"), Got = gen_tcp:recv(A, 0, 100),
+        {ok, U} = gen_udp:open(0, [{fd, Fd}, {active, false}]),
+        Answer = [Same, Sent, Got, [prim_inet:getstatus(U), inet:peername(U), prim_inet:ignorefd(U, true)],
+            prim_inet:ignorefd(C, true), prim_inet:ignorefd(D, true), gen_tcp:close(D), prim_inet:getstatus(C), gen_tcp:recv(A, 0, 20)],
+        ok = gen_udp:close(U), {ok, _} = inet:peername(C), Answer end},
     {adopted_connected, fun() ->
         {ok, B} = gen_udp:open(0, [{ip, ?HERE}, {active, false}]), {ok, N} = inet:port(B), {ok, U} = gen_udp:open(0, [{ip, ?HERE}, {active, false}]), ok = gen_udp:connect(U, ?HERE, N),
         {ok, Fd} = inet:getfd(U), {ok, T} = gen_tcp:fdopen(Fd, [{active, false}]),
-        [prim_inet:getstatus(T), gen_tcp:send(T, "one"), prim_inet:ignorefd(T, true), prim_inet:ignorefd(U, true), gen_udp:recv(B, 1, 50) =/= none] end},
-    {adopted_listener, fun() -> {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), {ok, Fd} = inet:getfd(L), {ok, N} = inet:port(L), {ok, M} = gen_tcp:listen(0, [{fd, Fd}, {active, false}]), X = prim_inet:ignorefd(L, true), {ok, C} = gen_tcp:connect(?HERE, N, []), {ok, A} = gen_tcp:accept(M, 100), [X, gen_tcp:send(C, "x"), gen_tcp:recv(A, 0, 100), inet:port(M) =:= {ok, N}] end}
+        Answer = [prim_inet:getstatus(T), gen_tcp:send(T, "one"), prim_inet:ignorefd(T, true), prim_inet:ignorefd(U, true), gen_udp:recv(B, 1, 50) =/= none],
+        ok = prim_inet:ignorefd(T, false), ok = gen_tcp:close(T), {ok, _} = inet:peername(U), Answer end},
+    {adopted_listener, fun() ->
+        {ok, L} = gen_tcp:listen(0, [{ip, ?HERE}]), {ok, Fd} = inet:getfd(L), {ok, N} = inet:port(L),
+        {ok, M} = gen_tcp:listen(0, [{fd, Fd}, {active, false}]), X = prim_inet:ignorefd(L, true),
+        {ok, C} = gen_tcp:connect(?HERE, N, []), {ok, A} = gen_tcp:accept(M),
+        Answer = [X, gen_tcp:send(C, "x"), gen_tcp:recv(A, 0), inet:port(M) =:= {ok, N}],
+        ok = gen_tcp:close(M), {ok, N} = inet:port(L), ok = gen_tcp:close(L), Answer end}
 ].
+
+replies_from(P, Ref) ->
+    receive {'DOWN', Ref, process, P, normal} -> heard(0) end.
+until_released(R) ->
+    case erlang:port_info(R) of undefined -> ok; _ -> wait(1), until_released(R) end.
+
+until_received(S) -> until_received(S, 1).
+until_received(S, N) ->
+    {ok, [{recv_cnt, Count}]} = inet:getstat(S, [recv_cnt]),
+    if Count >= N -> ok; true -> wait(1), until_received(S, N) end.
+
+%% Only drain a busy sender. A late reply alone says nothing about back pressure.
+until_sent(C, A, Waited) ->
+    receive {sent, X, Left} -> {Waited, X, Left}
+    after 0 ->
+        {ok, Status} = prim_inet:getstatus(C),
+        case lists:member(busy, Status) of
+            true -> {ok, _} = gen_tcp:recv(A, 20000, 1000), until_sent(C, A, true);
+            false -> wait(1), until_sent(C, A, Waited)
+        end
+    end.
 
 udp_pair(Family, Address, Options) ->
     {ok, S} = gen_udp:open(0, [Family, {ip, Address}, {active, false}]), {ok, R} = gen_udp:open(0, [Family, {ip, Address}, {active, false} | Options]),
@@ -388,9 +482,10 @@ udp_messages(Options, Way) ->
     Send = fun() -> [gen_udp:send(S, ?HERE, N, D) || D <- ["one", "", <<"three">>, ["fo", $u | <<"r">>], "x", binary:copy(<<"long">>, 100)]] end,
     Said = case Way of
         passive -> Send(), wait(10), [gen_udp:recv(R, 0, 50) || _ <- lists:seq(1, 7)];
-        active -> inet:setopts(R, [{active, true}]), Send(), heard();
-        once -> Send(), wait(10), [{inet:setopts(R, [{active, once}]), heard(20), inet:getopts(R, [active])} || _ <- lists:seq(1, 7)];
-        counted -> Send(), wait(10), [{inet:setopts(R, [{active, 2}]), heard(20), inet:getopts(R, [active])} || _ <- lists:seq(1, 4)]
+        active -> inet:setopts(R, [{active, true}]), Send(), replies(6);
+        once -> Send(), [{inet:setopts(R, [{active, once}]), replies(Count), inet:getopts(R, [active])} || Count <- [1, 1, 1, 1, 1, 1, 0]];
+        %% Two datagrams and the passive message, then a final empty turn.
+        counted -> Send(), [{inet:setopts(R, [{active, 2}]), replies(Count), inet:getopts(R, [active])} || Count <- [3, 3, 3, 0]]
     end,
     gen_udp:close(S), gen_udp:close(R),
     %% The address comes before the data there.
@@ -405,19 +500,28 @@ udp_extra(Family, Address, Options, Way) ->
     gen_udp:send(S, Address, N, "extra"),
     {Options, case Way of passive -> gen_udp:recv(R, 0, 100); active -> inet:setopts(R, [{active, true}]), heard() end}.
 
-large(Options, Size) ->
+large(Options, Size, Progress) ->
     {C, A} = pair([binary, {active, false}] ++ Options, [binary, {active, false}] ++ Options),
     Data = binary:copy(<<"0123456789">>, Size div 10),
     Me = self(),
     P = spawn_link(fun() -> receive go -> Me ! {sent, gen_tcp:send(C, Data), gen_tcp:send(C, "end")} end end),
-    gen_tcp:controlling_process(C, P), P ! go,
-    inet:setopts(A, [{active, proplists:get_value(active, Options, false)}]),
-    X = all_of(A, byte_size(Data) + 3, []),
-    {Options, X =:= <<Data/binary, "end">>, receive {sent, _, _} = Y -> Y after 1000 -> late end}.
-all_of(_, 0, All) -> iolist_to_binary(lists:reverse(All));
-all_of(A, N, All) ->
-    case receive {tcp, A, D} -> {ok, D} after 0 -> case gen_tcp:recv(A, 0, 3000) of {error, einval} -> receive {tcp, A, D} -> {ok, D} after 3000 -> late end; X -> X end end of
-        {ok, B} -> all_of(A, N - byte_size(B), [B | All]);
+    gen_tcp:controlling_process(C, P),
+    Active = proplists:get_value(active, Options, false),
+    ok = inet:setopts(A, [{active, Active}]), P ! go,
+    X = all_of(A, Active, byte_size(Data) + 3, [], Progress),
+    {Options, X =:= <<Data/binary, "end">>, receive {sent, _, _} = Y -> Y end}.
+all_of(_, _, 0, All, _) -> iolist_to_binary(lists:reverse(All));
+all_of(A, Active, N, All, Progress) ->
+    %% A large transfer may take many reads. Bound the gap between chunks,
+    %% without abandoning a busy sender while it still needs us to read.
+    %% In active mode the last bytes can already be in the mailbox when recv says closed.
+    Next = case Active of
+        true -> receive {tcp, A, D} -> {ok, D}; {tcp_closed, A} -> closed; {tcp_error, A, Reason} -> {error, Reason} end;
+        false -> gen_tcp:recv(A, 0)
+    end,
+    case Next of
+        {ok, B} when byte_size(B) > 0 ->
+            Progress(), all_of(A, Active, N - byte_size(B), [B | All], Progress);
         Why -> {Why, N}
     end.
 %% Sends until it does not go on.
@@ -433,14 +537,24 @@ rest_hash(A, Ms) -> rest_hash(A, Ms, erlang:md5_init(), 0).
 rest_hash(A, Ms, State, N) -> case gen_tcp:recv(A, 0, Ms) of {ok, D} -> rest_hash(A, Ms, erlang:md5_update(State, D), N + byte_size(D)); Why -> {N, erlang:phash2(erlang:md5_final(State)), Why} end.
 
 %% The other side has gone or been cut off, and one goes on: who asks first hears why, and the next one something else.
-ends() -> [{lists:concat(["end_", Steps, "_", Exits, "_", Active]), fun() -> [after_the_end(Exits, Active, Show, First, Second, Read, Steps) || Show <- [false, true], First <- [shutdown, too_long], Second <- [reset, close], Read <- [0, 1]] end}
+ends() -> [{lists:concat(["end_", Steps, "_", Exits, "_", Active]), fun(Progress) ->
+        [begin
+            Reply = after_the_end(Exits, Active, Show, First, Second, Read, Steps),
+            Progress(),
+            Reply
+        end || Show <- [false, true], First <- [shutdown, too_long], Second <- [reset, close], Read <- [0, 1]]
+    end}
     || Steps <- ["srsr", "srrs", "ssrs", "sars", "sasr", "swbr", "wsbs", "Arssa", "Asrsa", "Aasrs", "Aswbs"], Exits <- [false, true], Active <- [true, false]].
 after_the_end(Exits, Active, Show, First, Second, Read, Steps) ->
     {C, A} = pair([binary, {active, false}, {packet, 4}, {packet_size, 10}, {exit_on_close, Exits}, {show_econnreset, Show}], [binary, {active, false}]),
     process_flag(trap_exit, true),
     inet:setopts(C, [{active, Active}]),
     case First of shutdown -> gen_tcp:shutdown(A, write); too_long -> gen_tcp:send(A, <<11:32, "12345678901">>) end,
-    X = heard(20),
+    X = case {Active, First} of
+        {true, shutdown} -> replies(1);
+        {true, too_long} -> replies(2);
+        {false, _} -> heard(20)
+    end,
     Second =:= reset andalso inet:setopts(A, [{linger, {true, 0}}]),
     gen_tcp:close(A), wait(20),
     Passive = hd(Steps) =/= $A andalso inet:setopts(C, [{active, false}]),
@@ -459,7 +573,11 @@ after_the_end(Exits, Active, Show, First, Second, Read, Steps) ->
 %% guess how long to wait: `Due` has it for each of the four ends, as a list of packets, or the bytes if there are no packets.
 steps_of(R) ->
     {Kind, S1} = pick([raw, raw, raw, 1, 2, 4, line, tpkt], R * 7919 + 1), {Family, S2} = pick([inet, inet, inet6, local], S1),
-    {Mode, S3} = pick([binary, list], S2), {Header, S4} = pick([0, 0, 0, 1, 5], S3), {Buffer, S5} = pick([[], [], [{buffer, 100}], [{buffer, 2000}, {recbuf, 4000}]], S4),
+    {Mode, S3} = pick([binary, list], S2), {Header, S4} = pick([0, 0, 0, 1, 5], S3),
+    %% A send can add 9000 bytes to 6000 still unread. Leave room in the TCP
+    %% window for both and their headers, even when the driver reads 2000 at a time.
+    Recbuf = case Family =:= local orelse Kind =:= 1 orelse Kind =:= line of true -> 4000; false -> 32768 end,
+    {Buffer, S5} = pick([[], [], [{buffer, 100}], [{buffer, 2000}, {recbuf, Recbuf}]], S4),
     Options = [Mode, {header, Header}, {packet, Kind}, {active, false}] ++ Buffer,
     Ends = lists:append([joined(Family, Options) || _ <- [1, 2]]),
     None = case Kind of raw -> <<>>; _ -> [] end,
