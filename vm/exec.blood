@@ -1484,16 +1484,31 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 if left == 0 { break }
                 left -= 1
                 p.look += 1
+                if p.look + 1 < p.inbox.len() && left != 0 {
+                    left = skip_tuples(world, mut core, mut p, to, pc, left, tiered)
+                }
                 pc = to
             }
             .Next { to, .. } => {
                 // [[run]] asks for more.
                 if p.look == p.inbox.len() { break }
-                set(world, mut core, mut p, to, p.inbox[p.look])
+                let message = p.inbox[p.look]
+                if to & 3 == IN_X { xw(mut core, to, message.word) } else { set(world, mut core, mut p, to, message) }
                 pc += 1
+                // Match the tuple just read without fetching it again.
+                // Failure of either test can lead to a different clause.
+                if world.code[pc.to_u64()] is .IsTuple { a, miss } && a == to {
+                    if !message.is_boxed() || !p.heap.is_tuple(message) { pc = miss } else {
+                        pc += 1
+                        if world.code[pc.to_u64()] is .HasArity { a: subject, size, miss: wrong } && subject == to {
+                            if p.heap.size(message) == size.to_u64() { pc += 1 } else { pc = wrong }
+                        }
+                    }
+                }
             }
             .Take => {
                 take_message(mut p)
+                if p.receiving != 0 { end_receive(mut core, mut p) }
                 pc += 1
             }
             .TimedOut => {
@@ -1503,7 +1518,12 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
             }
 
-            .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
+            .Me { to } => {
+                let me = p.heap.raw(KIND_PID, p.me)
+                if to & 3 == IN_X { xw(mut core, to, me.word) } else { set(world, mut core, mut p, to, me) }
+                pc += 1
+            }
+            .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
                 let next = medium(world, mut core, mut p, pc)
                 // It has them all, or this would go on for ever.
                 if next == pc { break }
@@ -1516,6 +1536,40 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     }
     cx.charge(had - left)
     pc
+}
+
+/// Continue a selective receive past a run of failed tuple matches. Only
+/// follow the three failures that go straight back to this same Skip.
+/// Leave any possible match, mailbox refill and yield to the ordinary loop.
+@inline(never)
+@overflow(wrap)
+priv fn skip_tuples(world: World, mut core: Core, mut p: Process, start: u32, skip: u32, left: u32, tiered: bool) -> u32 {
+    let at = start.to_u64()
+    if at + 4 >= world.code.len() { return left }
+    let .Next { to: msg, .. } = world.code[at] else { return left }
+    let .IsTuple { a: tested, miss: fail } = world.code[at + 1] else { return left }
+    let .HasArity { a: check, size, miss: wrong } = world.code[at + 2] else { return left }
+    let .Element { tuple, i, to: field } = world.code[at + 3] else { return left }
+    let .IsSame { a, b, miss } = world.code[at + 4] else { return left }
+    if fail != skip || wrong != skip || miss != skip || msg != tested || msg != check || msg != tuple || i >= size { return left }
+    if msg & 3 != IN_X || field & 3 != IN_X || a != field || b & 3 != IN_Y || (b >> 2).to_u64() >= p.stack.len() { return left }
+    if tiered {
+        for j in 0..5 { if world.jit.doors[at + j] { return left } }
+    }
+    let bound = Term { word: yr(p, b) }
+    let end = std.num.min(p.inbox.len(), p.look + left.to_u64())
+    let before = p.look
+    while p.look < end {
+        let t = p.inbox[p.look]
+        xw(mut core, msg, t.word)
+        if t.is_boxed() && p.heap.word(t, 0) == header(KIND_TUPLE, size.to_u64()) {
+            let value = p.heap.field(t, i.to_u64())
+            xw(mut core, field, value.word)
+            if same_term(p.heap, value, bound) { break }
+        }
+        p.look += 1
+    }
+    left - (p.look - before).to_u32()
 }
 
 /// Does the `Move2` at `at`, if there is one, and those behind it. Answers where the first other instruction is.
@@ -1581,11 +1635,6 @@ priv fn match_at(world: World, mut core: Core, p: Process, a: u32) -> Term {
 priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u32 {
     let pc = at
     match world.code[at.to_u64()] {
-        .Me { to } => {
-            let me = p.heap.raw(KIND_PID, p.me)
-            set(world, mut core, mut p, to, me)
-            pc += 1
-        }
         .SetElement { new, tuple, i } => {
             let x = get(world, core, p, new)
             let t = get(world, core, p, tuple)
@@ -2197,6 +2246,8 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                             if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff {
                                 if ms == 0 { core.clock.monotonic } else { core.clock.after(ms.to_i64()) }
                             } else {
+                                // The next receive starts at the oldest message, even after a catch.
+                                p.look = p.first
                                 core.failure = Failure { reason: atom(core.atoms.ids.id(TIMEOUT_VALUE)), from: pc, ..NO_FAILURE }
                                 pc = RAISE
                                 continue
@@ -2205,13 +2256,11 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                     if core.clock.monotonic >= due {
                         p.due = .None
+                        if p.receiving != 0 { end_receive(mut core, mut p) }
                         pc += 1
                     } else {
                         p.due = .Some(due)
-                        if due < p.alarm {
-                            p.alarm = due
-                            wake_at(mut core, mut p, cx, due)
-                        }
+                        if p.receiving == 0 && due != std.i64.MAX { wake_receive(mut core, mut p, cx, due) }
                         suspend(world, core, mut p, to, 0)
                         return .Waiting
                     }
