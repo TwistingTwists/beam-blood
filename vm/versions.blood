@@ -21,9 +21,15 @@ priv struct Prepared {
     lambdas: Vec<Lambda>,
     /// The function that has to run first, by its number in [[World.functions]].
     on_load: Option<u64>,
+    /// Only a function entered by call_on_load_function can spawn users of the code.
+    started: bool,
 }
 
-priv enum PurgeStep { Prepare, Finish { unit: u32, complete: bool } }
+/// The purger finishes one initializer at a time. Remember the specific
+/// refused placement on its process until prepare_on_load consumes it.
+priv const REFUSED_UNIT: u32 = 4_294_967_291
+
+priv enum PurgeStep { Prepare, Refused(u32), Finish { unit: u32, complete: bool } }
 
 /// What a process has asked for. Whoever asks has checked that it can be done.
 priv enum CodeChange {
@@ -42,6 +48,7 @@ priv enum CodeChange {
     Trace { points: Vec<u32>, answer: u64 },
     /// Nobody traces anything in this session any more.
     EndSession { session: u64 },
+    CollectSessions,
 }
 
 priv fn install_versions(mut vm: Vm) {
@@ -78,12 +85,21 @@ priv fn change_world(mut vm: Vm, mut p: Process) -> Map<u64, bool> {
             .Prepare { module, bytes } => prepare_module(mut vm, mut p, module, bytes)
             .Finish { numbers } => finish_modules(mut vm, mut p, numbers)
             .Settle { number, well } => {
-                if take_prepared(mut vm.core.common[0].settling, number) is .Some(s) { finish_load(mut vm, s, well) }
+                if take_prepared(mut vm.core.common[0].settling, number) is .Some(s) {
+                    if !well && s.started {
+                        p.set(REFUSED_UNIT, (s.module.to_u64() << 32) | (s.unit.to_u64() + 1))
+                    }
+                    finish_load(mut vm, s, well)
+                }
                 truth(true)
             }
             .Trace { points, answer } => {
                 for at in points { wire(mut vm, at.to_u64()) }
                 count(answer)
+            }
+            .CollectSessions => {
+                vm.end_resources()
+                truth(true)
             }
             .EndSession { session } => {
                 end_session(mut vm, session)
@@ -91,6 +107,7 @@ priv fn change_world(mut vm: Vm, mut p: Process) -> Map<u64, bool> {
             }
             .Persist(what) => persist(mut vm.core, move what)
             .Delete { module } => {
+                let _ = vm.core.common[0].vacant_modules.insert(module, true)
                 forget_points(mut vm, module)
                 if vm.world.module_index.remove(module) is .Some(unit) {
                     unreach(mut vm.world, unit)
@@ -160,7 +177,7 @@ priv fn finish_load(mut vm: Vm, load: Prepared, well: bool) {
 /// This version is gone. Its places and its number are for others now. Unless it `ran`, nobody has seen its constants.
 priv fn leave_unit(mut vm: Vm, unit: u32, ran: bool) {
     close_unit(mut vm.world, unit)
-    let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
+    let empty = Loaded { records: [], name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
     let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
     // Unless the same version has been loaded once more.
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { if vm.world.lambdas[i].unit == unit { vm.world.lambdas[i].arity = vm.world.lambdas[i].arity | GONE } }
@@ -278,7 +295,11 @@ priv fn act_delete_module(world: World, mut core: Core, mut p: Process, mut cx: 
         tell_logger(world, mut core, mut p.heap, mut cx, .Some((p.me, p.leader)), "~s~n", arguments)
         return .None
     }
-    if !world.module_index.contains(module) { return .Some(atom(UNDEFINED)) }
+    if !world.module_index.contains(module) {
+        core.hold()
+        if core.common[0].vacant_modules.contains(module) { return .Some(truth(true)) }
+        return .Some(atom(UNDEFINED))
+    }
     change_code(mut core, mut p, .Delete { module })
 }
 priv fn native_check_old(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(world.old.contains(a.a.as_atom()?))) }
@@ -308,6 +329,12 @@ priv fn purge_step(mut vm: Vm, module: u32, step: PurgeStep) -> Term {
             vm.world.purging = .Some((module, unit))
             truth(true)
         }
+        .Refused(unit) => {
+            // Keep the real old version intact. The purger's process
+            // checks refer only to the failed placement until completion.
+            vm.world.purging = .Some((module, unit))
+            truth(true)
+        }
         .Finish { unit, complete } => {
             vm.world.purging = .None
             hold_funs(mut vm.world, unit, false)
@@ -330,9 +357,12 @@ priv fn act_purge(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     let step: PurgeStep = match action {
         "prepare" | "prepare_on_load" => {
             if world.purging.is_some() { return .None }
-            // finish_after_on_load already consumed the numbered placement.
-            if action == "prepare_on_load" { return .Some(truth(false)) }
-            .Prepare
+            if action == "prepare_on_load" {
+                let saved = p.setting(REFUSED_UNIT, 0)
+                if saved == 0 || saved >> 32 != module.to_u64() { return .Some(truth(false)) }
+                p.set(REFUSED_UNIT, 0)
+                .Refused((saved - 1).to_u32())
+            } else { .Prepare }
         }
         "abort" | "complete" => {
             let (m, unit) = world.purging?
@@ -366,7 +396,7 @@ priv fn native_file_chunk(world: World, mut core: Core, mut p: Process, move a: 
 priv fn native_file_md5(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     let m = (try beam.Module.parse(bytes)).ok()
-    .Some(if m is .Some(m) { p.heap.binary(module_md5(m, bytes)) } else { atom(UNDEFINED) })
+    .Some(if m is .Some(m) { p.heap.binary(module_md5(world, m, bytes)) } else { atom(UNDEFINED) })
 }
 
 priv fn prepare_module(mut vm: Vm, mut p: Process, module: u32, bytes: [u8]) -> Term {
@@ -393,6 +423,10 @@ priv fn finish_modules(mut vm: Vm, mut p: Process, numbers: [u64]) -> Term {
     for n in numbers {
         match move take_prepared(mut vm.core.common[0].prepared, n) {
         .Some(new) => if new.on_load is .Some(_) {
+            // Installing the initializer removes breakpoints from the
+            // current version even if the initializer later fails.
+            forget_points(mut vm, new.module)
+            let _ = vm.core.common[0].vacant_modules.insert(new.module, true)
             waits.push(atom(new.module))
             // OTP makes locals callable at finish_loading, before call_on_load_function.
             // A second finish also returns {on_load,[M]} and consumes its reference.
@@ -412,4 +446,35 @@ priv fn settle_later(mut core: Core, move new: Prepared) {
     let module = new.module
     core.common[0].settling.retain() { s => s.module != module }
     core.common[0].settling.push(move new)
+}
+
+/// OTP copies surviving literals when their module is purged. Here they
+/// stay shared. Account for the copy once per reachable object, using an
+/// explicit work list so even a deeply nested literal is safe.
+priv fn retired_words(p: Process, base: u64, words: u64) -> u64 {
+    let todo: Vec<Term> = []
+    for w in p.stack { if is_pointer(w) { todo.push(Term { word: w }) } }
+    for w in p.saved { if is_pointer(w) { todo.push(Term { word: w }) } }
+    for t in p.dictionary[0..dictionary_words(p.dictionary)] { todo.push(t) }
+    for t in p.kept { todo.push(t) }
+    for t in p.inbox[p.first..] { todo.push(t) }
+    let seen: Map<u64, bool> = Map.new()
+    let total: u64 = 0
+    while todo.try_pop() is .Some(t) {
+        if !is_pointer(t.word) || seen.contains(t.word) { continue }
+        let _ = seen.insert(t.word, true)
+        let at = t.word >> 4
+        let literal = t.word & LITERAL != 0
+        if literal && (at < base || at >= base + words) { continue }
+        if t.is_cons() {
+            if literal { total += 2 }
+            todo.push(p.heap.head(t))
+            todo.push(p.heap.tail(t))
+        } else {
+            let n = p.heap.size(t)
+            if literal { total += n + 1 }
+            if p.heap.kind(t) < KIND_RAW { for i in 0..n { todo.push(p.heap.field(t, i)) } }
+        }
+    }
+    total
 }

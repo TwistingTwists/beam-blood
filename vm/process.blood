@@ -8,6 +8,9 @@ pub struct Process {
     priv stack: Vec<u64>,
     /// The next instruction.
     priv pc: u32,
+    /// At BEGIN, one plus the lambda index for a pending apply/2.
+    /// Its environment is in saved, where collection already visits it.
+    priv pending_fun: u32 = 0,
     /// Where to return to, while that is not in a frame. Otherwise 0.
     priv cp: u32,
     /// The X registers that matter, between turns.
@@ -35,6 +38,8 @@ pub struct Process {
     priv markers: Vec<Marker>,
     /// When the `receive` in progress gives up.
     priv due: Option<i64>,
+    priv blocks: bool = false,
+    priv suspended_at: Option<i64> = .None,
     /// Which receive can still wake this process, even if it has moved to another scheduler.
     priv receiving: u64,
     /// When the next driver alarm comes.
@@ -51,9 +56,13 @@ pub struct Process {
     /// and reference to acknowledge when the caller has had a turn.
     priv stream_port: bool, priv before_eof: bool, priv input_wait: u64, priv give_back: (u64, u64),
     priv leader: u64,
+    priv remote_leader: Option<RemotePid>,
+    priv remote_parent: Option<RemotePid>,
     /// The function it started with, as [[export_key]] writes it.
     priv initial: u64,
     priv links: Links,
+    /// Only remote callers can have a completion waiting outside a full mailbox.
+    priv dist_caller: bool,
     priv watching: Vec<Watch>,
     priv watched: Vec<Watcher>, priv arrivals: u64,
     priv aliases: Vec<Alias>,
@@ -72,10 +81,13 @@ pub struct Process {
     priv priority: u32,
     /// Flags other than their defaults.
     priv settings: Vec<Setting>,
+    priv call_limit: u64 = 0, priv next_call: u64 = 0, priv history: Vec<u64> = [],
     /// It has to end, and why.
     priv doom: Option<Term>,
     /// It ends because of an exception.
     priv crashed: bool,
+    /// The exit instruction already dealt with signals and shared state.
+    priv perished: bool,
     /// The function that was called needs more time. The call starts over at the next signal.
     priv pause: bool,
     /// It needs no signal for that, only another turn.
@@ -95,8 +107,14 @@ pub struct Process {
     /// Whether the host gets what the first function returns.
     priv report: bool,
     pub collections: u64,
-    /// Words that collections have found to be of no use.
-    priv reclaimed: u64,
+    /// Counts allocations only while a call_memory frame is active.
+    priv allocations: Allocations,
+    /// Original call instruction while a traced built-in is running or paused.
+    priv traced_from: u32,
+    priv sequenced: bool,
+    priv watch_turn: bool,
+    /// Kind of the next explicitly requested collection.
+    priv minor_requested: bool,
     priv reductions: u64,
     /// The last round it has answered, or that of its birth: see `vm/reclaim.blood`.
     priv answered: u64,
@@ -150,9 +168,9 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
     if core.crew { update_totals(core.shared[0], 1, 0, 0) } else { core.processes += 1 }
     Process {
         heap: move heap, stack: move stack, pc, cp: FINISH, saved: move saved, limit: std.num.min(world.first_heap, SMALL_HEAP), room: SMALL_HEAP, result_words: 0, full: 4 * world.first_heap, dictionary: [],
-        inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, receiving: 0, alarm: std.i64.MAX,
-        me: 0, name: NO_NAME, parent: 0, ready_turn: 0, stream_port: false, before_eof: false, input_wait: 0, give_back: (0, 0), leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], arrivals: 0, aliases: [], holds: [], kept: [], asking: 0,
-        traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), later_flags: 0, sent_apart: 0, delays: 0, reclaimed: 0, weight: 0, waits: false,
+        dist_caller: false, inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, receiving: 0, alarm: std.i64.MAX,
+        me: 0, name: NO_NAME, parent: 0, ready_turn: 0, stream_port: false, before_eof: false, input_wait: 0, give_back: (0, 0), leader: 0, remote_parent: .None, remote_leader: .None, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], arrivals: 0, aliases: [], holds: [], kept: [], asking: 0,
+        traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, perished: false, pause: false, again: false, searches: [], later: (0, 0), later_flags: 0, sent_apart: 0, delays: 0, allocations: Allocations { depth: 0, at: 0, words: 0 }, traced_from: 0, sequenced: false, watch_turn: false, minor_requested: false, weight: 0, waits: false,
         report: false, collections: 0, reductions: 0, answered: round_in(core.shared[0]),
     }
 }
@@ -178,6 +196,8 @@ priv fn process_end(mut core: Core, move p: Process) {
         core.processes -= 1
         core.weight -= p.weight
     }
+    core.blobs.release_pid(p.remote_parent)
+    core.blobs.release_pid(p.remote_leader)
     for i in p.heap.own.held { core.blobs.release(i) }
     if core.spares.len() >= 256 || p.heap.own.words.cap() > 1024 || p.stack.cap() > 256 { return }
     let Process { heap, stack, saved, .. } = move p
@@ -190,6 +210,17 @@ priv fn process_end(mut core: Core, move p: Process) {
     core.spares.push(move s)
 }
 
+priv fn process_address(p: Process, cx: actor.Context<Process, Message, Fragment>) -> u64 {
+    cx.self_pid().raw() | (if p.pc == RELAY { PORT } else { 0 })
+}
+
+/// Takes the hold from a signal, or one just acquired by the caller.
+fn Process.take_leader(mut p: Process, local: u64, remote: Option<RemotePid>) {
+    p.heap.blobs.release_pid(p.remote_leader)
+    p.remote_leader = remote
+    p.leader = local
+}
+
 /// Words the process holds.
 pub fn Process.memory(p: Process) -> u64 { p.heap.used() + p.stack.len() }
 
@@ -199,6 +230,10 @@ fn Process.waiting(p: Process) -> u64 { p.inbox.len() - p.first }
 /// Takes the message `receive` has looked at out of the inbox.
 @inline
 fn Process.take(mut p: Process) {
+    if p.allocations.depth != 0 && p.look < p.inbox.len() {
+        p.allocations.words += beam_size(p.heap, p.inbox[p.look])
+    }
+    if p.sequenced && p.look != p.first { shift_sequence(mut p, p.first, p.look, 1, 0) }
     if p.look < p.first + p.urgent { p.urgent -= 1 }
     if p.look == p.first { p.first += 1 } else if p.look < p.inbox.len() {
         // Move the shorter side. A reply behind a long skipped prefix
@@ -235,10 +270,12 @@ fn Process.add_urgent(mut p: Process, t: Term) {
         let n = p.inbox.len()
         let places = 8 + n / 2
         for _ in 0..places { p.inbox.push(NIL) }
+        if p.sequenced { shift_sequence(mut p, 0, n, places, 0) }
         p.inbox.copy_within(places, 0, n)
         p.first = places
         p.look += places
     }
+    if p.sequenced { shift_sequence(mut p, p.first, p.first + p.urgent, 0, 1) }
     for i in p.first..p.first + p.urgent { p.inbox[i - 1] = p.inbox[i] }
     p.first -= 1
     let at = p.first + p.urgent
@@ -319,6 +356,19 @@ fn Process.forget(mut p: Process, number: u64) -> Option<Term> {
 fn Process.setting(p: Process, name: u32, default: u64) -> u64 {
     for s in p.settings { if s.name == name { return s.value } }
     default
+}
+
+fn Process.keep_calls(mut p: Process, n: u64) {
+    p.history = []
+    p.next_call = 0
+    p.call_limit = n
+}
+fn Process.remember(mut p: Process, key: u64) {
+    if p.history.len() < p.call_limit { p.history.push(key) }
+    else if p.call_limit != 0 {
+        p.history[p.next_call] = key
+        p.next_call = (p.next_call + 1) % p.call_limit
+    }
 }
 
 fn Process.set(mut p: Process, name: u32, value: u64) {

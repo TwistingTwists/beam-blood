@@ -94,10 +94,20 @@ arms and nested payloads. Exclude declarations, constructors and control
 blocks. Check the remaining bare names against constant and enum
 declarations and review the candidates by file.
 
-Both the original and migrated workspace had 325 tracked Blood files,
+The earlier line before and after migration had 325 tracked Blood files,
 954 patterns with shorthand and 2,026 shorthand fields. The inventories
 agreed after ignoring line numbers. No field collided with a constant
 or unit variant. All bind locals and none needed an explicit match.
+
+On M6, both the original and migrated trees had 348 tracked Blood files,
+1,000 patterns and 2,119 shorthand fields. All 93 additional fields bind
+locals. Nested payloads such as `.Ask { from, number, what: .Collect { minor } }`
+were checked at both levels.
+
+On this line termination also borrows the context. For 0.0.24 and 0.0.25
+the checker required keeping the pending births and process loops inside
+`end_all` too. It returns the counters taken just before those loops.
+0.0.26 accepts the original M6 shutdown body unchanged.
 
 ### Other changes and open findings
 

@@ -27,6 +27,8 @@ priv enum Step {
     /// A built-in function of `erlang`.
     Call { native: u32, at: u32, n: u32 },
     Me,
+    /// Nested operations evaluated with an explicit stack.
+    Walk(u32),
     /// `and`, `or`: they look at everything. `andalso`, `orelse`: they stop as soon as they know, and do not look what the last one is.
     Both { at: u32, n: u32, stop: bool, lazy: bool },
     /// What only does something while calls are traced: remember this, and answer that.
@@ -59,6 +61,9 @@ priv struct Reader {
     in_guard: bool,
     /// What is wrong with it.
     wrong: Vec<str>,
+    depth: u64,
+    operations: u64 = 0,
+    limited: bool,
 }
 
 /// `N` of an atom `'$N'`.
@@ -92,7 +97,7 @@ fn Reader.bad(mut r: Reader, text: str) -> u32 {
 
 /// Reads the whole program. It is one only if nothing is [[Reader.wrong]].
 priv fn read_spec(world: World, core: Core, mut h: Heap, t: Term, dialect: Dialect) -> Reader {
-    let r = Reader { spec: Spec { steps: [], parts: [], clauses: [], variables: 0, dialect }, names: [], dialect, in_guard: false, wrong: [] }
+    let r = Reader { spec: Spec { steps: [], parts: [], clauses: [], variables: 0, dialect }, names: [], dialect, in_guard: false, wrong: [], depth: 0, limited: false }
     if !t.is_cons() {
         let _ = r.bad("Match programs are not in a list.")
         return r
@@ -110,18 +115,23 @@ priv fn read_spec(world: World, core: Core, mut h: Heap, t: Term, dialect: Diale
         }
         let head = h.field(c, 0)
         if dialect != .Table && (head.is_cons() || head.is_nil()) {
-            let .Some(items) = h.items(head) else {
-                let _ = r.bad("Match expression part ${term_text(world, core, h, head)} is not a proper list.")
-                return r
+            if h.items(head) is .Some(items) { head = h.tuple(items) } else {
+                // OTP 29 permits a wildcard tail. Keep it a list so the
+                // existing cons matcher sees the whole argument vector.
+                let tail = head
+                while tail.is_cons() { tail = h.tail(tail) }
+                if world.release.view() == "28" || !tail.is(ANY) {
+                    let _ = r.bad("Match expression part ${term_text(world, core, h, head)} is not a proper list.")
+                    return r
+                }
             }
-            head = h.tuple(items)
         }
         heads.push(head)
     }
     for i in 0..all.len() {
         r.names.clear()
         let head = read_head(core.atoms, h, mut r, heads[i])
-        if dialect != .Table && !(r.spec.steps[head.to_u64()] is .Any | .Variable(_)) && !h.is_tuple(heads[i]) { let _ = r.bad("Match head is invalid in this context.") }
+        if dialect != .Table && !(r.spec.steps[head.to_u64()] is .Any | .Variable(_) | .Cons { .. }) && !h.is_tuple(heads[i]) { let _ = r.bad("Match head is invalid in this context.") }
         r.in_guard = true
         let guards = read_list(world, core, h, mut r, h.field(all[i], 1))
         r.in_guard = false
@@ -138,8 +148,29 @@ priv fn term_text(world: World, core: Core, h: Heap, t: Term) -> str { std.text.
 
 priv fn is_open(steps: Vec<Step>, i: u32) -> bool { !(steps[i.to_u64()] is .Constant(_)) }
 
+/// Reading and executing one step both use the native stack. Bound
+/// nested terms at admission, including heads and guards. The readers
+/// already walk flat lists in loops, so length does not cost depth.
+priv const SPEC_DEPTH: u64 = 512
+/// Stock permits 4256 nested operations plus a leaf in a guard.
+priv const GUARD_DEPTH: u64 = 4257
+
+fn Reader.too_deep(mut r: Reader) -> u32 {
+    if r.limited { return 0 }
+    r.limited = true
+    r.bad("Excessive nesting in match specification.")
+}
+
 /// A term that a part of the row has to look like.
 priv fn read_head(atoms: Atoms, h: Heap, mut r: Reader, t: Term) -> u32 {
+    if r.limited || r.depth == SPEC_DEPTH { return r.too_deep() }
+    r.depth += 1
+    let i = read_head_step(atoms, h, mut r, t)
+    r.depth -= 1
+    i
+}
+
+priv fn read_head_step(atoms: Atoms, h: Heap, mut r: Reader, t: Term) -> u32 {
     if t.is_atom() {
         if t.is(ANY) { return r.step(.Any) }
         let .Some(n) = variable_number(atoms, t) else { return r.step(.Constant(t)) }
@@ -216,6 +247,74 @@ priv fn read_all(world: World, core: Core, h: Heap, mut r: Reader, t: Term, from
 
 /// A term that says what to compute.
 priv fn read_expression(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> u32 {
+    if r.limited || r.depth == SPEC_DEPTH { return r.too_deep() }
+    r.depth += 1
+    let i = if r.depth + r.operations > GUARD_DEPTH { r.too_deep() }
+        else if r.depth >= 32 && guard_operation(core, h, t) { read_operations(world, core, h, mut r, t) }
+        else { read_expression_step(world, core, h, mut r, t) }
+    r.depth -= 1
+    i
+}
+
+/// A regular guard operation, without any of the special trace actions.
+priv fn guard_operation(core: Core, h: Heap, t: Term) -> bool {
+    if !h.is_tuple(t) || h.size(t) < 2 { return false }
+    let .Some(id) = h.field(t, 0).as_atom() else { return false }
+    let name = core.atoms.name(id)
+    match name {
+        "and" | "or" | "andalso" | "orelse" | "andthen" => true
+        _ => in_match_spec(name, h.size(t) - 1)
+    }
+}
+
+/// Leave a slot for each child before reading it. The pending terms carry
+/// their own logical depth, independent of the native stack.
+priv fn read_operations(world: World, core: Core, h: Heap, mut r: Reader, root: Term) -> u32 {
+    let base = r.operations
+    let first = r.spec.parts.len()
+    r.spec.parts.push(0)
+    let todo: Vec<(Term, u64, u64)> = [(root, first, base)]
+    while todo.try_pop() is .Some(job) {
+        if r.limited { break }
+        let t = job.0
+        r.operations = job.2
+        if r.operations + r.depth > GUARD_DEPTH { let _ = r.too_deep(); break }
+        if !guard_operation(core, h, t) {
+            r.depth -= 1
+            let child = read_expression(world, core, h, mut r, t)
+            r.depth += 1
+            r.spec.parts[job.1] = child
+            continue
+        }
+        let id = h.field(t, 0).as_atom() ?? NONE
+        let name = core.atoms.name(id)
+        let n = (h.size(t) - 1).to_u32()
+        let at = r.spec.parts.len().to_u32()
+        let step = match name {
+            "and" | "or" | "andalso" | "orelse" | "andthen" =>
+                r.step(.Both { at, n, stop: name == "or" || name == "orelse", lazy: name == "andalso" || name == "orelse" || name == "andthen" })
+            _ => {
+                let .Native(native) = world.target_of(world.named(core.atoms.ids.id(ERLANG), id, n)) else {
+                    let _ = r.bad("Function ${name}/${n} does_not_exist.")
+                    break
+                }
+                r.step(.Call { native, at, n })
+            }
+        }
+        r.spec.parts[job.1] = step
+        let i = n.to_u64()
+        while i > 0 {
+            r.spec.parts.push(0)
+            todo.push((h.field(t, i), at.to_u64() + i - 1, job.2 + 1))
+            i -= 1
+        }
+    }
+    r.operations = base
+    let part = r.spec.parts[first]
+    r.step(.Walk(part))
+}
+
+priv fn read_expression_step(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> u32 {
     if t.is_atom() {
         if t.is(core.atoms.ids.id(WHOLE_ROW)) { return r.step(.Whole) }
         if t.is(core.atoms.ids.id(ALL_VARIABLES)) { return r.step(.All) }
@@ -312,10 +411,14 @@ priv fn read_call(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> 
             let (what, least, most): (Deed, u64, u64) = match name {
                 "caller" => (.Caller, 0, 0), "caller_line" => (.CallerLine, 0, 0), "current_stacktrace" => (.Stack, 0, 1), "process_dump" => (.Dump, 0, 0), "display" => (.Show, 1, 1),
                 "enable_trace" => (.Enable, 1, 2), "disable_trace" => (.Disable, 1, 2), "trace" => (.Change, 2, 3), "silent" => (.Silence, 1, 1),
+                "is_seq_trace" => (.Sequenced, 0, 0), "get_seq_token" => (.GetSequence, 0, 0), "set_seq_token" => (.SetSequence, 2, 2),
                 _ => return r.step(.Note { what: .Nothing, answer })
             }
             if n < least || n > most { return r.bad(if most == 0 { "Special form '${name}' called with arguments in ${term_text(world, core, h, t)}." } else { "Special form '${name}' called with wrong number of arguments in ${term_text(world, core, h, t)}." }) }
-            if what == .Stack && n == 1 && h.field(t, 1).as_small() is .None { return r.bad("Special form '${name}' called with non small argument.") }
+            if what == .Stack && n == 1 {
+                let .Some(depth) = h.field(t, 1).as_small() else { return r.bad("Special form '${name}' called with non small argument.") }
+                if depth < 0 { return r.bad("Special form '${name}' called with negative integer argument.") }
+            }
             let all = read_all(world, core, h, mut r, t, 1)
             let at = r.together(all)
             return r.step(.Do { what, at, n: n.to_u32(), else_answer: answer })
@@ -351,7 +454,7 @@ priv fn in_match_spec(name: str, arity: u64) -> bool {
             | ">" | ">=" | "<" | "=<" | "=:=" | "==" | "=/=" | "/=" | "xor" => true
             _ => false
         }
-        3 => name == "is_record" || name == "binary_part"
+        3 => name == "is_record" || name == "binary_part" || name == "is_integer"
         _ => false
     }
 }
@@ -580,6 +683,7 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
             .Some(p.heap.list(items, NIL))
         }
         .Me => .Some(p.heap.address(p.me))
+        .Walk(root) => evaluate_operations(world, mut core, mut p, s, c, root, row, mut a, in_body)
         .Tuple { at, n } => {
             let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
             .Some(p.heap.tuple(items))
@@ -617,17 +721,23 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
             answer
         }
         .Both { at, n, stop, lazy } => {
-            let decided = false
+            if !lazy {
+                // Effects happen before type checks, including on a bad operand.
+                let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
+                let decided = false
+                for t in items {
+                    let .Some(b) = as_truth(t) else { return if in_body { .Some(atom(EXIT_SIGNAL)) } else { .None } }
+                    if b == stop { decided = true }
+                }
+                return .Some(truth(decided == stop))
+            }
             for i in 0..n.to_u64() {
                 let t = evaluate(world, mut core, mut p, s, c, s.parts[at.to_u64() + i], row, mut a, in_body)?
-                if lazy && i + 1 == n.to_u64() { return .Some(t) }
+                if i + 1 == n.to_u64() { return .Some(t) }
                 let .Some(b) = as_truth(t) else { return if in_body { .Some(atom(EXIT_SIGNAL)) } else { .None } }
-                if b == stop {
-                    decided = true
-                    if lazy { break }
-                }
+                if b == stop { return .Some(t) }
             }
-            .Some(truth(decided == stop))
+            .Some(truth(!stop))
         }
         .Note { what, answer } => {
             let t = evaluate(world, mut core, mut p, s, c, answer, row, mut a, in_body)?
@@ -637,13 +747,82 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
             .Some(truth(true))
         }
         .Do { what, at, n, else_answer } => {
-            let .Some(about) = a.session else { return evaluate(world, mut core, mut p, s, c, else_answer, row, mut a, in_body) }
+            // match_spec_test observes the caller and control word, but does not
+            // install the effects of actions on the process or session.
+            if a.session.is_none() {
+                if what == .Word || what == .SetWord {
+                    core.hold()
+                    let old = core.common[0].tracing.word
+                    if what == .SetWord {
+                        let x = evaluate(world, mut core, mut p, s, c, else_answer, row, mut a, in_body)?
+                        if (x.as_count() ?? std.u64.MAX) > 0xffff_ffff { return .Some(atom(EXIT_SIGNAL)) }
+                    }
+                    return .Some(count(old))
+                }
+                if what == .SetSequence {
+                    let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
+                    return .Some(sequence_info(mut core, mut p, items[0]) ?? atom(EXIT_SIGNAL))
+                }
+                if what != .Stack && what != .Sequenced && what != .GetSequence { return evaluate(world, mut core, mut p, s, c, else_answer, row, mut a, in_body) }
+            }
+            let about = a.session ?? (0, 0)
             let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
             if do_deed(world, mut core, mut p, what, items, about.0, about.1) is .Some(t) { .Some(t) } else if in_body { .Some(atom(EXIT_SIGNAL)) } else { .None }
         }
         .Any => .None
     }
 }
+/// Built-ins consume their arguments from right to left like [[values_of]].
+/// Only lazy boolean forms go left to right and skip operands.
+priv fn evaluate_operations(world: World, mut core: Core, mut p: Process, s: Spec, c: Clause, root: u32, row: Fragment, mut a: Attempt, in_body: bool) -> Option<Term> {
+    let empty = Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }
+    let todo: Vec<(u32, u32, bool, bool, Args)> = [(root, 0, false, false, empty)]
+    let value = NIL
+    while todo.try_pop() is .Some(job) {
+        let i = job.1
+        match s.steps[job.0.to_u64()] {
+            .Both { at, n, stop, lazy } => {
+                let decided = job.2
+                let invalid = job.3
+                if i != 0 {
+                    if lazy && i == n { continue }
+                    if as_truth(value) is .Some(b) {
+                        if b == stop {
+                            if lazy { continue }
+                            decided = true
+                        }
+                    } else {
+                        if !in_body { return .None }
+                        if lazy { value = atom(EXIT_SIGNAL); continue }
+                        invalid = true
+                    }
+                }
+                if i == n { value = if invalid { atom(EXIT_SIGNAL) } else { truth(decided == stop) }; continue }
+                let index = if lazy { at + i } else { at + n - i - 1 }
+                todo.push((job.0, i + 1, decided, invalid, empty))
+                todo.push((s.parts[index.to_u64()], 0, false, false, empty))
+            }
+            .Call { native, at, n } => {
+                let x = job.4
+                if i != 0 { match n - i { 0 => x.a = value, 1 => x.b = value, _ => x.c = value } }
+                if i < n {
+                    todo.push((job.0, i + 1, false, false, x))
+                    todo.push((s.parts[(at + n - i - 1).to_u64()], 0, false, false, empty))
+                    continue
+                }
+                if invoke_native(world.bindings[0][0], world, mut core, mut p, native, x) is .Some(t) { value = t }
+                else {
+                    core.failure = NO_FAILURE
+                    if !in_body { return .None }
+                    value = atom(EXIT_SIGNAL)
+                }
+            }
+            _ => value = evaluate(world, mut core, mut p, s, c, job.0, row, mut a, in_body)?
+        }
+    }
+    .Some(value)
+}
+
 /// The values of `n` steps that belong together, the last one first: some of them do something.
 priv fn values_of(world: World, mut core: Core, mut p: Process, s: Spec, c: Clause, at: u32, n: u32, row: Fragment, mut a: Attempt, in_body: bool) -> Option<Vec<Term>> {
     let items: Vec<Term> = std.Vec.filled(n.to_u64(), NIL)
@@ -674,6 +853,17 @@ priv fn compiled_spec(mut core: Core, mut h: Heap, t: Term) -> Term {
     for w in f.data { bytes.push_u64_le(w) }
     h.resource(core.unique, SPECIFICATION, move bytes)
 }
+/// The export belongs to the resource. Read only its held suffix on
+/// destruction, without unpacking the term or acquiring another copy.
+priv fn specification_holds(bytes: [u8], mut pending: Vec<u32>) {
+    let sizes = std.bytes.load_u64_le(bytes, 8)
+    let offset = 16 + 8 * ((sizes >> 32) + packed_words(sizes & 0xffff_ffff))
+    while offset < bytes.len() {
+        pending.push(std.bytes.load_u64_le(bytes, offset).to_u32())
+        offset += 8
+    }
+}
+
 priv fn specification_of(bytes: [u8]) -> Fragment {
     let data: Vec<u64> = Vec.with_capacity(bytes.len() / 8)
     let i: u64 = 16
@@ -692,7 +882,9 @@ priv fn spec_behind(mut h: Heap, t: Term) -> Option<Term> {
 }
 
 priv fn ets_match_spec_compile(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if !read_spec(world, core, mut p.heap, a.a, .Table).wrong.is_empty() { return .None }
+    let r = read_spec(world, core, mut p.heap, a.a, .Table)
+    if r.limited { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
+    if !r.wrong.is_empty() { return .None }
     .Some(compiled_spec(mut core, mut p.heap, a.a))
 }
 priv fn ets_is_compiled_ms(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.as_resource(a.a, SPECIFICATION) is .Some(_))) }

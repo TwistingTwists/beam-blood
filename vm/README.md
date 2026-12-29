@@ -405,6 +405,8 @@ Known, and not hidden by the tests above:
   the BEAM, whoever still holds one takes a copy, which its memory and its `max_heap_size` count. A process that gets no turn keeps that room: one in a
   long native call, one of low priority that is starved. With several schedulers a program that replaces values faster than the others get turns has
   some of them waiting. [`compat/literals`](../compat/literals/run.py) compares what such programs read and what their literals take.
+  A persistent key or value holding a foreign address or resource is copied on read. Replacement or erasure releases
+  the table’s holds. Readers can keep the node in `nodes(known)` until collection or exit.
 - **The constants of a module whose `on_load` failed stay**, as its code does. A library that puts a term of a call into an environment of its own
   with `enif_make_tuple` or the like and without `enif_make_copy`, which `erl_nif` does not allow, may read something else there once that was a
   constant that has been given back.
@@ -448,7 +450,9 @@ Known, and not hidden by the tests above:
 - **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
   module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
-- **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
+- **Distribution** has [experimental limits](../README.md#bloom). Use the [test carriers](../compat/dist/README.md)
+  with a private EPMD. Plain traffic uses the built-in TCP driver. The TLS carrier uses OpenSSL 3.
+  Stock carriers on Bloom, distributed tracing, atom caches and fragmentation are outside this comparison.
 - **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another
   hash. Small maps store atom keys in creation order, so the order can differ between runs.
   For small maps with identical keys, ordinary comparison considers values at atom keys in atom name order.

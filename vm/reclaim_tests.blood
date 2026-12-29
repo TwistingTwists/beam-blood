@@ -43,8 +43,8 @@ test "I4 a persistent value holds all it is made of" {
     assert persistent_store(mut vm.core, mut h, key, t, true)
     let .Some(all) = vm.core.persistent.get_view(hash_of(h, key)) else { assert false; return }
     let stored = all[0]
-    assert stays_behind(h, stored.key, before) && stays_behind(h, stored.value, before)
-    assert h.equal(stored.value, t, true)
+    assert stays_behind(h, stored.key.root, before) && stays_behind(h, stored.value.root, before)
+    assert h.equal(stored.value.root, t, true)
 }
 
 test "I4 what the host or a long-lived store gets holds all it is made of" {

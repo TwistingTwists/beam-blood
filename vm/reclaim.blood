@@ -72,6 +72,8 @@ priv fn take_object(literals: Literals, mut to: Area, mut blobs: Blobs, pointer:
             to.words[new + 1] = to.bytes.len()
             to.words[new + 3] = used
             to.bytes.push_bytes(literals.bytes[start..start + used])
+        } else if foreign_header(first) {
+            to.held.push(hold_node(mut blobs, literals.words[at + 2].to_u32(), literals.words[at + 3]))
         } else if first == header(KIND_REFERENCE, 2) && literals.words[at + 2] & OUTSIDE != 0 {
             let i = (literals.words[at + 2] & 0xffff_ffff).to_u32()
             to.held.push(i)
@@ -159,6 +161,9 @@ fn Heap.copy_apart(mut h: Heap, mut to: Area, t: Term, flat: bool) -> Term {
             to.words[scan] = there
         } else if w & 15 == TAG_HEADER {
             if w >> 4 & 15 >= KIND_RAW {
+                if !flat && foreign_header(w) {
+                    to.held.push(hold_node(mut h.blobs, to.words[scan + 2].to_u32(), to.words[scan + 3]))
+                }
                 if w == header(KIND_REFERENCE, 2) { if to.words[scan + 2] & OUTSIDE != 0 {
                     let i = (to.words[scan + 2] & 0xffff_ffff).to_u32()
                     to.held.push(i)
@@ -312,6 +317,11 @@ fn Literals.free(mut l: Literals, mut blobs: Blobs, s: Shelf) {
     while i < s.word + s.words {
         let w = l.words[i]
         if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+            if foreign_header(w) {
+                let slot = pair_slot(blobs.more[0], l.words[i + 2].to_u32(), .Some(l.words[i + 3]))
+                assert slot != 0
+                blobs.release(NODE_HOLD | slot)
+            }
             if w == header(KIND_REFERENCE, 2) && l.words[i + 2] & OUTSIDE != 0 { blobs.release((l.words[i + 2] & 0xffff_ffff).to_u32()) }
             i += 1 + (w >> 8)
             continue
@@ -408,7 +418,7 @@ priv fn answer_round(world: World, mut core: Core, mut p: Process, mut cx: actor
     for i in 0..n { core.x[i] = p.saved[i] }
     // As a collection that was asked for, which gets no room to grow into.
     p.limit = 0
-    let paid = collect_work(world, mut core, mut p, n, cx.budget_left(), true)
+    let paid = collect_work(world, mut core, mut p, n, cx.budget_left(), true, { => 0 })
     for i in 0..n { p.saved[i] = core.x[i] }
     cx.charge(paid)
 }

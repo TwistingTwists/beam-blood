@@ -509,6 +509,14 @@ pub fn Context.known_empty<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) ->
 /// that needs selective receive keeps what it skips in a queue of its own.
 @inline(always)
 pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>) -> Option<Event<M, F>> {
+    // An empty local mailbox is the usual end of a drain. Avoid moving
+    // a full event through the receive path just to report an empty one.
+    if !cx.crew && cx.slots[cx.current.to_u64()].head == NIL { return .None }
+    receive_event(mut cx)
+}
+
+@inline(never)
+priv fn receive_event<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>) -> Option<Event<M, F>> {
     if cx.crew { return crew_receive(mut cx) }
     let slot = cx.current
     let event = mailbox_take(mut cx, slot)

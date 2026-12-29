@@ -12,7 +12,23 @@ engine for the modules that `erlc` writes, with processes, links, selective rece
 library modules.
 
 With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP boots with this VM in place of `beam.smp`. `ets`, regular expressions, files, ports and OTP's compiler work. OTP's own
-`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Connections to other nodes remain unavailable.
+`crypto`, `asn1` and `wx` load as they are installed, with their machine code.
+
+**Experimental distribution.** The [fixtures](compat/dist/README.md) are for tests only on trusted Linux IPv4 loopback.
+The TCP carrier now uses the kernel's IPv4 listener defaults, including all interfaces
+unless restricted. Run it in an isolated network or set `inet_dist_use_interface`
+to a trusted local address. The experimental TLS carrier still requires loopback.
+Both ends were tested with the same OTP release. The 32-bit frame length counts
+the header and data, excluding the length itself. TCP negotiates fragmentation
+without an atom cache. Other connections use PASS_THROUGH and versioned terms.
+Partial frames accumulate as chunks until complete. A decode rejection
+also ends the controller and closes the connection. The sender can still see `ok`
+from `erlang:send/3`, and `!` returns the message. Neither confirms delivery.
+Node watchers can receive `nodedown`, and unrelated links and monitors on the
+same connection can report `noconnection`. The control and payload share a limit of 14 decoded heap words per ETF byte.
+[The calculation](compat/dist/README.md#decode-space) includes temporary map pairs and tree nodes.
+Queues are unbounded and received atoms remain in the atom table for the life of the VM.
+TLS pins one server leaf certificate and uses no client certificates.
 
 Bloom runs processes on [several schedulers](docs/scheduler.md#several-cores) by default.
 Use `+S 1` when booting OTP or `--schedulers 1` on a direct invocation for a single scheduler.

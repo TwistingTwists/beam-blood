@@ -111,7 +111,7 @@ struct Options {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let args = std.os.args()
     try {
-        if args.len() > 3 && args[0] == "--damage" { damage(args)? } else if boot_arguments(args) is .Some(at) { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { boot(args, at)? } } } else { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { run(options()?)? } } }
+        if args.len() > 3 && args[0] == "--damage" { damage(args)? } else if boot_arguments(args) is .Some(at) { provide { std.Unsafe } { provide { Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { boot(args, at)? } } } else { provide { std.Unsafe } { provide { Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { run(options()?)? } } }
     } catch {
         BadWait {} => 1
         Usage {} => {
@@ -220,6 +220,7 @@ struct Host {
     /// Processes that wait for something to read from the standard input, and the numbers they know that by.
     readers: Vec<(actor.Pid, u64)>,
     streams: Map<u64, Stream>,
+    tls: Map<u64, Channel>,
     disk: Vec<DiskLane> = [], pending: u64 = 0,
     /// Whether the output is at the start of a line.
     fresh: bool,
@@ -229,7 +230,7 @@ struct Host {
     result: Option<vm.Fragment>, init_down: bool,
 }
 
-fn new_host(move directories: Vec<str>, waiting: Waiting) -> Host { Host { directories, waiting, readers: [], streams: Map.new(), fresh: true, parting: false, result: .None, init_down: false } }
+fn new_host(move directories: Vec<str>, waiting: Waiting) -> Host { Host { directories, waiting, readers: [], tls: Map.new(), streams: Map.new(), fresh: true, parting: false, result: .None, init_down: false } }
 
 /// An engine that knows its surroundings.
 fn new_runtime(budget: u32, move engine: vm.Vm) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
@@ -270,7 +271,7 @@ fn tell_jit(engine: vm.Vm) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fail
 }
 
 /// Runs one function and says how it ended.
-fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let rt = new_runtime(o.budget, vm.Vm.for_release(o.release, false))?
     rt.engine.world.version = Box.new(o.version.clone())
     rt.engine.world.has_gate = true
@@ -293,17 +294,23 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     let _ = try rt.monitor(pid)
     let host = new_host(o.directories.clone(), o.waiting)
     let status = finish_run(mut rt, ground, mut others, mut host, o, started) catch { e => {
+        rt.engine.let_go()
+        close_tls(std.mem.replace(mut host.tls, Map.new()))
         if !others.is_empty() || !host.disk.is_empty() {
             std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
         }
+        vm.nif.Library.forget_cache()
         fail e
     } }
+    rt.engine.let_go()
+    close_tls(std.mem.replace(mut host.tls, Map.new()))
     if !others.is_empty() || !host.disk.is_empty() { quit(mut rt, mut others, status) }
+    vm.nif.Library.forget_cache()
     status
 }
 
-fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, o: Options, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, o: Options, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let end = if others.is_empty() { try rounds(mut rt, mut host, mut others, o.budget, o.atomvm) } else {
         begin(mut others, 0)
         try attend(mut rt, ground, mut others, mut host)
@@ -367,6 +374,18 @@ fn choose_limits(args: [str], mut limits: vm.Limits) -> Option<str> needs { vm.G
         while rooms < n { rooms *= 2 }
         if f.0 == "-P" { limits.processes = rooms } else { limits.ports = rooms }
     }
+    if asked(args, "-W") is .Some(level) {
+        limits.warning = match level { "w" => 0, "i" => 1, "e" => 2, _ => return .Some("bad warning level") }
+    }
+    if asked(args, "-pad") is .Some(value) {
+        if value != "true" && value != "false" { return .Some("bad async_dist default") }
+        limits.async_dist = value == "true"
+    }
+    if asked(args, "-zdbbl") is .Some(text) {
+        let n = number_first(text) ?? 0
+        if n == 0 || n > 2_097_151 { return .Some("bad distribution buffer size") }
+        limits.dist_busy = n * 1024
+    }
     if asked(args, "-t") is .Some(text) {
         let n = number_first(text) ?? 0
         if n < 8192 || n > 0x7fff_ffff { return .Some("bad atom table size $text") }
@@ -382,7 +401,7 @@ fn choose_limits(args: [str], mut limits: vm.Limits) -> Option<str> needs { vm.G
 const ROOMS_MOST: u64 = 134_217_727
 
 /// Runs OTP from its first process on. `at` is where the arguments for that begin.
-fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, BadWait, std.sys.IoError } {
+fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, BadWait, std.sys.IoError } {
     let root = ""
     let programs = ""
     for i in at..args.len() - 1 {
@@ -418,7 +437,16 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let sctp_atoms = std.os.linux() && sctp && vm.nif.Library.sctp_atoms() != 0
     let release = "${(major ?? 0) + 12}"
     let rt = new_runtime(budget, vm.Vm.for_boot(release, sctp_atoms))?
+    if (major ?? 0) >= 17 && asked(args[0..at - 1], "-pc") is .Some(range) {
+        if range == "unicode" { rt.engine.unicode_printing() } else if range != "latin1" {
+            std.sys.Stdio.eprintln("bad range of printable characters: $range\r")
+            return 1
+        }
+    }
     if heap is .Some(words) { rt.engine.world.first_heap = words }
+    if asked(args[0..at - 1],"-C") is .Some(mode) {
+        if mode == "single_time_warp" { rt.engine.time_warp(1) }
+    }
     if limit is .Some(most) { rt.engine.set_halt_limit(most) }
     if choose_limits(args[0..at - 1], mut rt.engine.core.limits) is .Some(wrong) {
         std.sys.Stdio.eprintln("$wrong\r\nUsage: beam.smp [flags] [ -- [init_args] ]\r")
@@ -441,6 +469,25 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             return 1
         }
     }
+    // Embedded boot cannot autoload the explicitly selected distribution
+    // module. Make only this carrier available alongside the boot modules.
+    let embedded = false
+    for i in at..args.len() - 1 {
+        if args[i] == "-mode" {
+            embedded = args[i+1] == "embedded"
+            break
+        }
+    }
+    if embedded && asked(args[at..],"-proto_dist") == .Some("bloom") {
+        for i in at..args.len() - 1 {
+            if args[i] != "-pa" { continue }
+            let path = std.path.join(args[i + 1],"bloom_dist.beam")
+            if !std.sys.Fs.exists(path)? { continue }
+            let file = std.sys.Fs.read(path)?
+            if (try rt.engine.load(file,path)) is .Err(_) { return 1 }
+            break
+        }
+    }
     rt.engine.preloaded()
     let arguments: Vec<Vec<u8>> = []
     let bytes = std.os.args_bytes()
@@ -460,17 +507,23 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     rt.engine.let_go()
     let host = new_host([], waiting)
     let status = finish_boot(mut rt, ground, mut others, mut host, budget) catch { e => {
+        rt.engine.let_go()
+        close_tls(std.mem.replace(mut host.tls, Map.new()))
         if !others.is_empty() || !host.disk.is_empty() {
             std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
         }
+        vm.nif.Library.forget_cache()
         fail e
     } }
+    rt.engine.let_go()
+    close_tls(std.mem.replace(mut host.tls, Map.new()))
     if !others.is_empty() || !host.disk.is_empty() { quit(mut rt, mut others, status) }
+    vm.nif.Library.forget_cache()
     status
 }
 
-fn finish_boot(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, budget: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn finish_boot(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, budget: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let end = if others.is_empty() { try rounds(mut rt, mut host, mut others, budget, false) } else {
         begin(mut others, 0)
         try attend(mut rt, ground, mut others, mut host)
@@ -508,8 +561,14 @@ fn runtime_version(root: str, programs: str) -> Option<str> needs { std.sys.Fs }
 /// How it all ended.
 enum Outcome { Halted(u8), Over(End), Stuck }
 
+/// An attached peer may outlive the pipe its parent opened for the shell.
+/// Losing that reader does not end the node or its TCP control channel.
+fn write_output(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+}
+
 /// Everything that runs: the engine, its processes and what they send.
-fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, budget: u32, atomvm: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, budget: u32, atomvm: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     loop {
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
         if host.pending != 0 { disk_replies(mut rt, mut host) }
@@ -534,7 +593,7 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
             return attend(mut rt, ground, mut others, mut host)?
         }
         if rt.engine.core.common[0].output.len() > 0 {
-            std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
+            write_output(rt.engine.core.common[0].output)?
             host.fresh = rt.engine.core.common[0].output[rt.engine.core.common[0].output.len() - 1] == 10
             rt.engine.core.common[0].output.clear()
         }
@@ -641,7 +700,7 @@ fn exit_text(engine: vm.Vm, move exit: actor.Exit<vm.Fragment>) -> Option<End> {
 }
 
 /// Does what a process has asked the host for.
-fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, move r: vm.Request, parallel: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, move r: vm.Request, parallel: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let vm.Request { from, what } = move r
     let answer: Option<vm.Message> = match move what {
         .Module(module) => {
@@ -673,6 +732,14 @@ fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut 
                 for e in entries { if e.name.ends_with(".beam") { files.push((e.name[0..e.name.len() - 5].clone(), std.path.join(d, e.name))) } }
             }
             .Some(rt.engine.available(number, files))
+        }
+        .TlsIo { number, op, key, bytes } => {
+            let (status, data) = tcp(mut host.tls, number, op, key, bytes)
+            .Some(rt.engine.tls_result(number, op, status, data))
+        }
+        .TlsClose { number } => {
+            if host.tls.remove(number) is .Some(ch) { tcp_close(ch) }
+            .None
         }
         .Zone => {
             rt.engine.hold()

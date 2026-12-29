@@ -139,6 +139,9 @@ priv enum Op {
     NoMatch { a: u32 },
     NoIf,
     NoCase { a: u32 },
+    RecordBuild { at: u32, n: u32, to: u32 },
+    RecordRead { at: u32, unit: u32, miss: u32, shape: u32, slot: u32 },
+    Record { opcode: u32, unit: u32, at: u32, n: u32, miss: u32 },
     NoRecord { a: u32 },
 
     Send,
@@ -521,6 +524,7 @@ priv struct Place { from: u32, file: u32, line: u32 }
 
 /// A module that has been loaded.
 priv struct Loaded {
+    records: Vec<RecordDef>,
     name: u32,
     /// Its share of [[World.code]] and of [[World.functions]]: a part of its [[Room]].
     code: u32, code_end: u32,
@@ -738,7 +742,7 @@ pub struct Core {
     pub clock: Clock,
     /// Lower bound on the first deadline in this scheduler's own queue.
     priv check_timers: i64 = std.i64.MIN,
-    priv sender: u64, priv traces: Vec<(u64, Fragment)>,
+    priv sender: u64, priv traces: Vec<(u64, Option<u64>, Fragment)>,
     /// Processes that have not ended.
     priv processes: u64,
     /// Words that their heaps and stacks take: the sum of [[Process.weight]].
@@ -772,6 +776,9 @@ pub enum Want {
     Object { number: u64, module: u32 },
     /// All modules there are. The answer is [[Vm.available]].
     Available { number: u64 },
+    /// Native loopback TLS only. The normal TCP driver owns all plain traffic.
+    TlsIo { number: u64, op: u64, key: u64, bytes: Vec<u8> },
+    TlsClose { number: u64 },
     /// [[Core.zone]], and then a [[Message.Wake]].
     Zone,
     /// Do something with a file. The answer is [[Vm.did]]. Nobody waits for that of number 0.
@@ -975,18 +982,13 @@ fn Vm.looks(mut vm: Vm, module: str, names: [str], how: Looks) {
     for name in names {
         let f = vm.core.atoms.intern(name)
         let found = false
-        for i in 0..vm.world.bindings[0][0].natives.len() {
-            let e = vm.world.exports[vm.world.bindings[0][0].natives[i].export.to_u64()]
-            if e.module == m && e.function == f {
-                vm.world.bindings[0][0].natives[i].looks = how
-                found = true
-            }
-        }
-        for i in 0..vm.world.bindings[0][0].acts.len() {
-            let e = vm.world.exports[vm.world.bindings[0][0].acts[i].export.to_u64()]
-            if e.module == m && e.function == f {
-                vm.world.bindings[0][0].acts[i].looks = how
-                found = true
+        // Clock readers take at most the four fields of Args.
+        // Use the export index once per arity instead of walking all bindings.
+        for arity in 0..5u32 {
+            match vm.world.named(m, f, arity).target {
+                .Native(i) => { vm.world.bindings[0][0].natives[i.to_u64()].looks = how; found = true }
+                .Act(i) => { vm.world.bindings[0][0].acts[i.to_u64()].looks = how; found = true }
+                _ => {}
             }
         }
         // Too early, or misspelt.
