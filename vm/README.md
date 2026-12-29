@@ -23,6 +23,18 @@ and checks invariants at turn boundaries. To compare answers, run the same progr
 Set `BLOOM_JIT_STATS=1` for counters on standard error or give it an existing absolute directory to keep the counters
 separate from program output. Check the entry count to confirm that generated code ran.
 
+For a direct invocation, `--stats` includes the part of the total reductions spent collecting.
+[The comparison programs](../compat/jit/hot_paths.py) check ordinary reductions separately,
+since the two engines can collect at different points. With OTP on the search path, run
+`VM=./vm-cli python3 compat/jit/hot_paths.py` to exercise all three modes against OTP.
+
+### Scheduler settings
+
+Use `--schedulers 1` to run a module directly with one scheduler or `+S 1` to boot OTP that way.
+The ordinary and dirty workers have separate [wait settings](../docs/scheduler.md#before-sleeping).
+For example, `+sbwt none` turns off the ordinary scheduler's brief search before sleeping.
+`+swt` controls when a queue asks another worker for help.
+
 ### In place of `beam.smp`
 
 `erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. [`scripts/otp.sh`](../scripts/otp.sh)
@@ -195,7 +207,7 @@ describes how schedulers share code and move processes between cores.
 
 ## Speed
 
-All figures in this section describe the earlier single-scheduler tree. They predate the shared tables and worker threads.
+All figures in this section describe the earlier single-scheduler tree. They predate shared tables, worker threads and Bloom’s optional JIT.
 
 Processes and messages take 0.81 of the time of the BEAM without JIT. Sequential code takes 2.1 times as long as there. A full replacement
 [has to beat the JIT](../docs/roadmap.md#the-gate), and for sequential code it is 3.9 times away from that.

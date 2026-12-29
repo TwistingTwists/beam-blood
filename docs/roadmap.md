@@ -88,9 +88,17 @@ It is off by default. The speed gate and the test ladder with compiled code rema
 unbound work between queues. The comparisons and scaling gate of 0.5 remain open.
 Connections to other nodes (0.6) are still ahead.
 
+The current VM schedules by priority from the first turn, can wake a worker
+for a ready port and counts collection work against a process's budget.
+Compiled paths include calls through exported funs, binary loops and map
+patterns. The [comparisons](../compat/jit/hot_paths.py) check answers and
+the work charged outside collections. The single-core results below
+predate these changes. The full speed comparison at one and four schedulers
+and a repeat of the 0.4 gate are still due.
+
 ### The gate of 0.4
 
-One core on both sides: the BEAM runs with one scheduler.
+Use one scheduler on each side for this gate. Both runtimes accept `+S 1` when booting OTP.
 
 | Measured | To pass | Result |
 | --- | --- | --- |
@@ -201,8 +209,7 @@ the gate is passed. **All of it holds.** So this project may say that it runs BE
 
 **The gate is passed.** Spawning and messages take [0.78 of the time](../vm/README.md#processes-and-messages) of the BEAM without JIT, over
 fifteen programs, and sequential code [3.4 times](../vm/README.md#sequential-code). The limits were 2 and 4. No program became more than 5%
-slower since stage 2. A part of the first number is a head start, because this VM does not have to protect anything from other cores
-yet. **Against the JIT, which the replacement has to beat in the end, sequential code took 6.3 times as long.** These are the numbers of that day.
+slower since stage 2. A part of the first number is a head start, because the measured VM did not yet share state across cores. **Against the JIT, which the replacement has to beat in the end, sequential code took 6.3 times as long.** These are the numbers of that day.
 [The README](../vm/README.md#speed) has those of now.
 
 **Would stop the project** if interpretation in safe Blood turned out so slow that OTP's own test suites could not be run in a

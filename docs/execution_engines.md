@@ -100,3 +100,12 @@ between turns (see [ADR 17](decisions/0017-several-schedulers.md)).
 Calls through exported funs check the live target before entering a built-in.
 If tracing or code replacement changes that target, the ordinary call path
 still has the original arguments.
+
+Compiled code can read an aligned byte, test several literal keys in one
+map pattern and compare tuples that contain maps. A scheduler can keep
+addresses of immutable shared binaries between calls. A view of a writable
+binary goes through the built-in so that only the original can append to it.
+
+The two paths may collect at different points. The [comparison](../compat/jit/reductions.py)
+subtracts the reductions actually charged for collections from the total.
+The remaining work must agree, even on a short turn.

@@ -13,7 +13,7 @@ Idle ──event──▶ Queued ──head──▶ Running ──Waiting, mail
 
 As in OTP, max comes before high and high before normal. Low shares the normal queue. Move a low
 actor to the tail up to seven times per turn while others wait. Alone it runs immediately. Priority
-applies on the first enqueue and changes take effect at the next enqueue. See ADR 18.
+applies on the first enqueue and changes take effect at the next enqueue. See [ADR 18](decisions/0018-process-priorities.md).
 
 Driver work and system requests have their own scheduling rules. A port is an actor here (ADR [15](decisions/0015-ports-are-processes-with-drivers.md)), and on the BEAM it
 is not. So whoever asked its port something went to the tail and waited for a turn of all others, eight times for one accepted
@@ -96,9 +96,12 @@ about turns, budgets and engines stays the same. What is different:
 - **Three classes for both open and bound work.** Choose the highest eligible class across both sets.
   Merge the two heads by arrival order. A passed low entry rejoins at the tail. A low process competes with normal on either side. A scheduler taken offline
   still serves its own bound work. Only open work can move to another scheduler.
-- **Idle schedulers take work from others.** Who wakes a process gets it into its own queue.
+- **Idle schedulers take work from others.** A worker normally queues unbound work
+  locally. For a ready port it first tries to wake the worker that last ran it.
 - **No determinism (I13).** The trace is off.
-- **Bounded waiting (I9)** holds within a queue. A process may wait longer than others in a shorter one until somebody idle takes it.
+- **Bounded waiting (I9)** depends on the priority class. A higher class that stays
+  runnable can starve a lower one. Queues of different lengths can also give
+  two processes of the same class different waits.
 - **Sleeping and waking are the host's.** The runtime records whom to wake. The [scheduler loop](../vm/cli/schedulers.blood)
   issues pending wake-ups before executing the selected process and again after the turn. A scheduler lists itself
   as sleeping before checking for work again. While others work, one sleeper checks at intervals of 1–8 ms.

@@ -6,15 +6,18 @@ An actor runtime written in [Blood](https://github.com/anomalyco/blood), built t
 > the actor model while preserving its strongest operational guarantees?
 
 The goal is a full replacement for the BEAM and ERTS, the runtime under Erlang and Elixir. **It is not that yet.** Three milestones are
-done. 0.1 is the runtime underneath: single-threaded and deterministic, tested, model-checked and measured against the BEAM. 0.2 is an
+done. 0.1 introduced the deterministic single-scheduler runtime, tested and measured against the BEAM. 0.2 is an
 engine for the modules that `erlc` writes, with processes, links, selective receive, timers and code loading. **485 of 485** tests of
 [AtomVM](https://github.com/atomvm/AtomVM) answer as on Erlang/OTP, and so do [305,800 generated calls](vm/README.md#result) of 19 of OTP's own
 library modules.
 
 With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP boots with this VM in place of `beam.smp`. `ets`, regular expressions, files, ports and OTP's compiler work. OTP's own
-`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Processes can run on [several schedulers](docs/scheduler.md#several-cores). Use `+S 1` when booting OTP or `--schedulers 1` for a direct invocation to select the single scheduler.
-Connections to other nodes remain unavailable.
-It interprets by default. Set `BLOOM_JIT=on` to compile eligible code for x86-64 or arm64.
+`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Connections to other nodes remain unavailable.
+
+Bloom runs processes on [several schedulers](docs/scheduler.md#several-cores) by default.
+Use `+S 1` when booting OTP or `--schedulers 1` on a direct invocation for a single scheduler.
+[Process priorities](docs/decisions/0018-process-priorities.md) apply in both cases.
+The interpreter runs by default. Set `BLOOM_JIT=on` to compile eligible code for x86-64 or arm64.
 
 In the earlier single-core benchmarks, starting processes and sending messages took [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen
 programs. Sequential code took [3.9 times as long](vm/README.md#sequential-code) as with the BEAM's JIT, and 2.1 times as long as without it.

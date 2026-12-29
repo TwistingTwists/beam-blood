@@ -42,6 +42,12 @@ With several schedulers available, replaying the single-scheduler
 campaign on 0.0.22 and 0.0.26 again reproduced both columns and every
 other tally. This comparison makes no claim about thread interleavings.
 
+The later runtime with priority queues and collection charges gave the
+same results on 0.0.22 through 0.0.26 in development and on 0.0.22 and
+0.0.26 in release. The comparison again covered both derivations, with
+4,000 successful cases and 320,000 operations per row and derivation.
+All other tallies agreed for identical inputs.
+
 ## 0.0.24
 
 Full link-time optimization now requires a recognized driver name. Rename
@@ -87,6 +93,11 @@ each nesting level. Review the surrounding tokens for `let`, `is`, match
 arms and nested payloads. Exclude declarations, constructors and control
 blocks. Check the remaining bare names against constant and enum
 declarations and review the candidates by file.
+
+Both the original and migrated workspace had 325 tracked Blood files,
+954 patterns with shorthand and 2,026 shorthand fields. The inventories
+agreed after ignoring line numbers. No field collided with a constant
+or unit variant. All bind locals and none needed an explicit match.
 
 ### Other changes and open findings
 
