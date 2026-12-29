@@ -1,12 +1,14 @@
 # Project goals
 
-State on 2026-12-28. Keep results attached to the revision measured. The [fast gate](DESIGN-PRINCIPLES.md#before-every-push) controls pushes to main. M5 completion and release require zero likely dealbreakers at both scheduler counts and matching answers throughout the full table.
+Policy updated 2026-12-29. Keep results attached to the revision measured. The [fast gate](DESIGN-PRINCIPLES.md#before-every-push) controls pushes to main. M5 completion and release require zero likely dealbreakers at both scheduler counts and matching answers throughout the full table.
 
 For a deciding run leave `BLOOM_JIT` unset or set it to `off`. An external harness must run
 `scripts/gate.py || exit 1` first and keep its output with the table. Set `BLOOM_EXPERIMENT=trial`
 to label a separate experiment. Mixed-mode comparisons always print an experiment label.
 
 ## Workloads and growth
+
+Nightly speed decisions use reproducible instruction counts on [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Start with map lookup and ordering, 12 rows.
 
 | Goal | Measure | Record on 2026-12-28 | State |
 | --- | --- | --- | --- |
@@ -25,7 +27,7 @@ three steps rise by 12% or more. The table gives the ratio at the largest usable
 
 A complete table has exactly one answer for every case at each scheduler count. Retain the mode check and all 960 rows with the measured commit. Missing or duplicate rows invalidate the result.
 
-The nightly comparison measures 480 cases twice against OTP 29.1.2 with its shipping JIT. Subtract stock median time from Bloom median time. Treat at most 1 ms or 5% added time as a wash. Otherwise flag an interactive case at 250 ms added or a batch case at 500 ms. All 960 answers matched on `1d2d988edc6e`. The ten largest overruns crossed their limits in all 70 confirmation pairs. The separate JIT-on experiment reached 0 and 0. Earlier tables used compiled code.
+Only milestone runs time all 480 cases at each scheduler count against OTP 29.1.2 with its shipping JIT. Subtract stock median time from Bloom median time. Treat at most 1 ms or 5% added time as a wash. Otherwise flag an interactive case at 250 ms added or a batch case at 500 ms. All 960 answers matched on `1d2d988edc6e`. The ten largest overruns crossed their limits in all 70 confirmation pairs. The separate JIT-on experiment reached 0 and 0. Earlier tables used compiled code.
 
 ## Gate of 0.4
 
@@ -51,8 +53,8 @@ stock column, since the printed mean takes the faster stock result for each prog
 
 | Goal | Measure | Last recorded count, date and commit | State |
 | --- | --- | --- | --- |
-| All units | `scripts/blood test`, native release and ThreadSanitizer | 306/306 in each, 2026-12-28, `03cd33f4d9f9` | Main fast gate passed |
-| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in each of three rounds, 2026-12-28, `03cd33f4d9f9` | Main fast gate passed |
+| All units | `scripts/blood test`, native release and ThreadSanitizer | 308/308 in each, 2026-12-28, `aec062d5224a` | Development before push, other builds nightly |
+| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in each of three rounds, 2026-12-28, `aec062d5224a` | One round before push, two nightly |
 | M6 units, node checks and stress | Three unit builds, node comparisons and stress runs | 357/357 in each build, 585/585 and 408/408, 2026-12-28, `255bcc7fd593` | Separate M6 upgrade passed |
 | Same results on unmodified modules | `compat/atomvm/run.py` | 485/485, including 27 library tests, R | Earlier pass |
 | No differences in generated library calls | `compat/otp/compare.py` via `vm/check.sh` | 305,800 on OTP 28.5 and 311,900 on 29.1.2, V | Earlier pass |
