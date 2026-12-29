@@ -82,8 +82,9 @@ of that case with OTP that runs in `vm/check.sh` from then on. A gap that stays 
 suites 456 of 456 of `ex_unit`, 278 of 278 of `iex`, 7,444 of 7,445 of `elixir` and 925 of 928 of `mix` have the same result as on OTP. The one
 of `elixir` needs the native records of OTP 29, the three of `mix` depend on the order in which a table is walked. Stages 3 and 4 are under way.
 
-**What comes after it, in this order:** a compiler from `.beam` code to x86-64, a first part of 0.7 that exists as a patch, then several cores
-(0.5), then other nodes and OTP's own suites (0.6). The compiler moved to the front because the final test needs speed first.
+The [optional JIT](../vm/README.md#optional-jit) for x86-64 and arm64 is the first part of 0.7.
+It is off by default. The speed gate and the test ladder with compiled code remain open.
+Several schedulers (0.5) and connections to other nodes (0.6) are still ahead.
 
 ### The gate of 0.4
 
@@ -245,6 +246,6 @@ failing test in silence: the count is always of all.
 - **0.5** adds no new structures to processes, mailboxes and heaps. Those have to be right from 0.2 on (ADR
   [12](decisions/0012-one-scheduler-per-core.md)).
 - **0.6**: an address needs room for a node.
-- **0.7**: the compiler of OTP writes what it knows about types into the `Type` chunk of every module. `beam/` finds the chunk and
-  does not read it yet. Compiled code gets in by `dlopen`, as a native library does (`experiments/jit_with_ffi` shows the rest of
-  the way). The interpreter stays: it runs what nobody compiled.
+- For **0.7**, the loader already reads the version and entry count of the `Type` chunk when present.
+  The [optional JIT](../vm/README.md#optional-jit) writes machine code into executable pages.
+  The interpreter handles instructions that the generated code leaves to it.

@@ -61,8 +61,9 @@ A host can give each process its turn itself, with `Runtime.run_by`, and lend th
 libraries get in without the engine being allowed to call them (ADR [14](decisions/0014-native-libraries.md)). `Runtime.outside` does the same between two
 turns, for messages that no process sends.
 
-The scheduler never looks at an event, an instruction or a state. An engine never touches the queue. Two
-engines exist to keep that honest, and the scheduler has no line of code that differs between them.
+The scheduler never looks at an event, an instruction or a state. An engine never touches the queue. The
+native, guest and BEAM engines all use that boundary. The [optional JIT](../vm/README.md#optional-jit)
+runs inside a BEAM turn and spends the same budget as the interpreter.
 See [execution engines](execution_engines.md).
 
 ## No native stack per actor

@@ -14,6 +14,15 @@ It calls `hello:start/0` and prints what that returns. A module that is called a
 directories. OTP's own `lists`, `maps`, `string` and so on are such modules: nothing of them is written again here. Some functions
 of `erlang` are Erlang code, too, such as `spawn/1` with a fun. For those the directories of OTP's `erts` and `kernel` are needed.
 
+### Optional JIT
+
+On x86-64 and arm64 the interpreter runs by default. Set `BLOOM_JIT=on` when starting the VM to compile eligible code in loaded modules.
+Use `BLOOM_JIT=off` for an explicit interpreter run. With `BLOOM_JIT=check` the VM enters generated code eagerly
+and checks invariants at turn boundaries. To compare answers, run the same program in each mode.
+
+Set `BLOOM_JIT_STATS=1` for counters on standard error or give it an existing absolute directory to keep the counters
+separate from program output. Check the entry count to confirm that generated code ran.
+
 ### In place of `beam.smp`
 
 `erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. [`scripts/otp.sh`](../scripts/otp.sh)
@@ -137,6 +146,7 @@ scripts/blood test vm
 | --- | --- |
 | Terms | One tagged 64-bit word. Small integers, atoms and `[]` are in it, the rest is an offset into the process's heap or into the literals that all processes share |
 | Instructions | The loader turns each BEAM instruction into at most one of its own, with operands decoded and labels resolved. Where these are registers and small integers it takes a shorter form |
+| Generated code | `jit.blood` manages entry and return. `jit_write.blood` emits instructions through `x86_64.blood` or `arm64.blood`. The interpreter resumes at the first instruction left undone |
 | The interpreter | Two loops: a small one for sequential code, and one that does everything else and may end the turn. No program can tell which of them did something (ADR [16](../docs/decisions/0016-a-second-loop-for-sequential-code.md)) |
 | Processes | Plain data between turns. An address, a mailbox and a budget come from [the runtime](../runtime), where a process is an actor and a reduction a unit of its budget |
 | Between processes | Only signals, which are taken in at the start of a turn and when `receive` finds nothing. Links, monitors, exits, names and `process_info/2` are signals, too |
@@ -150,6 +160,8 @@ Asking for a module that is not loaded puts the process to sleep until the host 
 cores is in ADR [12](../docs/decisions/0012-one-scheduler-per-core.md).
 
 ## Speed
+
+These measurements predate the optional code generator. The JIT in the tables belongs to the BEAM.
 
 Processes and messages take 0.81 of the time of the BEAM without JIT. Sequential code takes 2.1 times as long as there. A full replacement
 [has to beat the JIT](../docs/roadmap.md#the-gate), and for sequential code it is 3.9 times away from that.
