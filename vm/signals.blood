@@ -10,6 +10,10 @@ pub enum Message {
     /// A copy of a term. `Small` is one without binaries in at most 6 words, which needs no memory of its own.
     Term(Fragment),
     Small { root: u64, n: u64, words: [u64; 6] },
+    /// `{tag, {pid, reference}, arg}` with immediate `tag` and `arg`, local pid and plain reference.
+    Call { tag: u64, pid: u64, reference: u64, arg: u64 },
+    /// `{first, binary}` where `binary` is an off-heap `KIND_BITS` view. `first_kind` is 0 for an immediate `first`, or `header(KIND_PID|KIND_REFERENCE, 1)`.
+    PairBin { first_kind: u64, first: u64, start: u64, offset: u64, bits: u64 },
     /// A `Term` that says who sent it, for as long as somebody wants to know what arrives.
     Signed { from: u64, body: Fragment },
     /// A synchronous port operation resumes through a private reply.
@@ -260,11 +264,25 @@ priv fn position_of<T: std.Copy>(all: Vec<T>, reference: u64, key: (T) -> u64) -
     if low < all.len() && key(all[low]) == reference { .Ok(low) } else { .Err(low) }
 }
 
+@inline
 priv fn watch_at(watching: Vec<Watch>, reference: u64) -> Result<u64, u64> {
+    let n = watching.len()
+    if n == 0 { return .Err(0) }
+    if n == 1 {
+        let r = watching[0].reference
+        return if r == reference { .Ok(0) } else if r < reference { .Err(1) } else { .Err(0) }
+    }
     position_of(watching, reference) { x => x.reference }
 }
 
+@inline
 priv fn watcher_at(watched: Vec<Watcher>, reference: u64) -> Result<u64, u64> {
+    let n = watched.len()
+    if n == 0 { return .Err(0) }
+    if n == 1 {
+        let r = watched[0].reference
+        return if r == reference { .Ok(0) } else if r < reference { .Err(1) } else { .Err(0) }
+    }
     position_of(watched, reference) { x => x.reference }
 }
 
@@ -308,38 +326,60 @@ priv fn alias_drop(mut p: Process, reference: u64) -> bool {
     true
 }
 
-priv fn end_watch(mut p: Process, reference: u64) -> Option<(Watch, Term)> {
-    let .Ok(i) = watch_at(p.watching, reference) else { return .None }
+priv fn end_watch_at(mut p: Process, i: u64) -> (Watch, Term) {
     let w = p.watching[i]
-    if w.gone { return .None }
+    let reference = w.reference
     let tag = if w.tag == 0 { atom(DOWN) } else { p.forget_at(w.tag - 1) }
-    p.watching[i].gone = true
-    compact_retired(mut p.watching, mut p.watch_gaps, i) { x => !x.gone }
+    if p.watching.len() == 1 && p.watch_gaps == 0 { p.watching.clear() }
+    else {
+        p.watching[i].gone = true
+        compact_retired(mut p.watching, mut p.watch_gaps, i) { x => !x.gone }
+    }
     if w.is_alias && alias_at(p.aliases, reference) is .Some(k) {
         if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { retire_alias(mut p, k) }
     }
-    .Some((w, tag))
+    (w, tag)
+}
+
+priv fn end_watch(mut p: Process, reference: u64) -> Option<(Watch, Term)> {
+    let .Ok(i) = watch_at(p.watching, reference) else { return .None }
+    if p.watching[i].gone { return .None }
+    .Some(end_watch_at(mut p, i))
 }
 
 priv fn end_watcher(mut p: Process, reference: u64) {
+    if p.watched.len() == 1 {
+        if p.watched[0].reference == reference && !p.watched[0].gone {
+            p.watched.clear()
+            p.watcher_gaps = 0
+        }
+        return
+    }
     let .Ok(i) = watcher_at(p.watched, reference) else { return }
     if p.watched[i].gone { return }
     p.watched[i].gone = true
     compact_retired(mut p.watched, mut p.watcher_gaps, i) { x => !x.gone }
 }
 
+/// Ends a monitor. Answers `(was_active, was_clock)`.
+priv fn demonitor_checked(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> (bool, bool) {
+    let .Ok(i) = watch_at(p.watching, reference) else { return (false, false) }
+    let w = p.watching[i]
+    if w.gone { return (false, false) }
+    let target = w.target
+    let is_clock = target == 0 && w.name == CLOCK_WATCH
+    if is_clock {
+        core.hold()
+        core.common[0].clock_watches.retain() { x => x.1 != reference }
+    } else if target == 0 && !dist_demonitor(mut core, mut p, mut cx, reference) { return (false, false) }
+    let _ = end_watch_at(mut p, i)
+    if target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, .Demonitor { reference }) }
+    (true, is_clock)
+}
+
 /// Ends a monitor. False if there was none.
 priv fn demonitor(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
-    let .Ok(i) = watch_at(p.watching, reference) else { return false }
-    if p.watching[i].gone { return false }
-    let target = p.watching[i].target
-    if target == 0 && p.watching[i].name == CLOCK_WATCH {
-        core.hold()
-        core.common[0].clock_watches.retain() { w => w.1 != reference }
-    } else if target == 0 && !dist_demonitor(mut core, mut p, mut cx, reference) { return false }
-    let _ = end_watch(mut p, reference)
-    if target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, .Demonitor { reference }) }
-    true
+    demonitor_checked(mut core, mut p, mut cx, reference).0
 }
 
 // ---- sending
@@ -378,12 +418,54 @@ priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message
                         return .Small { root: TAG_BOXED, n: 5, words: [first, 3 << 4 | TAG_BOXED, b, k, h.word(a, 1), 0] }
                     }
                 }
+            } else if b & 15 == TAG_BOXED && h.word(Term { word: b }, 0) == header(KIND_BITS, 3) {
+                let first_kind: u64 = 0
+                let first_val: u64 = 0
+                let ok = false
+                if !is_own(a.word) {
+                    first_val = a.word
+                    ok = true
+                } else if a.word & 15 == TAG_BOXED {
+                    let k = h.word(a, 0)
+                    if k == header(KIND_PID, 1) || k == header(KIND_REFERENCE, 1) {
+                        first_kind = k
+                        first_val = h.word(a, 1)
+                        ok = true
+                    }
+                }
+                if ok {
+                    let chunk_w = h.word(Term { word: b }, 1)
+                    if is_own(chunk_w) {
+                        let chunk = chunk_w >> 4
+                        let start = h.own.words[chunk + 1]
+                        let off = h.word(Term { word: b }, 2) >> 4
+                        let bits = h.word(Term { word: b }, 3)
+                        let used = (off % 8 + (bits >> 4) + 7) / 8
+                        if start & OUTSIDE != 0 && (used > SHORT_BYTES || h.blobs.all[start & ~OUTSIDE].writing != 0) {
+                            if h.blobs.all[start & ~OUTSIDE].writing != 0 { h.blobs.seal(start & ~OUTSIDE) }
+                            let blob_id = (start & 0xffff_ffff).to_u32()
+                            h.blobs.hold(blob_id)
+                            return .PairBin { first_kind, first: first_val, start, offset: off << 4, bits }
+                        }
+                    }
+                }
             }
         } else if first == header(KIND_TUPLE, 3) {
             let a = h.word(t, 1)
             let b = h.word(t, 2)
             let c = h.word(t, 3)
-            if !is_own(a) && !is_own(b) && !is_own(c) { return .Small { root: TAG_BOXED, n: 4, words: [first, a, b, c, 0, 0] } }
+            if !is_own(a) && !is_own(c) {
+                if !is_own(b) { return .Small { root: TAG_BOXED, n: 4, words: [first, a, b, c, 0, 0] } }
+                if b & 15 == TAG_BOXED && h.word(Term { word: b }, 0) == header(KIND_TUPLE, 2) {
+                    let p_w = h.word(Term { word: b }, 1)
+                    let r_w = h.word(Term { word: b }, 2)
+                    if p_w & 15 == TAG_BOXED && r_w & 15 == TAG_BOXED
+                        && h.word(Term { word: p_w }, 0) == header(KIND_PID, 1)
+                        && h.word(Term { word: r_w }, 0) == header(KIND_REFERENCE, 1) {
+                        return .Call { tag: a, pid: h.word(Term { word: p_w }, 1), reference: h.word(Term { word: r_w }, 1), arg: c }
+                    }
+                }
+            }
         }
     }
     let root = prepare_copy(mut core, mut h, t).word
@@ -514,6 +596,8 @@ priv fn hear_mail(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             // Most messages are small ones, which need little more than to be noted.
             match move m {
                 .Small { root, n, words } => add_small(mut p, root, n, words)
+                .Call { tag, pid, reference, arg } => add_call(mut p, tag, pid, reference, arg)
+                .PairBin { first_kind, first, start, offset, bits } => add_pair_bin(mut p, first_kind, first, start, offset, bits)
                 m => arrive(world, mut core, mut p, mut cx, move m)
             }
         }
@@ -524,21 +608,85 @@ priv fn hear_mail(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
 priv fn add_small(mut p: Process, root: u64, n: u64, words: [u64; 6]) {
     if n == 0 { p.inbox.push(Term { word: root }); return }
     if n == 5 && root == TAG_BOXED && words[0] == header(KIND_TUPLE, 2) && words[1] == 3 << 4 | TAG_BOXED && !is_own(words[2]) && (words[3] == header(KIND_PID, 1) || words[3] == header(KIND_REFERENCE, 1)) {
-        let t = p.heap.begin(KIND_TUPLE, 2)
-        p.heap.own.words.push(t.word + (3 << 4))
-        p.heap.own.words.push(words[2])
-        p.heap.own.words.push(words[3])
-        p.heap.own.words.push(words[4])
-        p.inbox.push(t)
+        let base = p.heap.own.words.len()
+        make_space(mut p.heap.own.words, 5)
+        let all: [u64; 5] = [words[0], (base + 3) << 4 | TAG_BOXED, words[2], words[3], words[4]]
+        p.heap.own.words.items.copy_from_slice(base, all[..], 0, 5)
+        p.inbox.push(Term { word: base << 4 | TAG_BOXED })
+        return
+    }
+    if n == 4 && root == TAG_BOXED && words[0] == header(KIND_TUPLE, 3) && !is_own(words[1]) && !is_own(words[2]) && !is_own(words[3]) {
+        let base = p.heap.own.words.len()
+        make_space(mut p.heap.own.words, 4)
+        p.heap.own.words.items.copy_from_slice(base, words[0..4], 0, 4)
+        p.inbox.push(Term { word: base << 4 | TAG_BOXED })
+        return
+    }
+    if n == 3 && root == TAG_BOXED && words[0] == header(KIND_TUPLE, 2) && !is_own(words[1]) && !is_own(words[2]) {
+        let base = p.heap.own.words.len()
+        make_space(mut p.heap.own.words, 3)
+        p.heap.own.words.items.copy_from_slice(base, words[0..3], 0, 3)
+        p.inbox.push(Term { word: base << 4 | TAG_BOXED })
         return
     }
     let t = p.heap.own.adopt_few(words, n, root)
     p.inbox.push(t)
 }
 
+@inline
+priv fn add_call(mut p: Process, tag: u64, pid: u64, reference: u64, arg: u64) {
+    let base = p.heap.own.words.len()
+    make_space(mut p.heap.own.words, 11)
+    let pair = (base + 4) << 4 | TAG_BOXED
+    let pid_t = (base + 7) << 4 | TAG_BOXED
+    let ref_t = (base + 9) << 4 | TAG_BOXED
+    let all: [u64; 11] = [
+        header(KIND_TUPLE, 3), tag, pair, arg,
+        header(KIND_TUPLE, 2), pid_t, ref_t,
+        header(KIND_PID, 1), pid,
+        header(KIND_REFERENCE, 1), reference,
+    ]
+    p.heap.own.words.items.copy_from_slice(base, all[..], 0, 11)
+    p.inbox.push(Term { word: base << 4 | TAG_BOXED })
+}
+
+@inline
+priv fn add_pair_bin(mut p: Process, first_kind: u64, first: u64, start: u64, offset: u64, bits: u64) {
+    let base = p.heap.own.words.len()
+    let blob_id = (start & 0xffff_ffff).to_u32()
+    p.heap.own.held.push(blob_id)
+    p.heap.fresh += p.heap.blobs.all[blob_id.to_u64()].bytes.len()
+    if first_kind == 0 {
+        make_space(mut p.heap.own.words, 11)
+        let bits_t = (base + 3) << 4 | TAG_BOXED
+        let chunk_t = (base + 7) << 4 | TAG_BOXED
+        let all: [u64; 11] = [
+            header(KIND_TUPLE, 2), first, bits_t,
+            header(KIND_BITS, 3), chunk_t, offset, bits,
+            header(KIND_CHUNK, 3), start, 0, 0,
+        ]
+        p.heap.own.words.items.copy_from_slice(base, all[..], 0, 11)
+    } else {
+        make_space(mut p.heap.own.words, 13)
+        let first_t = (base + 3) << 4 | TAG_BOXED
+        let bits_t = (base + 5) << 4 | TAG_BOXED
+        let chunk_t = (base + 9) << 4 | TAG_BOXED
+        let all: [u64; 13] = [
+            header(KIND_TUPLE, 2), first_t, bits_t,
+            first_kind, first,
+            header(KIND_BITS, 3), chunk_t, offset, bits,
+            header(KIND_CHUNK, 3), start, 0, 0,
+        ]
+        p.heap.own.words.items.copy_from_slice(base, all[..], 0, 13)
+    }
+    p.inbox.push(Term { word: base << 4 | TAG_BOXED })
+}
+
 priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move m: Message) {
     match move m {
         .Small { root, n, words } => add_small(mut p, root, n, words)
+        .Call { tag, pid, reference, arg } => add_call(mut p, tag, pid, reference, arg)
+        .PairBin { first_kind, first, start, offset, bits } => add_pair_bin(mut p, first_kind, first, start, offset, bits)
         .Term(f) => {
             pay_for(mut cx, f)
             let t = p.heap.import(move f)
@@ -628,9 +776,14 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             let how: Option<bool> = if link { if p.links.broken(from) is .Some(l) { .Some(l.urgent) } else { .None } } else if alias == 0 { .Some(false) } else if alias_at(p.aliases, alias) is .Some(i) { .Some(urgent && p.aliases[i].urgent) } else { .None }
             if how is .Some(first) { exit_heard(core.atoms.ids, mut p, from, link, first, move reason) } else { p.heap.blobs.drop(move reason) }
         }
-        .Monitor { from, reference } => if watcher_at(p.watched, reference) is .Err(i) {
-            p.arrivals += 1
-            let _ = try p.watched.insert(i, Watcher { reference, from, arrival: p.arrivals })
+        .Monitor { from, reference } => {
+            if p.watched.is_empty() {
+                p.arrivals += 1
+                p.watched.push(Watcher { reference, from, arrival: p.arrivals })
+            } else if watcher_at(p.watched, reference) is .Err(i) {
+                p.arrivals += 1
+                let _ = try p.watched.insert(i, Watcher { reference, from, arrival: p.arrivals })
+            }
         }
         .Demonitor { reference } => end_watcher(mut p, reference)
         .SetLeader { local, remote } => p.take_leader(local, remote)
@@ -907,7 +1060,8 @@ priv fn perish_notifying(world: World, mut core: Core, mut p: Process, mut cx: a
     // Before the first turn the diagnostic still says <unknown>. Cleanup
     // needs the address under which others may have sent it signals.
     if p.me == 0 { p.me = process_address(p, cx) }
-    let reason = p.heap.export(p.doom ?? atom(NORMAL))
+    let doom = p.doom ?? atom(NORMAL)
+    let reason = if !is_own(doom.word) && !p.heap.literals.goes(doom.word) { Fragment.of(doom) } else { p.heap.export(doom) }
     if p.blocks { release_blocks(mut core, mut cx, p.me) }
     let leaves = may_leave(core, p.me)
     if leaves {

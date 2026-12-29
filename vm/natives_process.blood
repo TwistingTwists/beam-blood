@@ -231,8 +231,12 @@ priv fn act_spawn_link(world: World, mut core: Core, mut p: Process, mut cx: act
 priv fn act_spawn_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { settings: [Setting { name: core.atoms.ids.id(SYSTEM), value: 1 }].to_vec(), ..new_birth() }) }
 priv fn act_spawn_opt(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let how = new_birth()
-    let .Some(all) = p.heap.items(a.d) else { return core.because(core.atoms.ids.id(BADOPT)) }
-    for o in all { if birth_option(world, core, p.heap, mut how, o).is_none() { return core.because(core.atoms.ids.id(BADOPT)) } }
+    let rest = a.d
+    while rest.is_cons() {
+        if birth_option(world, core, p.heap, mut how, p.heap.head(rest)).is_none() { return core.because(core.atoms.ids.id(BADOPT)) }
+        rest = p.heap.tail(rest)
+    }
+    if !rest.is_nil() { return core.because(core.atoms.ids.id(BADOPT)) }
     give_birth(world, mut core, mut p, mut cx, a, move how)
 }
 
@@ -265,7 +269,13 @@ priv fn birth_option(world: World, core: Core, h: Heap, mut how: Birth, o: Term)
 /// Reads a list of options that can only have `priority`.
 priv fn is_urgent(ids: AtomLayout, h: Heap, list: Term) -> Option<bool> {
     let urgent = false
-    for o in h.items(list)? { if o.is(ids.id(PRIORITY)) { urgent = true } else { return .None } }
+    let rest = list
+    while rest.is_cons() {
+        let o = h.head(rest)
+        if o.is(ids.id(PRIORITY)) { urgent = true } else { return .None }
+        rest = h.tail(rest)
+    }
+    if !rest.is_nil() { return .None }
     .Some(urgent)
 }
 
@@ -346,7 +356,10 @@ fn Core.because(mut core: Core, cause: u32) -> Option<Term> {
 
 priv fn watching_options(ids: AtomLayout, h: Heap, list: Term) -> Option<Watching> {
     let w = PLAIN
-    for o in h.items(list)? {
+    let rest = list
+    while rest.is_cons() {
+        let o = h.head(rest)
+        rest = h.tail(rest)
         if o.is(ids.id(PRIORITY)) {
             w.urgent = true
             continue
@@ -357,6 +370,7 @@ priv fn watching_options(ids: AtomLayout, h: Heap, list: Term) -> Option<Watchin
             w.alias = if value.is(ids.id(EXPLICIT_UNALIAS)) { .Explicit } else if value.is(ids.id(DEMONITOR)) { .Demonitor } else if value.is(ids.id(REPLY_DEMONITOR)) { .ReplyDemonitor } else { return .None }
         } else { return .None }
     }
+    if !rest.is_nil() { return .None }
     .Some(w)
 }
 
@@ -787,6 +801,21 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
 // ---- monitors
 
 priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    // Fast path for the common `erlang:monitor(process, LocalPid)`.
+    if is_absent(a.c) && a.a.is(core.atoms.ids.id(PROCESS)) && p.heap.is_kind(a.b, KIND_PID) && p.heap.size(a.b) == 1 {
+        let target = p.heap.word(a.b, 1)
+        core.unique += 1
+        let reference = core.unique
+        if target != p.me {
+            if p.watching.is_empty() || p.watching[p.watching.len() - 1].reference < reference {
+                p.watching.push(Watch { reference, target, name: NO_NAME, is_alias: false, tag: 0, urgent: false })
+            } else if watch_at(p.watching, reference) is .Err(i) {
+                let _ = try p.watching.insert(i, Watch { reference, target, name: NO_NAME, is_alias: false, tag: 0, urgent: false })
+            }
+            signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, .Monitor { from: p.me, reference })
+        }
+        return .Some(p.heap.raw(KIND_REFERENCE, reference))
+    }
     let w = if is_absent(a.c) { PLAIN } else if watching_options(core.atoms.ids, p.heap, a.c) is .Some(w) { w } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let kind = a.a.as_atom() ?? UNDEFINED
     let target: u64 = 0
@@ -844,10 +873,15 @@ priv fn act_demonitor(world: World, mut core: Core, mut p: Process, mut cx: acto
     let flush = false
     let info = false
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
-    for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None } }
+    let rest = or_nil(a.b)
+    while rest.is_cons() {
+        let o = p.heap.head(rest)
+        if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None }
+        rest = p.heap.tail(rest)
+    }
+    if !rest.is_nil() { return .None }
     let reference = p.heap.as_reference(a.a)?
-    let clock = flush && (if watch_at(p.watching,reference) is .Ok(i) { p.watching[i].name == CLOCK_WATCH } else { false })
-    let was = demonitor(mut core, mut p, mut cx, reference)
+    let (was, clock) = demonitor_checked(mut core, mut p, mut cx, reference)
     if flush && (!was || clock) {
         hear(world, mut core, mut p, mut cx)
         flush_down(mut p, a.a)
@@ -870,7 +904,13 @@ priv fn flush_down(mut p: Process, reference: Term) {
 priv fn native_alias(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let mode: AliasMode = .Explicit
     let urgent = false
-    for o in p.heap.items(or_nil(a.a))? { if o.is(core.atoms.ids.id(REPLY)) { mode = .Reply } else if o.is(core.atoms.ids.id(EXPLICIT_UNALIAS)) { mode = .Explicit } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else { return .None } }
+    let rest = or_nil(a.a)
+    while rest.is_cons() {
+        let o = p.heap.head(rest)
+        if o.is(core.atoms.ids.id(REPLY)) { mode = .Reply } else if o.is(core.atoms.ids.id(EXPLICIT_UNALIAS)) { mode = .Explicit } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else { return .None }
+        rest = p.heap.tail(rest)
+    }
+    if !rest.is_nil() { return .None }
     core.unique += 1
     add_alias(mut p, Alias { reference: core.unique, mode, urgent })
     .Some(p.heap.reference(core.unique, p.me))

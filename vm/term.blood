@@ -907,6 +907,7 @@ priv fn relocate(mut words: Vec<u64>, base: u64, bytes: u64, root: u64, mark: u6
 
 /// Puts a fragment's term on the heap.
 fn Heap.import(mut h: Heap, move f: Fragment) -> Term {
+    if f.data.is_empty() { return f.root }
     let t = h.unpacked(f)
     for i in f.held() {
         h.own.held.push(i.to_u32())

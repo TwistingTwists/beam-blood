@@ -175,8 +175,12 @@ priv fn seat_dispose<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.C
 
 @inline
 priv fn look(a: Atomic<u32>) -> u32 { a.load(.SeqCst) }
+@inline
+priv fn look_relaxed(a: Atomic<u32>) -> u32 { a.load(.Relaxed) }
 priv fn look64(a: Atomic<u64>) -> u64 { a.load(.SeqCst) }
 priv fn say(a: Atomic<u32>, x: u32) { a.store(x, .SeqCst) }
+@inline
+priv fn say_relaxed(a: Atomic<u32>, x: u32) { a.store(x, .Relaxed) }
 priv fn exchange(a: Atomic<u32>, n: u32) -> u32 { a.swap(n, .SeqCst) }
 priv fn add(a: Atomic<u32>, n: u32) -> u32 { a.fetch_add(n, .SeqCst) }
 priv fn sub(a: Atomic<u32>, n: u32) -> u32 { a.fetch_sub(n, .SeqCst) }
@@ -221,8 +225,18 @@ priv fn try_queue(q: RunQueue) -> bool { q.lock.try_take() }
 priv fn give_queue(q: RunQueue) { q.lock.give() }
 @inline
 priv fn note_queue(q: RunQueue) {
-    q.open.store(q.max.n + q.high.n + q.normal.n + q.service.n, .SeqCst)
-    q.own.store(q.bound_max.n + q.bound_high.n + q.bound.n, .SeqCst)
+    let open = q.max.n + q.high.n + q.normal.n + q.service.n
+    if q.open.load(.Relaxed) != open { q.open.store(open, .SeqCst) }
+    let own = q.bound_max.n + q.bound_high.n + q.bound.n
+    if q.own.load(.Relaxed) != own { q.own.store(own, .SeqCst) }
+}
+@inline
+priv fn note_queue_pop(q: RunQueue) -> u64 {
+    let open = q.max.n + q.high.n + q.normal.n + q.service.n
+    if q.open.load(.Relaxed) != open { q.open.store(open, .Release) }
+    let own = q.bound_max.n + q.bound_high.n + q.bound.n
+    if q.own.load(.Relaxed) != own { q.own.store(own, .Release) }
+    open
 }
 @inline
 priv fn open_in(q: RunQueue) -> u64 { q.open.load(.SeqCst) }
@@ -440,7 +454,7 @@ priv fn next_apart<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32
         if own_in(cx.seat.queues[k]) == 0 { continue }
         take_queue(cx.seat.queues[k])
         let slot = if cx.seat.queues[k].bound.n > 0 { ring_pop(mut cx.seat.queues[k].bound).to_u32() } else { NIL }
-        note_queue(cx.seat.queues[k])
+        let _ = note_queue_pop(cx.seat.queues[k])
         give_queue(cx.seat.queues[k])
         if slot != NIL { return slot }
     }
@@ -537,8 +551,8 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     take_queue(cx.seat.queues[k])
     let slot = if !rests && cx.passed.word != 0 { take_passed(mut cx, k) } else { NIL }
     if slot == NIL { slot = if rests { pop_own(mut cx.seat.queues[k], false) } else { pop_from(mut cx.seat.queues[k], true) } }
-    note_queue(cx.seat.queues[k])
-    cx.seat.behind = open_in(cx.seat.queues[k]) != 0
+    let left_open = note_queue_pop(cx.seat.queues[k])
+    cx.seat.behind = left_open != 0
     give_queue(cx.seat.queues[k])
     slot
 }
@@ -1159,7 +1173,7 @@ pub fn Context.leave_word<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>,
     take_place(cx.seat.places[i])
     cx.seat.places[i].word_left = move word
     cx.seat.places[i].has_word = true
-    let quiet = cx.seat.places[i].mail.is_empty()
+    let quiet = cx.seat.taken.is_empty() && cx.seat.places[i].mail.is_empty()
     give_place(cx.seat.places[i])
     quiet
 }
@@ -1234,17 +1248,19 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     let here = rt.cx.seat.number
     let n = look(rt.cx.seat.commons[0].ordinary)
     if here < n {
-        // Take a single ordinary message under the lock we already hold.
+        // Take pending messages under the lock we already hold.
         // A later sender appends to mail as usual. A turn that consumes
         // nothing puts what it took back in front, under the same lock.
-        if n == 1 && rt.places[i].mail.len() == 1 && request_rank(rt.places[i]) == 0 {
+        if word & HOST_KILL == 0 && !rt.places[i].mail.is_empty() {
             std.mem.swap(mut rt.cx.seat.taken, mut rt.places[i].mail)
+            if request_rank(rt.places[i]) != 0 { request_turn(rt.places[i], 0) }
             note_waiting(rt.places[i])
         }
         remember(rt.places[i], here)
     }
     let me = word & ~0xffff_ffff | i
     give_place(rt.places[i])
+    if rt.cx.seat.taken.len() > 1 { rt.cx.seat.taken.reverse() }
     rt.cx.seat.me = me
     rt.cx.current = slot
     if word & HOST_KILL != 0 {
@@ -1259,7 +1275,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     rt.cx.ended = false
     // Only another ordinary scheduler can steal what is left.
     let covered = (here != 0 || n != 1) && cover_turn(mut rt.cx)
-    say(rt.cx.seat.queues[rt.cx.seat.number.to_u64()].executing, 1)
+    say_relaxed(rt.cx.seat.queues[here.to_u64()].executing, 1)
     let outcome = execute(mut rt.engine, mut rt.places[i].body[0], mut rt.cx)
     if covered { say(rt.cx.seat.queues[here.to_u64()].left_waiting, 0) }
     if rt.cx.passed.word != 0 {
@@ -1283,7 +1299,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
         .Exited(reason) => bury(mut rt, slot, .Exited(move reason))
         .Fault { code } => bury(mut rt, slot, .Fault { code })
     }
-    say(rt.cx.seat.queues[rt.cx.seat.number.to_u64()].executing, 0)
+    say_relaxed(rt.cx.seat.queues[here.to_u64()].executing, 0)
     rt.cx.current = HOST
     rt.cx.seat.me = HOST_WORD
     true
@@ -1451,6 +1467,8 @@ pub fn Runtime.found_crew<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, 
 // The same as of [[Context]], for the host.
 pub fn Runtime.join<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.join(pause) }
 pub fn Runtime.make_way<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.make_way(pause) }
+@inline
+pub fn Runtime.stop_requested<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool { look_relaxed(rt.cx.seat.commons[0].stop) != 0 }
 pub fn Runtime.part<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) { rt.cx.part() }
 /// Queue depth for optional help. Mandatory wake-ups do not use it.
 pub fn Runtime.set_wake_limit<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, n: u32) {

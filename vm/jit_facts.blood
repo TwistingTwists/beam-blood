@@ -405,9 +405,10 @@ priv const PLENTY: u32 = 40
 priv const DOOMED: u32 = 0xffff_ffff
 
 /// Whether [[serve]] may be able to do what compiled code does not, so that a turn stays there.
-priv fn is_served(op: Op) -> bool {
+priv fn is_served(world: World, op: Op) -> bool {
     match op {
-        .Record { .. } | .RecordRead { .. } | .Apply { .. } | .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .CallExternal { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
+        .CallExternal { export } => !(world.exports[export.to_u64()].target is .Act(_))
+        .Record { .. } | .RecordRead { .. } | .Apply { .. } | .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
         _ => false
     }
 }
@@ -443,14 +444,15 @@ priv fn find_doors(world: World, d: Draft, functions: u64, functions_end: u64) -
         while i > 0 {
             i -= 1
             let me = within[i].to_u64()
-            let steps = if d.all[i].stops { if !d.all[i].next { DOOMED } else if is_served(d.ops[i]) { before(far[i + 1]) - std.num.min(before(far[i + 1]), DETOUR) } else { 0 } } else { match d.ops[i] {
+            let steps = if d.all[i].stops { if !d.all[i].next { DOOMED } else if is_served(world, d.ops[i]) { before(far[i + 1]) - std.num.min(before(far[i + 1]), DETOUR) } else { 0 } } else { match d.ops[i] {
                 .Call { to, .. } => {
                     if within[d.at(to)] == within[i] { returns[me] = std.num.max(returns[me], before(far[i + 1])) }
                     before(far[d.at(to)]) + 1
                 }
                 .CallLast { to, .. } | .CallOnly { to, .. } => before(far[d.at(to)]) + 1
                 .Return => back[me] + 1
-                .CallFunLast { .. } | .CallExternalOnly { .. } | .CallExternalLast { .. } | .ApplyLast { .. } => DETOUR
+                .CallExternalOnly { export } | .CallExternalLast { export, .. } => if world.exports[export.to_u64()].target is .Act(_) { 0 } else { DETOUR }
+                .CallFunLast { .. } | .ApplyLast { .. } => DETOUR
                 .Jump { to } => far[d.at(to)]
                 .Select { .. } | .SelectArity { .. } => {
                     let most: u32 = 0

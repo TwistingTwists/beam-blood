@@ -165,21 +165,39 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
     vm.nif.Library.thread_type(1 + rt.kind())
     let capacity = if rt.engine.core.machine.cpu_quota > 0 { 0u32 } else { vm.nif.Library.processors().to_u32() }
     let recent = false
+    let clock_ticks: u64 = 0
     loop {
         // Here nothing is held, and everything may change.
         rt.make_way() { looks => vm.nif.Library.pause(looks) }
         rt.outside() { mut engine, mut cx => vm.fetch_renewed(mut engine, cx) }
-        rt.engine.look_at_clocks()
+        rt.engine.look_at_clocks_slice(clock_ticks % 16 == 0)
+        clock_ticks += 1
         let full = tell_ports(mut rt)
         deliver(mut rt)
-        let ran = rt.step_by() { mut engine, mut p, mut cx =>
-            // Those who are to help do not wait until this turn is over.
-            while cx.next_to_wake() is .Some(k) { vm.nif.Library.rouse(k) }
-            engine.execute_with_libraries(mut p, mut cx)
+        let ran = false
+        let calls = false
+        let check_ports = full || rt.engine.has_ports()
+        let budget: u64 = SLICE
+        while budget > 0 {
+            if rt.stop_requested() { break }
+            let before = rt.counters().reductions
+            let did = rt.step_by() { mut engine, mut p, mut cx =>
+                // Those who are to help do not wait until this turn is over.
+                while cx.next_to_wake() is .Some(k) { vm.nif.Library.rouse(k) }
+                engine.execute_with_libraries(mut p, mut cx)
+            }
+            if !did { break }
+            ran = true
+            rouse(mut rt)
+            if rt.engine.has_calls() { calls = true; break }
+            if check_ports || rt.engine.timer_due() { break }
+            let spent = rt.counters().reductions - before
+            let cost = std.num.max(spent, 16)
+            if cost >= budget { break }
+            budget -= cost
         }
         if rt.engine.resources_pending() { rt.engine.finish_patterns() }
-        let calls = rt.engine.has_calls()
-        if calls { rt.call_host() }
+        if calls || rt.engine.has_calls() { rt.call_host() }
         if rt.has_called() { vm.nif.Library.wake() }
         rouse(mut rt)
         // Even if every address was stale, a full batch may have left

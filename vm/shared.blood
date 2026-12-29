@@ -637,6 +637,9 @@ pub fn Vm.exchange_at(mut vm: Vm, original: u64) {
 
 /// The clocks, by the scheduler that is about to give a turn.
 pub fn Vm.look_at_clocks(mut vm: Vm) needs { Gate } { look_at_clocks(mut vm.core, if vm.core.turns % 64 == 0 { .AtClock } else { .Steady }) }
+pub fn Vm.look_at_clocks_slice(mut vm: Vm, wall: bool) needs { Gate } { look_at_clocks(mut vm.core, if wall { .AtClock } else { .Steady }) }
+pub fn Vm.has_ports(vm: Vm) -> bool { port_count(vm.core) != 0 }
+pub fn Vm.timer_due(vm: Vm) -> bool { vm.core.check_timers <= vm.core.clock.monotonic }
 /// When time began for all schedulers may be corrected: only the host does that.
 pub fn Vm.set_offset(vm: Vm) {
     let offset = vm.core.clock.offset
@@ -668,6 +671,8 @@ pub fn Vm.all_timers(vm: Vm) -> u64 {
     for k in 0..vm.core.timers.len() {
         vm.core.timers[k].lock.take()
         n += vm.core.timers[k].order.len()
+        if vm.core.timers[k].recent.reference != 0 { n += 1 }
+        if vm.core.timers[k].recent_msg_ref != 0 { n += 1 }
         vm.core.timers[k].lock.give()
     }
     n

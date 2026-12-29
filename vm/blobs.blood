@@ -507,10 +507,14 @@ priv fn Blobs.end_resource(mut b: Blobs, at: u64, mut pending: Vec<u32>) {
 }
 
 /// A term outside the heaps is no longer needed.
-fn Blobs.drop(mut b: Blobs, move f: Fragment) { for i in f.held() { b.release(i.to_u32()) } }
+fn Blobs.drop(mut b: Blobs, move f: Fragment) {
+    if f.data.is_empty() { return }
+    for i in f.held() { b.release(i.to_u32()) }
+}
 
 /// The same term once more.
 fn Blobs.another(mut b: Blobs, f: Fragment) -> Fragment {
+    if f.data.is_empty() { return Fragment.of(f.root) }
     for i in f.held() { b.hold(i.to_u32()) }
     f.clone()
 }
@@ -539,6 +543,7 @@ fn Blobs.drop_question(mut b: Blobs, move what: Question) {
 fn Blobs.drop_message(mut b: Blobs, move m: Message) {
     match move m {
         .Term(f) | .Result(f) => b.drop(move f)
+        .PairBin { start, .. } => b.release((start & 0xffff_ffff).to_u32())
         .Remote { body, .. } | .ToAlias { body, .. } | .Signed { body, .. } | .PortAnswer(body) | .Sequenced { body, .. } => b.drop(move body)
         .Exit { reason, .. } | .Down { reason, .. } => b.drop(move reason)
         .SpawnResult { answer, .. } | .Answer { answer, .. } => b.drop(move answer)

@@ -1683,7 +1683,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                                 // A receive that checks a bound field. Write the
                                 // extracted field even on a failed comparison.
                                 let at = pc.to_u64()
-                                if !tiered && world.ahead != 0 && at + 2 < world.code.len()
+                                if (!tiered || !world.jit.eager) && world.ahead != 0 && at + 2 < world.code.len()
                                     && world.code[at] is .Element { tuple, i, to: field } && tuple == to && i < size && field & 3 == IN_X
                                     && world.code[at + 1] is .IsSame { a: value, b, miss: different } && value == field && b & 3 == IN_Y
                                     && world.code[at + 2] is .Take {
@@ -2114,12 +2114,12 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
             }
         } else {
             pc = fast(world, mut core, mut p, mut cx, pc)
-            // Next left the sequential loop because it reached the end.
-            // A self-send or a pending system signal still needs hear().
-            if world.ahead != 0 && !p.dist_caller && p.look == p.inbox.len() && world.code[pc.to_u64()] is .Next { empty, .. } && world.code[empty.to_u64()] is .Wait { to } && cx.known_empty() && p.doom.is_none() && !p.is_held() && trace_flags(mut core) == 0 {
-                suspend(world, core, mut p, to, 0)
-                return .Waiting
-            }
+        }
+        // Next left the fast loop because it reached the end.
+        // A self-send or a pending system signal still needs hear().
+        if world.ahead != 0 && !p.dist_caller && p.look == p.inbox.len() && world.code[pc.to_u64()] is .Next { empty, .. } && world.code[empty.to_u64()] is .Wait { to } && cx.known_empty() && p.doom.is_none() && !p.is_held() && trace_flags(mut core) == 0 {
+            suspend(world, core, mut p, to, 0)
+            return .Waiting
         }
         // This does the instruction there, and goes on with the next one only if that is mostly another of its own.
         let from = pc
@@ -2128,6 +2128,21 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
         let told = false
         loop {
             if tiered && p.call_limit == 0 && pc != from && world.jit.doors[pc.to_u64()] { break }
+            if tiered && !asks && world.has_gate && !core.clock.fresh && p.asking == 0 && cx.budget_left() > 0 {
+                let steady = match world.code[pc.to_u64()] {
+                    .CallExternal { export } | .CallExternalOnly { export } | .CallExternalLast { export, .. } => needs_steady(world, world.exports[export.to_u64()])
+                    _ => false
+                }
+                if steady {
+                    asks = true
+                    core.clock.fresh = true
+                }
+            }
+            if asks {
+                look(mut core)
+                asks = false
+                told = true
+            }
             match world.code[pc.to_u64()] {
                 // ---- calls
                 .Call { to, arity } => {
@@ -2160,14 +2175,15 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     pc = to
                 }
                 .CallExternal { export } => {
-                    let arity = world.exports[export.to_u64()].arity.to_u64()
+                    let e = world.exports[export.to_u64()]
+                    let arity = e.arity.to_u64()
                     if !cx.spend(1) {
                         suspend(world, core, mut p, pc, arity)
                         return .Yielded
                     }
                     make_room(world, mut core, mut p, mut cx, arity)
                     if p.doom.is_some() { return .Completed }
-                    match enter(world, mut core, mut p, mut cx, export, pc) {
+                    match enter_export(world, mut core, mut p, mut cx, e, pc) {
                         .To(to) => {
                             if to != RAISE { p.cp = pc + 1 }
                             pc = to
@@ -2187,16 +2203,17 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                 }
                 .CallExternalOnly { export } => {
-                    let arity = world.exports[export.to_u64()].arity.to_u64()
+                    let e = world.exports[export.to_u64()]
+                    let arity = e.arity.to_u64()
                     if !cx.spend(1) {
                         suspend(world, core, mut p, pc, arity)
                         return .Yielded
                     }
                     make_room(world, mut core, mut p, mut cx, arity)
                     if p.doom.is_some() { return .Completed }
-                    match enter(world, mut core, mut p, mut cx, export, pc) {
+                    match enter_export(world, mut core, mut p, mut cx, e, pc) {
                         .To(to) => {
-                            if to == RAISE { forget_caller(mut core, p.heap, reached_by(world.exports[export.to_u64()])) }
+                            if to == RAISE { forget_caller(mut core, p.heap, reached_by(e)) }
                             pc = to
                         }
                         .Done => pc = return_from(mut p)
@@ -2234,17 +2251,18 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                 }
                 .CallExternalLast { export, words } => {
-                    let arity = world.exports[export.to_u64()].arity.to_u64()
+                    let e = world.exports[export.to_u64()]
+                    let arity = e.arity.to_u64()
                     if !cx.spend(1) {
                         suspend(world, core, mut p, pc, arity)
                         return .Yielded
                     }
                     make_room(world, mut core, mut p, mut cx, arity)
                     if p.doom.is_some() { return .Completed }
-                    match enter(world, mut core, mut p, mut cx, export, pc) {
+                    match enter_export(world, mut core, mut p, mut cx, e, pc) {
                         .To(to) => {
                             // The frame stays if the call failed: the handler may be in it.
-                            if to != RAISE { leave_frame(mut p, words) } else { forget_caller(mut core, p.heap, reached_by(world.exports[export.to_u64()])) }
+                            if to != RAISE { leave_frame(mut p, words) } else { forget_caller(mut core, p.heap, reached_by(e)) }
                             pc = to
                         }
                         .Done => {
@@ -2597,10 +2615,17 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 }
             }
             if !asks { break }
-            look(mut core)
-            asks = false
-            told = true
         }
+    }
+}
+
+/// Whether `e` asks for a monotonic clock refresh before running.
+@inline
+priv fn needs_steady(world: World, e: Export) -> bool {
+    match e.target {
+        .Native(n) => world.bindings[0][0].natives[n.to_u64()].looks == .Steady
+        .Act(n) => world.bindings[0][0].acts[n.to_u64()].looks == .Steady
+        _ => false
     }
 }
 

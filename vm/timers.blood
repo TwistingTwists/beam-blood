@@ -12,8 +12,11 @@ pub struct Timers {
     messages: Map<u64, Timer>,
     /// One reference per unfinished timed receive. A driver or input turn never uses one.
     receives: Map<u64, u64>,
-    /// The last alarm on a lone scheduler. Often it is withdrawn before the next clock tick.
+    /// The last timed receive. Often withdrawn before it expires or another arrives.
     recent: Due,
+    /// The last pending send_after/start_timer message. Often cancelled before it fires.
+    recent_msg_ref: u64 = 0,
+    recent_msg: Option<Timer> = .None,
     /// Look for entries of `order` that lead to nothing when it has this many.
     limit: u64,
 }
@@ -61,17 +64,30 @@ priv fn end_receive(mut core: Core, mut p: Process) {
 priv fn withdraw_receive(mut core: Core, reference: u64) {
     let k = timers_of(core, reference)
     core.timers[k].lock.take()
-    let _ = core.timers[k].receives.remove(reference)
+    if core.timers[k].recent.reference == reference { core.timers[k].recent.reference = 0 }
+    else { let _ = core.timers[k].receives.remove(reference) }
     core.timers[k].lock.give()
 }
 
-/// Put the single scheduler's pending alarm in time order before consulting the clock.
+/// Put the pending receive alarm in time order before expiring or making room.
 priv fn file_recent(mut t: Timers) {
     let d = t.recent
     if d.reference == 0 { return }
     t.recent.reference = 0
     let _ = t.receives.insert(d.reference, d.process)
     t.order.push(Due { process: 0, ..d })
+}
+
+/// Put the pending message timer in time order before expiring or making room.
+priv fn file_recent_msg(mut t: Timers) {
+    let reference = t.recent_msg_ref
+    if reference == 0 { return }
+    t.recent_msg_ref = 0
+    if move std.mem.replace(mut t.recent_msg, .None) is .Some(timer) {
+        let at = timer.at
+        let _ = t.messages.insert(reference, move timer)
+        t.order.push(Due { at, process: 0, reference })
+    }
 }
 
 @inline(always)
@@ -92,6 +108,11 @@ priv fn queue_receive(mut core: Core, mut p: Process, cx: actor.Context<Process,
     let k = core.number.to_u64()
     core.timers[k].lock.take()
     core.check_timers = std.num.min(core.check_timers, at)
+    if core.timers[k].recent.reference == 0 && core.timers[k].order.len() < core.timers[k].limit {
+        core.timers[k].recent = Due { at, process: p.me, reference }
+        core.timers[k].lock.give()
+        return
+    }
     let _ = core.timers[k].receives.insert(reference, p.me)
     add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: 0, reference })
     core.timers[k].lock.give()
@@ -141,13 +162,19 @@ priv fn add_due(mut t: Timers, mut blobs: Blobs, cx: actor.Context<Process, Mess
 
 /// How many entries wait for their time, and how many of those are messages.
 pub fn Vm.timers(vm: Vm) -> (u64, u64) {
-    if !vm.core.crew { return (vm.core.timers[0].order.len() + (if vm.core.timers[0].recent.reference == 0 { 0 } else { 1 }), vm.core.timers[0].messages.len()) }
+    if !vm.core.crew {
+        let extra_r: u64 = if vm.core.timers[0].recent.reference == 0 { 0 } else { 1 }
+        let extra_m: u64 = if vm.core.timers[0].recent_msg_ref == 0 { 0 } else { 1 }
+        return (vm.core.timers[0].order.len() + extra_r + extra_m, vm.core.timers[0].messages.len() + extra_m)
+    }
     let due: u64 = 0
     let messages: u64 = 0
     for k in 0..vm.core.timers.len() {
         vm.core.timers[k].lock.take()
-        due += vm.core.timers[k].order.len()
-        messages += vm.core.timers[k].messages.len()
+        let extra_r: u64 = if vm.core.timers[k].recent.reference == 0 { 0 } else { 1 }
+        let extra_m: u64 = if vm.core.timers[k].recent_msg_ref == 0 { 0 } else { 1 }
+        due += vm.core.timers[k].order.len() + extra_r + extra_m
+        messages += vm.core.timers[k].messages.len() + extra_m
         vm.core.timers[k].lock.give()
     }
     (due, messages)
@@ -162,10 +189,19 @@ pub fn Vm.expire(mut vm: Vm) -> Vec<Delivery> {
     if vm.core.crew && vm.core.check_timers > vm.core.clock.monotonic { return ready }
     vm.core.check_timers = std.i64.MAX
     let k = vm.core.number.to_u64()
+    let now = vm.core.clock.monotonic
     vm.core.timers[k].lock.take()
-    if !vm.core.crew { file_recent(mut vm.core.timers[k]) }
+    if vm.core.timers[k].recent.reference != 0 {
+        if vm.core.timers[k].recent.at <= now { file_recent(mut vm.core.timers[k]) }
+        else { vm.core.check_timers = std.num.min(vm.core.check_timers, vm.core.timers[k].recent.at) }
+    }
+    if vm.core.timers[k].recent_msg_ref != 0 {
+        let msg_at = if vm.core.timers[k].recent_msg is .Some(t) { t.at } else { std.i64.MAX }
+        if msg_at <= now { file_recent_msg(mut vm.core.timers[k]) }
+        else { vm.core.check_timers = std.num.min(vm.core.check_timers, msg_at) }
+    }
     while next_timer(mut vm.core.timers[k]) is .Some(at) {
-        if at > vm.core.clock.monotonic { vm.core.check_timers = at; break }
+        if at > now { vm.core.check_timers = std.num.min(vm.core.check_timers, at); break }
         let .Some(d) = vm.core.timers[k].order.pop() else { break }
         if d.process != 0 {
             let message: Message = if d.reference == 0 { .Alarm } else { .InputFree { reference: d.reference } }
@@ -193,8 +229,17 @@ pub fn Vm.lost(mut vm: Vm, move message: Message) { vm.core.blobs.drop_message(m
 pub fn Vm.next_due(mut vm: Vm) -> Option<i64> {
     let k = vm.core.number.to_u64()
     vm.core.timers[k].lock.take()
-    if !vm.core.crew { file_recent(mut vm.core.timers[k]) }
     let next = next_timer(mut vm.core.timers[k])
+    if vm.core.timers[k].recent.reference != 0 {
+        let at = vm.core.timers[k].recent.at
+        next = .Some(if next is .Some(d) { std.num.min(d, at) } else { at })
+    }
+    if vm.core.timers[k].recent_msg_ref != 0 {
+        if vm.core.timers[k].recent_msg is .Some(t) {
+            let at = t.at
+            next = .Some(if next is .Some(d) { std.num.min(d, at) } else { at })
+        }
+    }
     vm.core.timers[k].lock.give()
     // The host looks after the ports that have to end. It holds what is common then.
     if vm.core.common.is_empty() { return next }
@@ -224,7 +269,10 @@ priv fn install_timers(mut vm: Vm) {
 /// The boolean `{name, Value}` in a list of options that knows only `names`. `None` if it is not such a list.
 priv fn options(h: Heap, list: Term, names: [u32], defaults: [bool]) -> Option<Vec<bool>> {
     let found = defaults.to_vec()
-    for o in h.items(or_nil(list))? {
+    let rest = or_nil(list)
+    while rest.is_cons() {
+        let o = h.head(rest)
+        rest = h.tail(rest)
         if !h.is_tuple(o) || h.size(o) != 2 { return .None }
         let value = as_truth(h.field(o, 1))?
         let known = false
@@ -236,6 +284,7 @@ priv fn options(h: Heap, list: Term, names: [u32], defaults: [bool]) -> Option<V
         }
         if !known { return .None }
     }
+    if !rest.is_nil() { return .None }
     .Some(move found)
 }
 
@@ -265,6 +314,12 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
     let body = packed_copy(mut core, mut p.heap, message)
     core.timers[k].lock.take()
     core.check_timers = std.num.min(core.check_timers, at)
+    if core.timers[k].recent_msg_ref == 0 && core.timers[k].order.len() < core.timers[k].limit {
+        core.timers[k].recent_msg_ref = reference
+        core.timers[k].recent_msg = .Some(Timer { at, to, name, message: move body })
+        core.timers[k].lock.give()
+        return .Some(r)
+    }
     let _ = core.timers[k].messages.insert(reference, Timer { at, to, name, message: move body })
     add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: 0, reference })
     core.timers[k].lock.give()
@@ -283,11 +338,28 @@ fn Clock.after(c: Clock, ms: i64) -> i64 { (c.monotonic / 1_000_000 + ms + 1) * 
 priv fn time_left(mut core: Core, mut blobs: Blobs, cx: actor.Context<Process, Message, Fragment>, reference: u64, cancel: bool) -> Term {
     let k = timers_of(core, reference)
     let now = core.clock.monotonic
+    let self_raw = cx.self_pid().raw()
     core.timers[k].lock.take()
+    if core.timers[k].recent_msg_ref == reference {
+        let left = truth(false)
+        if core.timers[k].recent_msg is .Some(t) {
+            if t.to == 0 || t.to == self_raw || cx.is_alive(pid_of(t.to)) { left = count(std.num.max(0, t.at / 1_000_000 - now / 1_000_000 - 1).to_u64()) }
+        }
+        let gone: Option<Timer> = if cancel {
+            core.timers[k].recent_msg_ref = 0
+            std.mem.replace(mut core.timers[k].recent_msg, .None)
+        } else { .None }
+        core.timers[k].lock.give()
+        if move gone is .Some(t) {
+            let Timer { message, .. } = move t
+            blobs.drop(move message)
+        }
+        return left
+    }
     let left = truth(false)
     if core.timers[k].messages.get_view(reference) is .Some(t) {
         // The BEAM cancels the timers of a process that ends.
-        if t.to == 0 || cx.is_alive(pid_of(t.to)) { left = count(std.num.max(0, t.at / 1_000_000 - now / 1_000_000 - 1).to_u64()) }
+        if t.to == 0 || t.to == self_raw || cx.is_alive(pid_of(t.to)) { left = count(std.num.max(0, t.at / 1_000_000 - now / 1_000_000 - 1).to_u64()) }
     }
     let gone: Option<Timer> = if cancel { core.timers[k].messages.remove(reference) } else { .None }
     core.timers[k].lock.give()
