@@ -198,9 +198,14 @@ priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     // As much more as half of what was looked at, so that collecting costs a constant amount for each word allocated.
     let used = p.heap.used()
     p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + p.dictionary.len()) / 2)
+    // A live working set that fills many nurseries would be copied repeatedly.
+    // For larger heaps allow a bounded amount of additional young space.
+    let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
+    if most == 0 && world.first_heap != 0 && p.limit != 0 && used >= 16384 {
+        p.room = std.num.max(p.room, std.num.min(2 * used, 524288))
+    }
     p.limit = if world.first_heap == 0 { 0 } else { std.num.max(used + p.room, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0)) }
     if whole { p.full = 2 * std.num.max(used, 2 * world.first_heap) }
-    let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
     // It does not get another turn.
     if most > 0 && p.memory() > most && p.setting(core.atoms.ids.id(KILL), 1) == 1 { p.doom = .Some(atom(core.atoms.ids.id(KILLED))) }
 }
@@ -1671,7 +1676,9 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
                 for i in 0..n.to_u64() {
                     let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
                     let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
-                    m = map_put(world, core, mut p.heap, m, k, v)
+                    m = if likely_field(core, p.heap, m, k) is .Some(index) {
+                        replace_flat(mut p.heap, m, p.heap.size(m) - 1, index, v)
+                    } else { map_put(world, core, mut p.heap, m, k, v) }
                 }
                 set(world, mut core, mut p, to, m)
                 pc += 1
@@ -1687,11 +1694,24 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             for i in 0..n.to_u64() {
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
                 let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
-                if map_get(world, core, p.heap, m, k) is .None {
-                    next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
-                    break
+                // A checked update needs the old field only once. Keep
+                // the same failure point and allocation order for each pair.
+                if !p.heap.is_tree(m) {
+                    let index = if likely_field(core, p.heap, m, k) is .Some(at) { at } else {
+                        let .Ok(at) = flat_find(world, core, p.heap, m, k) else {
+                            next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
+                            break
+                        }
+                        at
+                    }
+                    m = replace_flat(mut p.heap, m, p.heap.size(m) - 1, index, v)
+                } else {
+                    if map_get(world, core, p.heap, m, k) is .None {
+                        next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
+                        break
+                    }
+                    m = map_put(world, core, mut p.heap, m, k, v)
                 }
-                m = map_put(world, core, mut p.heap, m, k, v)
             }
             if next != miss { set(world, mut core, mut p, to, m) }
             pc = next
@@ -1702,7 +1722,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             let next = pc + 1
             for i in 0..n.to_u64() {
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
-                let .Some(v) = map_get(world, core, p.heap, m, k) else {
+                let .Some(v) = field_value(world, mut core, p.heap, m, k) else {
                     next = miss
                     break
                 }
