@@ -51,6 +51,11 @@ answer is false. What a unit is worth is up to the engine:
 - **`guest.Vm`**: one instruction, plus one per 8 words copied or collected. Here the bound is real, since
   a guest has no way to run without spending. A single large copy may overdraw a turn. The excess
   is recorded in `Counters.reductions` but not carried into the next turn.
+- **`vm.Vm`** charges calls, list walks, hashing and garbage collection against
+  the turn. Collection spends at most the remaining budget. A return or a
+  constructor can still finish when that budget reaches zero. The next call
+  must yield. On a direct invocation `--stats` reports collection reductions
+  separately as well as including them in the total.
 
 This is the same division as on the BEAM: compiled Erlang yields at function calls, a NIF that does not
 return blocks its scheduler.
