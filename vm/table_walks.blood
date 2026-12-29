@@ -506,7 +506,9 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
     let a = Attempt.new(s)
     let ordered = core.tables.get(id)?.kind is .OrderedSet
     let few: Option<Vec<Term>> = keys_in(world, core.atoms, p.heap, core.tables.get(id)?.key, ordered, s)
-    if few is .Some(keys) {
+    // OTP uses the ordered walk for several distinct keys. It also resumes
+    // from the last key in that direction, even if the last page was full.
+    if few is .Some(keys) && !(ordered && w.purpose is .Collect && keys.len() > 1) {
         for key in keys {
             if !lock_row(world, mut core, mut p.heap, id, key, .Alone, false) { return core.told("id") }
             let i = core.tables.recent.1
@@ -619,7 +621,9 @@ priv fn found_so_far(core: Core, mut p: Process, id: u64, table: Term, w: Walk, 
     let list = p.heap.list(w.found, NIL)
     if !w.over.is_empty() {
         let more = p.heap.list(w.over, NIL)
-        let next = p.heap.tuple([table, small(-1), count(w.most), spec, more, count(w.over.len())])
+        // OTP binds both forms of hash continuation to the table, even after a rename.
+        let target = if table.is_atom() { p.heap.raw(KIND_REFERENCE, id) } else { table }
+        let next = p.heap.tuple([target, small(-1), count(w.most), spec, more, count(w.over.len())])
         return .Some(p.heap.tuple([list, next]))
     }
     let .Some(spot) = w.left else { return .Some(p.heap.tuple([list, atom(END_OF_TABLE)])) }
@@ -627,7 +631,10 @@ priv fn found_so_far(core: Core, mut p: Process, id: u64, table: Term, w: Walk, 
     let next = if ordered {
         let way = small(if w.back { 1 } else { 0 })
         p.heap.tuple([table, w.last_key, NIL, count(w.most), spec, NIL, way, count(0)])
-    } else { p.heap.tuple([table, count(spot.piece << PART_AT | spot.at), count(w.most), spec, NIL, count(0)]) }
+    } else {
+        let target = if table.is_atom() { p.heap.raw(KIND_REFERENCE, id) } else { table }
+        p.heap.tuple([target, count(spot.piece << PART_AT | spot.at), count(w.most), spec, NIL, count(0)])
+    }
     .Some(p.heap.tuple([list, next]))
 }
 
