@@ -84,7 +84,9 @@ of `elixir` needs the native records of OTP 29, the three of `mix` depend on the
 
 The [optional JIT](../vm/README.md#optional-jit) for x86-64 and arm64 is the first part of 0.7.
 It is off by default. The speed gate and the test ladder with compiled code remain open.
-Several schedulers (0.5) and connections to other nodes (0.6) are still ahead.
+[Several schedulers](scheduler.md#several-cores) can now run processes in parallel and move
+unbound work between queues. The comparisons and scaling gate of 0.5 remain open.
+Connections to other nodes (0.6) are still ahead.
 
 ### The gate of 0.4
 
@@ -243,8 +245,8 @@ failing test in silence: the count is always of all.
 
 ## Notes on the later stages
 
-- **0.5** adds no new structures to processes, mailboxes and heaps. Those have to be right from 0.2 on (ADR
-  [12](decisions/0012-one-scheduler-per-core.md)).
+- For **0.5**, each scheduler owns a run queue. Workers share process slots and mailboxes.
+  A process takes its heap with it when it changes schedulers (see [ADR 17](decisions/0017-several-schedulers.md)).
 - **0.6**: an address needs room for a node.
 - For **0.7**, the loader already reads the version and entry count of the `Type` chunk when present.
   The [optional JIT](../vm/README.md#optional-jit) writes machine code into executable pages.

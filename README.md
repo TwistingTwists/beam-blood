@@ -12,7 +12,8 @@ engine for the modules that `erlc` writes, with processes, links, selective rece
 library modules.
 
 With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP boots with this VM in place of `beam.smp`. `ets`, regular expressions, files, ports and OTP's compiler work. OTP's own
-`crypto`, `asn1` and `wx` load as they are installed, with their machine code. This VM runs on one scheduler and cannot connect to other nodes.
+`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Processes can run on [several schedulers](docs/scheduler.md#several-cores). Use `+S 1` when booting OTP or `--schedulers 1` for a direct invocation to select the single scheduler.
+Connections to other nodes remain unavailable.
 It interprets by default. Set `BLOOM_JIT=on` to compile eligible code for x86-64 or arm64.
 
 In the earlier single-core benchmarks, starting processes and sending messages took [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen

@@ -94,4 +94,6 @@ same process heap, stack and reduction budget as the interpreter. When a guard f
 the instruction to the interpreter with its arguments intact. The interpreter is the default.
 On x86-64 and arm64, `BLOOM_JIT=on` enables compilation when modules load. Return
 addresses still name instructions in a module version, so a suspended process holds
-no address into executable memory.
+no address into executable memory. With [several schedulers](scheduler.md#several-cores),
+changes to the code and its executable pages take place while the workers are paused
+between turns (see [ADR 17](decisions/0017-several-schedulers.md)).

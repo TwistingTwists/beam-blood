@@ -38,6 +38,10 @@ With the x86-64 and arm64 compiler in the tree, the same replay on
 0.0.22 and 0.0.26 gave the same eight rows and all the same tallies.
 The runtime and campaign sources are unchanged at this step.
 
+With several schedulers available, replaying the single-scheduler
+campaign on 0.0.22 and 0.0.26 again reproduced both columns and every
+other tally. This comparison makes no claim about thread interleavings.
+
 ## 0.0.24
 
 Full link-time optimization now requires a recognized driver name. Rename
