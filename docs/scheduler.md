@@ -111,3 +111,15 @@ about turns, budgets and engines stays the same. What is different:
   to each. A worker that took a full batch checks again before sleeping, even if every port has closed.
   The [Linux socket watcher](decisions/0015-ports-are-processes-with-drivers.md) uses `epoll`.
   A wake-up schedules work through the mailbox. Only the process running that port executes its callbacks.
+
+## Before sleeping
+
+After doing work, one eligible worker can briefly look for another turn.
+It checks timers and the queues again before sleeping. A ready port can
+wake the scheduler where it last ran. The single scheduler can also wait
+briefly after a turn if the host reports no CPU quota.
+
+`+sbwt`, `+sbwtdcpu` and `+sbwtdio` set the search interval for ordinary,
+dirty CPU and dirty I/O workers respectively. Use `none` to disable it.
+`+swt` sets the queue depth at which a worker asks for extra help. It has
+no effect on required wake-ups.
