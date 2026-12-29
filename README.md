@@ -16,11 +16,13 @@ With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP 
 
 Bloom runs processes on [several schedulers](docs/scheduler.md#several-cores) by default.
 Use `+S 1` when booting OTP or `--schedulers 1` on a direct invocation for a single scheduler.
-[Process priorities](docs/decisions/0018-process-priorities.md) apply in both cases.
-The interpreter runs by default. Set `BLOOM_JIT=on` to compile eligible code for x86-64 or arm64.
+In both modes the scheduler chooses the [highest ready priority](docs/decisions/0018-process-priorities.md)
+before passing a turn to a local process. [Scheduler settings](vm/README.md#scheduler-settings)
+control how long workers look for work before sleeping and when they ask for help.
 
-In the earlier single-core benchmarks, starting processes and sending messages took [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen
-programs. Sequential code took [3.9 times as long](vm/README.md#sequential-code) as with the BEAM's JIT, and 2.1 times as long as without it.
+Bloom interprets BEAM instructions by default. Use `BLOOM_JIT=off` for an explicit interpreter run.
+On x86-64 and arm64, `BLOOM_JIT=on` enables the [optional JIT](vm/README.md#optional-jit).
+For current measurements and the workloads they cover, see [project goals](PROJECT-GOALS.md).
 
 ```sh
 scripts/install-blood.sh                      # the pinned compiler and one package, checked by checksum
