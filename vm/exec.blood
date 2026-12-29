@@ -426,8 +426,8 @@ priv fn native_failed(world: World, mut core: Core, mut p: Process, e: Export, a
     if i >= 3 { list = p.heap.cons(args.c, list) }
     if i >= 2 { list = p.heap.cons(args.b, list) }
     if i >= 1 { list = p.heap.cons(args.a, list) }
-    let about = error_info(world, core, mut p.heap, e.module, core.failure.cause)
-    core.failure.top = p.heap.tuple([atom(e.module), atom(e.function), list, about])
+    let cause = if core.failure.cause is .Some(c) { atom(c) } else { NIL }
+    core.failure.top = p.heap.tuple([atom(e.module), atom(e.function), list, cause, NIL])
 }
 
 /// `[{error_info, #{module => M}}]`, where M is the module of OTP that explains errors of built-in functions of
@@ -1046,7 +1046,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 if to != RAISE { leave_frame(mut p, words) }
                 pc = to
             }
-            .CallFun { fun, arity } => {
+            .CallFun { fun, arity, .. } => {
                 if left == 0 { break }
                 let f = get(world, core, p, fun)
                 if !p.heap.is_kind(f, KIND_FUN) { break }
@@ -1063,7 +1063,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 p.cp = pc + 1
                 pc = l.code
             }
-            .CallFunLast { fun, arity, words } => {
+            .CallFunLast { fun, arity, words, .. } => {
                 if left == 0 { break }
                 let f = get(world, core, p, fun)
                 if !p.heap.is_kind(f, KIND_FUN) { break }
@@ -2264,7 +2264,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         }
                     }
                 }
-                .CallFun { fun, arity } => {
+                .CallFun { fun, arity, .. } => {
                     if !cx.spend(1) {
                         suspend_fun(world, mut core, mut p, pc, fun, arity)
                         return .Yielded
@@ -2287,7 +2287,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         }
                     }
                 }
-                .CallFunLast { fun, arity, words } => {
+                .CallFunLast { fun, arity, words, .. } => {
                     if !cx.spend(1) {
                         suspend_fun(world, mut core, mut p, pc, fun, arity)
                         return .Yielded

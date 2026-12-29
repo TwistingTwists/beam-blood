@@ -308,6 +308,25 @@ fn Asm.x86_mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
     a.x86_three(OP_IMUL, d, n, m)
     a.x86_when(VS, no)
 }
+fn Asm.x86_mul_checked_number(mut a: Asm, d: u32, n: u32, imm: u64, no: u32) {
+    let to = home(d)
+    let r = if to < 16 { to } else { RCX }
+    if fits_byte(imm) {
+        a.op_home(WIDE | 0x6b, r, home(n))
+        a.byte((imm & 255).to_u32())
+    } else {
+        a.op_home(WIDE | 0x69, r, home(n))
+        a.four(imm)
+    }
+    a.x86_when(VS, no)
+    if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
+}
+fn Asm.x86_mul_unsigned_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
+    a.move_home(RAX, home(n))
+    a.op_home(OP_ONE, 4, home(m))
+    a.x86_when(VS, no)
+    a.move_home(home(d), RAX)
+}
 /// Divide a tagged small integer by a positive non-power of two. The
 /// untagged dividend has magnitude at most 2^59. Choose s so that
 /// 2^(s+1) < by < 2^(s+2). Rounding the reciprocal up adds less than

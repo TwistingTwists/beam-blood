@@ -346,11 +346,11 @@ priv fn check_step(world: World, mut c: Check, ops: Vec<Op>) {
             c.reads_first(world.exports[export.to_u64()].arity.to_u64())
             c.ends()
         }
-        .CallFun { fun, arity } => {
+        .CallFun { fun, arity, .. } => {
             check_fun_call(world, mut c, fun, arity)
             c.answered()
         }
-        .CallFunLast { fun, arity, words } => {
+        .CallFunLast { fun, arity, words, .. } => {
             check_fun_call(world, mut c, fun, arity)
             c.drops(words)
             c.ends()

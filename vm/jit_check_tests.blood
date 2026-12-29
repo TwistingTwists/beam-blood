@@ -133,9 +133,9 @@ test "an export and a fun may enter the second function of a module" {
 }
 
 test "I13 call_fun2 can read a distant X register only if it was written" {
-    assert passes([.Allocate { words: 0 }, .Move { from: X1, to: X9 }, .CallFun { fun: X9, arity: 1 }, .Deallocate { words: 0 }, .Return])
-    assert passes([.Allocate { words: 0 }, .Move { from: X1, to: X9 }, .CallFunLast { fun: X9, arity: 1, words: 0 }])
-    assert !passes([.Allocate { words: 0 }, .CallFunLast { fun: X9, arity: 1, words: 0 }])
+    assert passes([.Allocate { words: 0 }, .Move { from: X1, to: X9 }, .CallFun { fun: X9, arity: 1, to: 0 }, .Deallocate { words: 0 }, .Return])
+    assert passes([.Allocate { words: 0 }, .Move { from: X1, to: X9 }, .CallFunLast { fun: X9, arity: 1, words: 0, to: 0 }])
+    assert !passes([.Allocate { words: 0 }, .CallFunLast { fun: X9, arity: 1, words: 0, to: 0 }])
 }
 
 test "I13 a suspended call_fun2 saves its fun and no dead words in between" {

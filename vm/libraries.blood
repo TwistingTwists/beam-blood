@@ -1639,10 +1639,12 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         lend_sealed(mut core)
     }
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    core.frame[(AT_LAST_CHUNK / 8).to_u64()] = 0
     core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     core.frame[(AT_ASK / 8).to_u64()] = 0
     core.frame[(AT_APPEND / 8).to_u64()] = 0
     core.frame[(AT_MOST / 8).to_u64()] = p.limit
+    core.frame[(AT_FAST_UNWIND / 8).to_u64()] = if !core.has_some(SOME_TRACING) && core.depth == TRACE_DEPTH && p.traced_from == 0 { 1 } else { 0 }
     note_bytes(mut core, p)
     let asked: u32 = 0
     let least = least_stack(world)
@@ -1755,6 +1757,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                 }
                 _ => {
                     put_bytes(mut core, mut p)
+                    core.frame[(AT_LAST_CHUNK / 8).to_u64()] = 0
                     let end = p.heap.own.bytes.len()
                     // Heap.blank grows by the size of this binary. Only lend more if it fits:
                     // allocator_sizes counts the capacity left behind when a loan is returned.
@@ -1804,10 +1807,18 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         }
         // Complete a single service in this loop. If there is no
         // compiled successor, continue in the ordinary service loop.
+        let served_op = world.code[pc.to_u64()]
         let next = serve_between(world, mut core, mut p, pc, allowed)
+        core.frame[(AT_FAST_UNWIND / 8).to_u64()] = if !core.has_some(SOME_TRACING) && core.depth == TRACE_DEPTH && p.traced_from == 0 { 1 } else { 0 }
         if next == NOT_HERE { break }
         pc = next
         if pc == RAISE || core.distrust { break }
+        if served_op is .BitsBuild { to, .. } && core.frame[(AT_APPEND / 8).to_u64()] == 0 {
+            let built = get(world, core, p, to)
+            if p.heap.is_kind(built, KIND_BITS) {
+                let _ = open_chunk(mut core, mut p, p.heap.field(built, 0))
+            }
+        }
         allowed = std.num.min(allowed_now(core), world.ahead)
         if world.jit.tab[pc.to_u64()] == away {
             let following = serve_on(world, mut core, mut p, pc, allowed)
@@ -1903,7 +1914,7 @@ priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { 
     let used = p.heap.blobs.all[i].bytes.len()
     let writing = p.heap.blobs.all[i].writing
     if writing == 0 || p.heap.blobs.all[i].lent { return false }
-    let room = std.num.min(writing - used, core.frame[FRAME_LENDS_BYTES])
+    let room = std.num.min(writing - used, std.num.max(core.frame[FRAME_LENDS_BYTES], 4096))
     if room < 16 { return false }
     account_blob(p.heap.blobs, 0, room)
     push_zeros(mut p.heap.blobs.all[i].bytes, room)
@@ -1917,6 +1928,7 @@ priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { 
     // use the address we just obtained for the writer.
     core.frame[(AT_CHUNK / 8).to_u64()] = OUTSIDE | i
     core.frame[(AT_CHUNK_BYTES / 8).to_u64()] = core.frame[(AT_APPEND_BYTES / 8).to_u64()]
+    core.frame[(AT_LAST_CHUNK / 8).to_u64()] = 0
     true
 }
 

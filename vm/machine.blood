@@ -109,6 +109,8 @@ fn Asm.xor(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_xor(d, n, m) }
 fn Asm.mul(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_mul(d, n, m) } else { a.arm_mul(d, n, m) } }
 /// A product. Goes to `no` if it does not fit. Uses `x12`.
 fn Asm.mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) { if a.x86 { a.x86_mul_checked(d, n, m, no) } else { a.arm_mul_checked(d, n, m, no) } }
+/// Unsigned 64-bit product. Goes to `no` if the high 64 bits are nonzero. Clobbers `x11` on x86-64 and `x16` on AArch64.
+fn Asm.mul_unsigned_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) { if a.x86 { a.x86_mul_unsigned_checked(d, n, m, no) } else { a.arm_mul_unsigned_checked(d, n, m, no) } }
 fn Asm.div(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_div(d, n, m) } else { a.arm_div(d, n, m) } }
 /// `d = s - n * m`.
 fn Asm.mul_sub(mut a: Asm, d: u32, n: u32, m: u32, s: u32) { if a.x86 { a.x86_mul_sub(d, n, m, s) } else { a.arm_mul_sub(d, n, m, s) } }

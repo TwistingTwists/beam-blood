@@ -252,6 +252,11 @@ fn Asm.arm_mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
     a.arm_compare_sign(12, d)
     a.arm_when(NE, no)
 }
+fn Asm.arm_mul_unsigned_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
+    a.arm_mul(d, n, m)
+    a.put(0x9bc0_7c00 | m << 16 | n << 5 | 16)
+    a.arm_unless_zero(16, no)
+}
 fn Asm.arm_low_word(mut a: Asm, d: u32, m: u32) { a.put(0x2a00_03e0 | m << 16 | d) }
 
 /// [[routine_enter]].

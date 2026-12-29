@@ -140,6 +140,12 @@ priv const AT_FUN_BUILTIN: u32 = 9440
 priv const AT_MAP_HINT: u32 = 9448
 /// Words 1182 through 1185. One byte per flat field, never a term.
 priv const AT_FIELDS: u32 = 9456
+/// Word 1186: fast exception unwind routine; word 1187: 1 when untraced & standard depth.
+priv const AT_UNWIND: u32 = 9488
+priv const AT_FAST_UNWIND: u32 = 9496
+/// Words 1188..1189: cached chunk term and byte pointer for fast binary reads.
+priv const AT_LAST_CHUNK: u32 = 9504
+priv const AT_LAST_BYTES: u32 = 9512
 /// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
 priv const AT_NAMED: u32 = 720
 priv const NAMED_PLACES: u64 = 256
@@ -179,6 +185,10 @@ priv enum Cold {
     Open { from: u32, back: u32, i: u32, a: u32 },
     /// Bits that begin in the middle of a byte.
     Odd { from: u32, back: u32, bits: u32, little: bool },
+    /// Single unsigned byte read at an unaligned bit offset (pos << 4 in x10).
+    OddByte { from: u32, back: u32 },
+    /// Cache miss for chunk byte address lookup.
+    Bytes { from: u32, back: u32, i: u32 },
     /// What is called is no fun of this module or another, but may be one that stands for an export.
     Export { from: u32, i: u32, arity: u32, words: Option<u32> },
     /// Leaves with the chunk in `x8` for an append, or the requested byte count in `x13` for a new chunk.
@@ -206,10 +216,13 @@ struct Draft {
     /// The label at which each instruction is left to the interpreter, and those that have one in this function.
     exits: Vec<u32>, leaving: Vec<u32>,
     cold: Vec<Cold>,
-    /// The operand whose object is at [[HELD_REG]], and its kind if that is known.
-    held: u32, kind: u64,
+    /// The operand whose object is at [[HELD_REG]], its kind if known, and the operand whose position pointer is in `x14`.
+    held: u32, kind: u64, pos_held: u32,
     /// Where all exits of this module go.
     away: u32,
+    /// Local lambdas of this module and their starting index in [[World.lambdas]].
+    lambda_base: u32,
+    lambdas: Vec<Lambda>,
 }
 
 /// Machine code of a version of a module, and where one can enter it: at which place, and how many bytes from its start.
@@ -219,16 +232,20 @@ priv struct Entrance { place: u32, at: u32, door: bool }
 
 /// Writes a module whose instructions these are, and whose first function has the number `functions`. It has to have passed [[check_module]].
 priv fn write_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functions_end: u64, checked: Checked, machine: std.os.CpuArch) -> Made {
-    let made = try_module(world, base, ops, functions, functions_end, checked, machine, false)
+    write_module_with(world, base, ops, functions, functions_end, checked, machine, 0, [])
+}
+priv fn write_module_with(world: World, base: u32, ops: Vec<Op>, functions: u64, functions_end: u64, checked: Checked, machine: std.os.CpuArch, lambda_base: u32, lambdas: [Lambda]) -> Made {
+    let made = try_module(world, base, ops, functions, functions_end, checked, machine, false, lambda_base, lambdas)
     if made is .Some(_) { return (move made).unwrap_or(Made { code: [], entries: [] }) }
-    try_module(world, base, ops, functions, functions_end, checked, machine, true) ?? Made { code: [], entries: [] }
+    try_module(world, base, ops, functions, functions_end, checked, machine, true, lambda_base, lambdas) ?? Made { code: [], entries: [] }
 }
 
-priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functions_end: u64, checked: Checked, machine: std.os.CpuArch, far: bool) -> Option<Made> {
+priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functions_end: u64, checked: Checked, machine: std.os.CpuArch, far: bool, lambda_base: u32, lambdas: [Lambda]) -> Option<Made> {
     let n = ops.len()
     let d = Draft {
         base, ops: ops.clone(), all: Vec.with_capacity(n), sure: checked.sure.clone(), leads: Vec.filled(n, false), fresh: Vec.filled(n, false), needs: Vec.filled(n, 0),
-        a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
+        a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, pos_held: NO_OPERAND, away: 0,
+        lambda_base, lambdas: lambdas.to_vec(),
     }
     for i in 0..n {
         // Where no way leads nothing has been checked. It is not looked at here either.
@@ -289,10 +306,14 @@ fn Draft.miss(mut d: Draft, i: u64, miss: u32) -> u32 { if miss == RAISE { d.exi
 fn Draft.forget(mut d: Draft) {
     d.held = NO_OPERAND
     d.kind = NO_KIND
+    d.pos_held = NO_OPERAND
 }
 
 priv fn write_place(world: World, mut d: Draft, i: u64) {
     if d.fresh[i] { d.forget() }
+    if !(d.ops[i] is .BitsMatch { .. } | .BitsPosition { .. } | .BitsSetPosition { .. }) {
+        d.pos_held = NO_OPERAND
+    }
     d.a.bind(i.to_u32())
     if d.all[i].stops {
         write_exit(mut d, i)
@@ -574,6 +595,19 @@ priv fn write_external(world: World, mut d: Draft, i: u64, export: u32, words: O
     d.a.compare_number(17, 1, 16)
     d.a.when(if which != 0 { NE } else { LS }, exit)
     if which != 0 {
+        if INLINE[which.to_u64() - 1].1 == "throw" {
+            d.a.number(8, atom(THROW).word)
+            d.a.mov(9, 0)
+            d.a.number(10, TAG_NIL)
+            d.a.number(11, d.base.to_u64() + i)
+            d.a.number(12, TRACE_DEPTH.to_u64())
+            d.routine(AT_UNWIND)
+            d.a.when_zero(16, exit)
+            write_pay(mut d.a)
+            d.a.go()
+            d.forget()
+            return
+        }
         let how = short_operation(which)
         if how != 0 {
             if !last {
@@ -733,7 +767,7 @@ priv fn list_scan(world: World, d: Draft, i: u64) -> Option<u32> {
         k += 1
         if head != 4 + IN_Y || !scan_move(d.ops[k], head, 0) { return .None }
     }
-    let .CallFun { fun, arity: args } = d.ops[k + 1] else { return .None }
+    let .CallFun { fun, arity: args, .. } = d.ops[k + 1] else { return .None }
     if fun != x1 || args != 1 { return .None }
     let .Select { a: tested, at, n, .. } = d.ops[k + 2] else { return .None }
     if tested != 0 { return .None }
@@ -913,10 +947,46 @@ priv fn write_scan(mut a: Asm, words: u32) {
 priv const SHORT_ENV: u32 = 8
 
 /// A call of a fun: what it has captured goes behind the arguments.
-priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32, words: Option<u32>) {
+priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32, words: Option<u32>, known_to: u32) {
     let exit = d.exit(i)
-    let other = d.a.label()
     write_limits(mut d, exit)
+    // Direct local call when call_fun2 names a unique lambda in this module.
+    if known_to >= d.base && (known_to - d.base).to_u64() < d.ops.len() {
+        let found: Option<(u64, u32)> = .None
+        let unique = true
+        for k in 0..d.lambdas.len() {
+            let l = d.lambdas[k]
+            if l.code == known_to && l.arity == arity {
+                if found is .Some(_) { unique = false; break }
+                found = .Some((d.lambda_base.to_u64() + k, l.free))
+            }
+        }
+        if unique && found is .Some((idx, free)) && free <= SHORT_ENV && arity.to_u64() + free.to_u64() <= X_REGISTERS {
+            let x = d.get(world, fun, 14)
+            d.a.and_mask(16, x, 7)
+            d.a.compare_number(16, TAG_BOXED, 17)
+            d.a.when(NE, exit)
+            d.a.address(HELD_REG, x)
+            d.a.load_byte(16, HELD_REG, 0)
+            d.a.compare_number(16, KIND_FUN << 4 | TAG_HEADER, 17)
+            d.a.when(NE, exit)
+            d.a.load(9, HELD_REG, 8)
+            d.a.compare_number(9, idx << 4, 17)
+            d.a.when(NE, exit)
+            for k in 0..free {
+                let target_x = arity + k
+                let reg = if target_x < 8 { target_x } else { 10 }
+                d.a.load(reg, HELD_REG, (k + 2) * 8)
+                if target_x >= 8 { d.a.store(reg, XS, target_x * 8) }
+            }
+            write_pay(mut d.a)
+            if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i + 1) }
+            d.a.jump(d.at(known_to).to_u32())
+            d.forget()
+            return
+        }
+    }
+    let other = d.a.label()
     // Both kinds are boxes. The cold path can use the same address and tag.
     let x = d.get(world, fun, 14)
     d.a.and_mask(16, x, 7)
@@ -988,7 +1058,8 @@ priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32,
 priv fn write_fun_builtin(world: World) -> Vec<u32> {
     let d = Draft {
         base: 0, ops: [], all: [], sure: [], leads: [], fresh: [], needs: [],
-        a: Asm.new(false), exits: [NOWHERE], leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
+        a: Asm.new(false), exits: [NOWHERE], leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, pos_held: NO_OPERAND, away: 0,
+        lambda_base: 0, lambdas: [],
     }
     let exit = d.exit(0)
     // On arm64 an order or equality routine uses the link register.
@@ -1111,8 +1182,13 @@ priv fn write_arithmetic(world: World, mut d: Draft, i: u64, what: u32, first: u
         if what == 2 {
             // The variable already has the tag shift. Remove it from the
             // constant at compile time and check the full signed product.
-            d.a.number(9, (w >> 4) | (if w >> 63 != 0 { 0xf000_0000_0000_0000 } else { 0 }))
-            d.a.mul_checked(raw, x, 9, cold)
+            let imm = (w >> 4) | (if w >> 63 != 0 { 0xf000_0000_0000_0000 } else { 0 })
+            if d.a.x86 && fits_half(imm) {
+                d.a.x86_mul_checked_number(raw, x, imm, cold)
+            } else {
+                d.a.number(9, imm)
+                d.a.mul_checked(raw, x, 9, cold)
+            }
         } else {
             if what == 0 { d.a.adds_number(raw, x, w, 17) } else { d.a.subs_number(raw, x, w, 17) }
             d.a.when(VS, cold)
@@ -1138,9 +1214,51 @@ priv fn write_arithmetic(world: World, mut d: Draft, i: u64, what: u32, first: u
 }
 
 /// The other operations on whole numbers. All but the usual case is left to the interpreter.
-priv fn write_whole(world: World, mut d: Draft, i: u64, what: WholeOp, a: u32, b: u32, to: u32) {
+priv fn write_whole(world: World, mut d: Draft, i: u64, what: WholeOp, native: u32, a: u32, b: u32, to: u32, miss: u32) {
     let exit = d.exit(i)
     let x = d.get(world, a, 8)
+    if what == .And && constant_count(world, b) is .Some(by) && by < (1u64 << 59) {
+        let big = d.a.label()
+        let done = d.a.label()
+        d.a.test_mask(x, 15)
+        d.a.when(NE, big)
+        d.a.number(9, by << 4)
+        d.a.and(10, x, 9)
+        d.a.jump(done)
+        d.a.bind(big)
+        d.a.and_mask(11, x, 7)
+        d.a.compare_number(11, TAG_BOXED, 17)
+        d.a.when(NE, exit)
+        d.a.address(13, x)
+        d.a.load_byte(11, 13, 0)
+        d.a.compare_number(11, KIND_POSITIVE << 4 | TAG_HEADER, 17)
+        d.a.when(NE, exit)
+        d.a.load(10, 13, 8)
+        d.a.number(11, by)
+        d.a.and(10, 10, 11)
+        d.a.left(10, 10, 4)
+        d.a.bind(done)
+        d.set(to, 10)
+        return
+    }
+    if (what == .Quotient || what == .Rest) && constant_count(world, b) is .Some(by) && by > 1 && by.popcount() == 1 && by < (1u64 << 59) {
+        d.a.test_mask(x, 15)
+        d.a.when(NE, exit)
+        let k = by.trailing_zeros().to_u32()
+        let mask = (by - 1) << 4
+        d.a.signed_right(11, x, 63)
+        d.a.and_mask(11, 11, mask)
+        d.a.add(10, x, 11)
+        if what == .Quotient {
+            d.a.signed_right(10, 10, k)
+            d.a.and_mask(10, 10, ~15u64)
+        } else {
+            d.a.and_mask(10, 10, ~mask)
+            d.a.sub(10, x, 10)
+        }
+        d.set(to, 10)
+        return
+    }
     if d.a.x86 && (what == .Quotient || what == .Rest) && constant_count(world, b) is .Some(by) && by > 1 && by.popcount() != 1 {
         d.a.test_mask(x, 15)
         d.a.when(NE, exit)
@@ -1152,10 +1270,11 @@ priv fn write_whole(world: World, mut d: Draft, i: u64, what: WholeOp, a: u32, b
     d.a.or(11, x, y)
     d.a.test_mask(11, 15)
     d.a.when(NE, exit)
+    let zero_div = if (what == .Quotient || what == .Rest) && miss == RAISE { d.a.label() } else { exit }
     let made: u32 = 10
     match what {
         .Quotient => {
-            d.a.when_zero(y, exit)
+            d.a.when_zero(y, zero_div)
             d.a.div(10, x, y)
             // Only the smallest number divided by -1.
             d.a.number(11, 1 << 59)
@@ -1164,7 +1283,7 @@ priv fn write_whole(world: World, mut d: Draft, i: u64, what: WholeOp, a: u32, b
             d.a.left(10, 10, 4)
         }
         .Rest => {
-            d.a.when_zero(y, exit)
+            d.a.when_zero(y, zero_div)
             d.a.div(11, x, y)
             d.a.mul_sub(10, 11, y, x)
         }
@@ -1190,6 +1309,48 @@ priv fn write_whole(world: World, mut d: Draft, i: u64, what: WholeOp, a: u32, b
         .Multiply => {}
     }
     d.set(to, made)
+    if (what == .Quotient || what == .Rest) && miss == RAISE {
+        let done = d.a.label()
+        d.a.jump(done)
+        d.a.bind(zero_div)
+        let e = world.exports[world.bindings[0][0].natives[native.to_u64()].export.to_u64()]
+        d.a.load(16, FRAME, AT_FAST_UNWIND)
+        d.a.when_zero(16, exit)
+        // 10 words for [x, 0] + lazy 5-tuple + 20 words reserved by AT_UNWIND = 30 <= SLACK.
+        d.a.sub(16, HP, LIMIT)
+        d.a.compare_number(16, (SLACK - 30) * 8, 17)
+        d.a.when(GT, exit)
+        d.a.store(HP, FRAME, AT_SAVED + 16)
+        d.a.number(16, 0)
+        d.a.number(17, TAG_NIL)
+        d.a.store_two(16, 17, HP, 0)
+        d.a.made(10, TAG_CONS)
+        d.a.add_number(HP, HP, 16, 17)
+        d.a.store_two(x, 10, HP, 0)
+        d.a.made(10, TAG_CONS)
+        d.a.add_number(HP, HP, 16, 17)
+        d.a.number(16, header(KIND_TUPLE, 5))
+        d.a.number(17, atom(e.module).word)
+        d.a.store_two(16, 17, HP, 0)
+        d.a.number(16, atom(e.function).word)
+        d.a.store_two(16, 10, HP, 16)
+        d.a.number(16, TAG_NIL)
+        d.a.store_two(16, 16, HP, 32)
+        d.a.made(10, TAG_BOXED)
+        d.a.add_number(HP, HP, 48, 17)
+        d.a.number(8, atom(ERROR).word)
+        d.a.number(9, atom(BADARITH).word)
+        d.a.number(11, d.base.to_u64() + i)
+        d.a.number(12, TRACE_DEPTH.to_u64() - 1)
+        d.routine(AT_UNWIND)
+        let undo = d.a.label()
+        d.a.when_zero(16, undo)
+        d.a.go()
+        d.a.bind(undo)
+        d.a.load(HP, FRAME, AT_SAVED + 16)
+        d.a.jump(exit)
+        d.a.bind(done)
+    }
 }
 
 /// Goes where the value in `x` leads among `n` ascending pairs, by halving.
@@ -1460,28 +1621,28 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.when(NE, exit)
             d.expect(world, b, KIND_TUPLE, exit)
             d.a.right(11, x, 4)
-            d.a.sub_number(12, 11, 1, 17)
-            d.a.load(9, HELD_REG, 0)
-            d.a.right(13, 9, 8)
-            d.a.compare(12, 13)
+            d.a.sub_number(9, 11, 1, 17)
+            d.a.load(16, HELD_REG, 0)
+            d.a.right(10, 16, 8)
+            d.a.compare(9, 10)
             d.a.when(HS, exit)
             // Room for all of it: how large it is nobody knew before.
-            d.a.add_left(12, HP, 13, 3)
-            d.a.sub(14, 12, LIMIT)
-            d.a.compare_number(14, (SLACK - 1) * 8, 17)
+            d.a.add_left(9, HP, 10, 3)
+            d.a.sub(17, 9, LIMIT)
+            d.a.compare_number(17, (SLACK - 1) * 8, 12)
             d.a.when(GT, exit)
-            let z = d.get(world, c, 8)
-            d.a.store(9, HP, 0)
-            // The fields, from the last one on.
+            d.a.store(16, HP, 0)
+            // The fields, from the last one on, with the loop counter in x10 (RAX).
             let again = d.a.label()
             d.a.bind(again)
-            d.a.load_at(16, HELD_REG, 13)
-            d.a.store_at(16, HP, 13)
-            d.a.subs_number(13, 13, 1, 17)
+            d.a.load_at(16, HELD_REG, 10)
+            d.a.store_at(16, HP, 10)
+            d.a.subs_number(10, 10, 1, 17)
             d.a.when(NE, again)
+            let z = d.get(world, c, 8)
             d.a.store_at(z, HP, 11)
             d.a.made(10, TAG_BOXED)
-            d.a.add_number(HP, 12, 8, 17)
+            d.a.add_number(HP, 9, 8, 17)
             d.set(to, 10)
         }
         "map_get" | "get" | "is_map_key" | "is_key" => {
@@ -2077,8 +2238,8 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
         .CallExternal { export } => write_external(world, mut d, i, export, .None, false)
         .CallExternalOnly { export } => write_external(world, mut d, i, export, .None, true)
         .CallExternalLast { export, words } => write_external(world, mut d, i, export, .Some(words), true)
-        .CallFun { fun, arity } => write_fun_call(world, mut d, i, fun, arity, .None)
-        .CallFunLast { fun, arity, words } => write_fun_call(world, mut d, i, fun, arity, .Some(words))
+        .CallFun { fun, arity, to } => write_fun_call(world, mut d, i, fun, arity, .None, to)
+        .CallFunLast { fun, arity, words, to } => write_fun_call(world, mut d, i, fun, arity, .Some(words), to)
         .Apply { arity } => write_apply(world, mut d, i, arity, .None)
         .ApplyLast { arity, words } => write_apply(world, mut d, i, arity, .Some(words))
         .Return => write_back(mut d.a)
@@ -2100,7 +2261,7 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
         }
         .Add { a, b, to, .. } => write_arithmetic(world, mut d, i, 0, a, b, to)
         .Subtract { a, b, to, .. } => write_arithmetic(world, mut d, i, 1, a, b, to)
-        .Whole { what, a, b, to, .. } => if what == .Multiply { write_arithmetic(world, mut d, i, 2, a, b, to) } else { write_whole(world, mut d, i, what, a, b, to) }
+        .Whole { what, native, a, b, to, miss } => if what == .Multiply { write_arithmetic(world, mut d, i, 2, a, b, to) } else { write_whole(world, mut d, i, what, native, a, b, to, miss) }
 
         .Jump { to } => {
             let at = d.at(to).to_u32()
@@ -2454,6 +2615,7 @@ priv fn write_finite(mut a: Asm, no: u32) {
 
 /// Sees to it that `x14` is the address of the word with the position of this match, and that compiled code may write there.
 priv fn write_position(world: World, mut d: Draft, i: u64, o: u32) {
+    if d.held == o && d.kind == KIND_MATCH && d.pos_held == o { return }
     d.demand(world, i, o, KIND_MATCH)
     let cold = d.a.label()
     let back = d.a.label()
@@ -2463,13 +2625,19 @@ priv fn write_position(world: World, mut d: Draft, i: u64, o: u32) {
     d.a.add_number(14, HELD_REG, 16, 17)
     d.a.bind(back)
     d.cold.push(.Open { from: cold, back, i: i.to_u32(), a: o })
+    d.pos_held = o
 }
 /// The bytes of the match in `x11`. `x14` stays.
 priv fn write_bytes(mut d: Draft, i: u64) {
-    let exit = d.exit(i)
+    let miss = d.a.label()
+    let back = d.a.label()
     d.a.load(8, HELD_REG, 8)
-    d.routine(AT_BYTES)
-    d.a.when_zero(11, exit)
+    d.a.load(11, FRAME, AT_LAST_CHUNK)
+    d.a.compare(8, 11)
+    d.a.when(NE, miss)
+    d.a.load(11, FRAME, AT_LAST_BYTES)
+    d.a.bind(back)
+    d.cold.push(.Bytes { from: miss, back, i: i.to_u32() })
 }
 /// `n` bits at bit `x13` of `x11`, in `x8`. Uses `x9`, `x10`, `x16` and `x17`.
 priv fn write_bits(mut d: Draft, n: u64, little: bool) {
@@ -2531,6 +2699,7 @@ priv fn write_keeping(mut d: Draft, to: u32) {
     d.held = NO_OPERAND
     d.set(to, 10)
     d.held = if to == held { NO_OPERAND } else { held }
+    if to == d.pos_held { d.pos_held = NO_OPERAND }
 }
 /// Whether there are `bits` left of the `x12`.
 priv fn write_enough(mut d: Draft, bits: u64, go: u32) {
@@ -2554,22 +2723,24 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
             d.a.and_mask(10, x, 7)
             d.a.compare_number(10, TAG_BOXED, 17)
             d.a.when(NE, go)
-            d.a.address(14, x)
-            d.a.mov(10, x)
-            d.a.load_byte(9, 14, 0)
+            d.forget()
+            d.a.address(HELD_REG, x)
+            if to != a { d.a.mov(10, x) }
+            d.a.load_byte(9, HELD_REG, 0)
             d.a.compare_number(9, KIND_MATCH << 4 | TAG_HEADER, 17)
             d.a.when(EQ, on)
             d.a.compare_number(9, KIND_BITS << 4 | TAG_HEADER, 17)
             d.a.when(NE, go)
             d.a.bind(begun)
-            d.a.load_two(9, 11, 14, 8)
-            d.a.load(12, 14, 24)
+            let exit = d.exit(i)
+            write_room_check(mut d, 5 + d.needs_after(i), exit)
+            d.a.load_two(9, 11, HELD_REG, 8)
+            d.a.load(12, HELD_REG, 24)
             // The interpreter must first retire an outstanding append reservation.
             d.a.address(14, 9)
             d.a.load(14, 14, 24)
             d.a.right(14, 14, 63)
             d.a.compare_number(14, 0, 17)
-            let exit = d.exit(i)
             d.a.when(NE, exit)
             d.a.add(12, 12, 11)
             d.a.number(8, header(KIND_MATCH, 4))
@@ -2577,12 +2748,40 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
             d.a.store_two(11, 12, HP, 16)
             d.a.store(11, HP, 32)
             d.a.made(10, TAG_BOXED)
+            d.a.mov(HELD_REG, HP)
             d.a.add_number(HP, HP, 40, 17)
+            if to == a { d.set(to, 10) }
             d.a.bind(on)
-            d.set(to, 10)
+            if to != a { d.set(to, 10) }
+            d.held = to
+            d.kind = KIND_MATCH
         }
         .BitsMatch { a, at, n, miss } => {
             let go = d.miss(i, miss)
+            if n == 2 && world.matches[at.to_u64()] is .AtLeast { bits: 8, unit: 1 } {
+                if world.matches[at.to_u64() + 1] is .Integer { bits: 8, how, to } && !how.signed {
+                    write_position(world, mut d, i, a)
+                    write_bytes(mut d, i)
+                    let odd = d.a.label()
+                    let done = d.a.label()
+                    d.a.load(10, 14, 0)
+                    d.a.load(9, HELD_REG, 24)
+                    d.a.sub(9, 9, 10)
+                    d.a.compare_number(9, 128, 17)
+                    d.a.when(LO, go)
+                    d.a.test_mask(10, 112)
+                    d.a.when(NE, odd)
+                    d.a.right(9, 10, 7)
+                    d.a.load_byte_at(8, 11, 9)
+                    d.a.bind(done)
+                    d.a.add_number(10, 10, 128, 17)
+                    d.a.store(10, 14, 0)
+                    d.a.left(10, 8, 4)
+                    write_keeping(mut d, to)
+                    d.cold.push(.OddByte { from: odd, back: done })
+                    return
+                }
+            }
             let reads = false
             let moves = false
             for k in at.to_u64()..at.to_u64() + n.to_u64() {
@@ -3083,11 +3282,11 @@ priv fn write_field(world: World, mut d: Draft, i: u64, a: u32, g: Field, miss: 
 
 // ---- building
 
-/// Bits that wait in `x12` until there are whole bytes to write at `x14`.
+/// Bits that wait in `x10` until there are whole bytes to write at `dest`.
 priv struct Waiting { bits: u64, known: Option<u64> }
 
-/// Adds the low `bits` of `x8`, or of a number that is known. `x9` and `x13` may change.
-priv fn write_value(mut d: Draft, mut w: Waiting, known: Option<u64>, bits: u64) {
+/// Adds the low `bits` of `x8`, or of a number that is known. `x9` may change.
+priv fn write_value(mut d: Draft, mut w: Waiting, known: Option<u64>, bits: u64, dest: u32) {
     if bits == 0 { return }
     if w.bits + bits > 64 {
         let high = 64 - w.bits
@@ -3095,21 +3294,21 @@ priv fn write_value(mut d: Draft, mut w: Waiting, known: Option<u64>, bits: u64)
         // The part that still fits, and then the rest.
         if known is .Some(k) {
             write_joined(mut d, mut w, .Some(k >> low), high)
-            write_out(mut d, mut w)
+            write_out(mut d, mut w, dest)
             write_joined(mut d, mut w, .Some(k), low)
         } else {
-            d.a.mov(13, 8)
-            d.a.right(8, 13, low.to_u32())
+            d.a.mov(9, 8)
+            d.a.right(8, 9, low.to_u32())
             write_joined(mut d, mut w, .None, high)
-            write_out(mut d, mut w)
-            d.a.mov(8, 13)
+            write_out(mut d, mut w, dest)
+            d.a.mov(8, 9)
             write_joined(mut d, mut w, .None, low)
         }
         return
     }
     write_joined(mut d, mut w, known, bits)
     // Now, because the next value may be in `x8` when it comes.
-    if w.bits == 64 { write_out(mut d, mut w) }
+    if w.bits == 64 { write_out(mut d, mut w, dest) }
 }
 priv fn low_bits(word: u64, bits: u64) -> u64 { if bits >= 64 { word } else { word & (1u64 << bits) - 1 } }
 priv fn write_joined(mut d: Draft, mut w: Waiting, known: Option<u64>, bits: u64) {
@@ -3117,51 +3316,51 @@ priv fn write_joined(mut d: Draft, mut w: Waiting, known: Option<u64>, bits: u64
         w.bits = bits
         if known is .Some(k) { w.known = .Some(low_bits(k, bits)) } else {
             w.known = .None
-            if bits == 64 { d.a.mov(12, 8) } else { d.a.field(12, 8, 0, bits.to_u32()) }
+            if bits == 64 { d.a.mov(10, 8) } else { d.a.field(10, 8, 0, bits.to_u32()) }
         }
         return
     }
     if known is .Some(k) && w.known is .Some(before) { w.known = .Some(before << bits | low_bits(k, bits)) } else {
-        if w.known is .Some(before) { d.a.number(12, before) }
+        if w.known is .Some(before) { d.a.number(10, before) }
         if known is .Some(k) { d.a.number(8, low_bits(k, bits)) } else { d.a.field(8, 8, 0, bits.to_u32()) }
-        d.a.or_left(12, 8, 12, bits.to_u32())
+        d.a.or_left(10, 8, 10, bits.to_u32())
         w.known = .None
     }
     w.bits += bits
 }
 /// Writes what waits. If that does not end with a byte, zeros follow.
-priv fn write_out(mut d: Draft, mut w: Waiting) {
+priv fn write_out(mut d: Draft, mut w: Waiting, dest: u32) {
     if w.bits == 0 { return }
     let bytes = (w.bits + 7) / 8
     let zeros = bytes * 8 - w.bits
-    if w.known is .Some(k) { d.a.number(12, k << zeros) } else if zeros > 0 { d.a.left(12, 12, zeros.to_u32()) }
+    if w.known is .Some(k) { d.a.number(10, k << zeros) } else if zeros > 0 { d.a.left(10, 10, zeros.to_u32()) }
     // First what is most significant.
     if bytes == 8 {
-        d.a.turn_long(8, 12)
-        d.a.store(8, 14, 0)
+        d.a.turn_long(8, 10)
+        d.a.store(8, dest, 0)
     } else {
         let left = bytes
         let at: u32 = 0
         for size in [4u64, 2, 1] {
             if left < size { continue }
             left -= size
-            let x: u32 = if left == 0 { 12 } else { 8 }
-            if left > 0 { d.a.right(8, 12, (left * 8).to_u32()) }
+            let x: u32 = if left == 0 { 10 } else { 8 }
+            if left > 0 { d.a.right(8, 10, (left * 8).to_u32()) }
             match size {
                 4 => {
                     d.a.turn_word(8, x)
-                    d.a.store_word(8, 14, at)
+                    d.a.store_word(8, dest, at)
                 }
                 2 => {
                     d.a.turn_half(8, x)
-                    d.a.store_half(8, 14, at)
+                    d.a.store_half(8, dest, at)
                 }
-                _ => d.a.store_byte(x, 14, at)
+                _ => d.a.store_byte(x, dest, at)
             }
             at += size.to_u32()
         }
     }
-    d.a.add_number(14, 14, bytes, 17)
+    d.a.add_number(dest, dest, bytes, 17)
     w.bits = 0
     w.known = .None
 }
@@ -3172,8 +3371,13 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
     let grows = !all.is_empty() && all[0].kind is .Append
     let fixed: u64 = 0
     let tests = false
+    let has_copy = false
     for s in all {
-        if s.kind is .Text { fixed += s.size.to_u64() * 8 }
+        if s.kind is .Text {
+            fixed += s.size.to_u64() * 8
+            if s.size > 24 { has_copy = true }
+        }
+        if s.kind is .Binary { has_copy = true }
         if s.kind is .Integer {
             fixed += built_bits(world, s) ?? 0
             if constant_word(world, s.from) is .Some(_) { continue }
@@ -3186,30 +3390,11 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
         d.a.test_mask(8, 15)
         d.a.when(NE, exit)
     }
-    // The parts that are bit strings, and in `x13` how many bytes they have together.
-    d.a.number(13, 0)
-    let parts: u32 = 0
-    for s in all {
-        if !(s.kind is .Binary) { continue }
-        d.expect(world, s.from, KIND_BITS, exit)
-        d.a.load_two(8, 11, HELD_REG, 8)
-        d.a.load(12, HELD_REG, 24)
-        d.a.or(9, 11, 12)
-        d.a.test_mask(9, 7 << 4)
-        d.a.when(NE, exit)
-        d.a.right(12, 12, 7)
-        d.a.store(11, FRAME, AT_PARTS + 16 * parts)
-        d.routine(AT_BYTES)
-        d.a.when_zero(11, exit)
-        d.a.load(9, FRAME, AT_PARTS + 16 * parts)
-        d.a.add_right(11, 11, 9, 7)
-        d.a.store_two(11, 12, FRAME, AT_PARTS + 16 * parts)
-        d.a.add(13, 13, 12)
-        parts += 1
-    }
     let ask = d.a.label()
-    if fixed > 0 { d.a.add_number(13, 13, (fixed + 7) / 8, 17) }
-    if grows {
+    let fixed_bytes = (fixed + 7) / 8
+    let fast_append = grows && !has_copy && fixed > 0 && fixed_bytes < 128
+    let dest: u32 = if fast_append { 11 } else { 14 }
+    if fast_append {
         let s = all[0]
         d.expect(world, s.from, KIND_BITS, exit)
         d.a.load_two(8, 9, HELD_REG, 8)
@@ -3218,40 +3403,106 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
         d.a.compare(8, 10)
         d.cold.push(.Ask { from: ask, i: i.to_u32(), what: ASKS_APPEND })
         d.a.when(NE, ask)
-        if s.unit > 1 {
+        if s.unit == 8 {
+            d.a.test_mask(11, 7 << 4)
+            d.a.when(NE, exit)
+        } else if s.unit > 1 {
             d.a.right(12, 11, 4)
             write_multiple(mut d, 12, s.unit, exit)
         }
-        d.a.add(12, 9, 11)
-        d.a.test_mask(12, 7 << 4)
+        d.a.add(16, 9, 11)
+        d.a.test_mask(16, 7 << 4)
         d.a.when(NE, exit)
-        d.a.right(12, 12, 7)
-        d.a.load_two(10, 14, FRAME, AT_APPEND_END)
-        d.a.compare(12, 10)
+        d.a.right(16, 16, 7)
+        d.a.load_two(10, 17, FRAME, AT_APPEND_END)
+        d.a.compare(16, 10)
         d.a.when(NE, exit)
-        d.a.add(13, 13, 12)
-        d.a.compare(13, 14)
+        d.a.add_number(10, 16, fixed_bytes, 12)
+        d.a.compare(10, 17)
         d.a.when(HI, exit)
-        // From here on it is done. The view, all but how long it is.
-        d.a.store(13, FRAME, AT_APPEND_END)
+        // Committed: update append end and build the new view.
+        d.a.store(10, FRAME, AT_APPEND_END)
         d.a.number(10, header(KIND_BITS, 3))
         d.a.store_two(10, 8, HP, 0)
         d.a.store(9, HP, 16)
-        d.a.sub(13, 13, 12)
-        d.a.load_two(14, 8, FRAME, AT_APPEND_BYTES)
-        d.a.add(14, 14, 12)
-        d.a.load(9, FRAME, AT_FRESH)
-        d.a.and(8, 8, 13)
-        d.a.add(9, 9, 8)
-        d.a.store(9, FRAME, AT_FRESH)
-        // More bits, and those the last byte does not have.
-        d.a.add_left(11, 11, 13, 7)
-        if fixed % 8 != 0 { d.a.sub_number(11, 11, (8 - fixed % 8) << 4, 17) }
+        d.a.add_number(11, 11, fixed << 4, 17)
         d.a.store(11, HP, 24)
+        // Update AT_FRESH and load destination pointer into x11 (RDX).
+        d.a.load(8, FRAME, AT_APPEND_COUNTS)
+        d.a.load(9, FRAME, AT_FRESH)
+        d.a.number(10, fixed_bytes)
+        d.a.and(8, 8, 10)
+        d.a.add(10, 9, 8)
+        d.a.store(10, FRAME, AT_FRESH)
+        d.a.load(11, FRAME, AT_APPEND_BYTES)
+        d.a.add(11, 11, 16)
     } else {
-        d.a.compare_number(13, BLOB, 17)
-        d.a.when(HS, exit)
-        write_short_chunk(mut d, i, ask, fixed)
+        // The parts that are bit strings, and in `x13` how many bytes they have together.
+        d.a.number(13, 0)
+        let parts: u32 = 0
+        for s in all {
+            if !(s.kind is .Binary) { continue }
+            d.expect(world, s.from, KIND_BITS, exit)
+            d.a.load_two(8, 11, HELD_REG, 8)
+            d.a.load(12, HELD_REG, 24)
+            d.a.or(9, 11, 12)
+            d.a.test_mask(9, 7 << 4)
+            d.a.when(NE, exit)
+            d.a.right(12, 12, 7)
+            d.a.store(11, FRAME, AT_PARTS + 16 * parts)
+            d.routine(AT_BYTES)
+            d.a.when_zero(11, exit)
+            d.a.load(9, FRAME, AT_PARTS + 16 * parts)
+            d.a.add_right(11, 11, 9, 7)
+            d.a.store_two(11, 12, FRAME, AT_PARTS + 16 * parts)
+            d.a.add(13, 13, 12)
+            parts += 1
+        }
+        if fixed > 0 { d.a.add_number(13, 13, fixed_bytes, 17) }
+        if grows {
+            let s = all[0]
+            d.expect(world, s.from, KIND_BITS, exit)
+            d.a.load_two(8, 9, HELD_REG, 8)
+            d.a.load(11, HELD_REG, 24)
+            d.a.load(10, FRAME, AT_APPEND)
+            d.a.compare(8, 10)
+            d.cold.push(.Ask { from: ask, i: i.to_u32(), what: ASKS_APPEND })
+            d.a.when(NE, ask)
+            if s.unit > 1 {
+                d.a.right(12, 11, 4)
+                write_multiple(mut d, 12, s.unit, exit)
+            }
+            d.a.add(12, 9, 11)
+            d.a.test_mask(12, 7 << 4)
+            d.a.when(NE, exit)
+            d.a.right(12, 12, 7)
+            d.a.load_two(10, 14, FRAME, AT_APPEND_END)
+            d.a.compare(12, 10)
+            d.a.when(NE, exit)
+            d.a.add(13, 13, 12)
+            d.a.compare(13, 14)
+            d.a.when(HI, exit)
+            // From here on it is done. The view, all but how long it is.
+            d.a.store(13, FRAME, AT_APPEND_END)
+            d.a.number(10, header(KIND_BITS, 3))
+            d.a.store_two(10, 8, HP, 0)
+            d.a.store(9, HP, 16)
+            d.a.sub(13, 13, 12)
+            d.a.load_two(14, 8, FRAME, AT_APPEND_BYTES)
+            d.a.add(14, 14, 12)
+            d.a.load(9, FRAME, AT_FRESH)
+            d.a.and(8, 8, 13)
+            d.a.add(9, 9, 8)
+            d.a.store(9, FRAME, AT_FRESH)
+            // More bits, and those the last byte does not have.
+            d.a.add_left(11, 11, 13, 7)
+            if fixed % 8 != 0 { d.a.sub_number(11, 11, (8 - fixed % 8) << 4, 17) }
+            d.a.store(11, HP, 24)
+        } else {
+            d.a.compare_number(13, BLOB, 17)
+            d.a.when(HS, exit)
+            write_short_chunk(mut d, i, ask, fixed)
+        }
     }
     let w = Waiting { bits: 0, known: .None }
     let part: u32 = 0
@@ -3262,14 +3513,14 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
                 d.a.add_number(8, 8, s.from.to_u64(), 17)
                 d.a.number(10, s.size.to_u64())
                 d.routine(AT_COPY)
-            } else { for k in 0..s.size.to_u64() { write_value(mut d, mut w, .Some(world.strings[s.from.to_u64() + k].to_u64()), 8) } }
+            } else { for k in 0..s.size.to_u64() { write_value(mut d, mut w, .Some(world.strings[s.from.to_u64() + k].to_u64()), 8, dest) } }
             .Integer => {
                 let bits = built_bits(world, s) ?? 0
                 if bits == 0 { continue }
                 if constant_word(world, s.from) is .Some(k) {
                     let value = k >> 4 | (if k >> 63 == 0 { 0 } else { 0xf000_0000_0000_0000 })
                     if s.little { value = low_bits(value, bits).swap_bytes() >> (64 - bits) }
-                    write_value(mut d, mut w, .Some(value), bits)
+                    write_value(mut d, mut w, .Some(value), bits, dest)
                 } else {
                     let x = d.get(world, s.from, 8)
                     d.a.signed_right(8, x, 4)
@@ -3277,11 +3528,11 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
                         d.a.turn_long(8, 8)
                         if bits < 64 { d.a.right(8, 8, (64 - bits).to_u32()) }
                     }
-                    write_value(mut d, mut w, .None, bits)
+                    write_value(mut d, mut w, .None, bits, dest)
                 }
             }
             .Binary => {
-                write_out(mut d, mut w)
+                write_out(mut d, mut w, dest)
                 d.a.load_two(8, 10, FRAME, AT_PARTS + 16 * part)
                 d.routine(AT_COPY)
                 part += 1
@@ -3289,7 +3540,7 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
             _ => {}
         }
     }
-    write_out(mut d, mut w)
+    write_out(mut d, mut w, dest)
     d.a.made(10, TAG_BOXED)
     d.a.add_number(HP, HP, 32, 17)
     d.set(to, 10)
@@ -3430,6 +3681,21 @@ priv fn write_cold(world: World, mut d: Draft, c: Cold) {
                 d.a.left(8, 8, 64 - bits)
                 d.a.turn_long(8, 8)
             }
+            d.a.jump(back)
+        }
+        .OddByte { from, back } => {
+            d.a.bind(from)
+            d.a.right(13, 10, 4)
+            d.a.number(16, 8)
+            d.routine(AT_BITS)
+            d.a.left(10, 13, 4)
+            d.a.jump(back)
+        }
+        .Bytes { from, back, i } => {
+            d.a.bind(from)
+            d.routine(AT_BYTES)
+            let exit = d.exit(i.to_u64())
+            d.a.when_zero(11, exit)
             d.a.jump(back)
         }
         .Export { from, i, arity, words } => {

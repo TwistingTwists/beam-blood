@@ -111,9 +111,9 @@ fn CodeMemory.begins(m: CodeMemory, at: u64) -> bool {
 /// `most_x` is the highest X register in it, and `targets` are its exports.
 priv fn compile_module(mut vm: Vm, unit: u32, move ops: Vec<Op>, most_x: u32, targets: [(u32, u32)], lambdas: [Lambda]) {
     note_inline(mut vm.world, vm.core)
-    let (start, functions, functions_end) = {
+    let (start, functions, functions_end, lambda_base) = {
         let m = vm.world.modules[unit.to_u64()]
-        (m.code, m.functions, m.functions_end)
+        (m.code, m.functions, m.functions_end, m.lambdas)
     }
     let checked = check_prepared(vm.world, start, ops, functions, functions_end, most_x, targets, lambdas)
     if !checked.good {
@@ -121,7 +121,7 @@ priv fn compile_module(mut vm: Vm, unit: u32, move ops: Vec<Op>, most_x: u32, ta
         vm.core.distrust = true
         return
     }
-    let made = write_module(vm.world, start, ops, functions, functions_end, checked, std.os.host_cpu())
+    let made = write_module_with(vm.world, start, ops, functions, functions_end, checked, std.os.host_cpu(), lambda_base, lambdas)
     if made.entries.is_empty() { return }
     vm.world.jit.ready.push(Ready { unit, made: move made })
 }
@@ -247,6 +247,7 @@ priv fn serve_between(world: World, mut core: Core, mut p: Process, pc: u32, all
     put_position(mut core, mut p.heap)
     put_bytes(mut core, mut p)
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    core.frame[(AT_LAST_CHUNK / 8).to_u64()] = 0
     core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     p.cp = (core.frame[(AT_CP / 8).to_u64()] >> 4).to_u32()
     let next = serve(world, mut core, mut p, pc, allowed)
@@ -308,8 +309,8 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
         .CallExternalLast { export, words } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .Some(words), true, allowed)
         .Apply { arity } => serve_named(world, mut core, mut p, arity, pc, .None, allowed)
         .ApplyLast { arity, words } => serve_named(world, mut core, mut p, arity, pc, .Some(words), allowed)
-        .CallFun { fun, arity } => serve_fun(world, mut core, mut p, if fun & 3 == IN_X { Term { word: core.x[(fun >> 2).to_u64() & 1023] } } else { get(world, core, p, fun) }, arity, pc, .None, allowed)
-        .CallFunLast { fun, arity, words } => serve_fun(world, mut core, mut p, if fun & 3 == IN_X { Term { word: core.x[(fun >> 2).to_u64() & 1023] } } else { get(world, core, p, fun) }, arity, pc, .Some(words), allowed)
+        .CallFun { fun, arity, .. } => serve_fun(world, mut core, mut p, if fun & 3 == IN_X { Term { word: core.x[(fun >> 2).to_u64() & 1023] } } else { get(world, core, p, fun) }, arity, pc, .None, allowed)
+        .CallFunLast { fun, arity, words, .. } => serve_fun(world, mut core, mut p, if fun & 3 == IN_X { Term { word: core.x[(fun >> 2).to_u64() & 1023] } } else { get(world, core, p, fun) }, arity, pc, .Some(words), allowed)
         .IsSame { a, b, miss } => if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
         .IsNotSame { a, b, miss } => if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { miss } else { pc + 1 }
         .IsEqual { a, b, miss } => if equal_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
@@ -441,6 +442,7 @@ priv fn put_bytes(mut core: Core, mut p: Process) {
         }
         core.frame[(AT_APPEND / 8).to_u64()] = 0
         core.frame[(AT_CHUNK / 8).to_u64()] = 0
+        core.frame[(AT_LAST_CHUNK / 8).to_u64()] = 0
         core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     }
     if core.frame[(AT_BYTES_ROOM / 8).to_u64()] != 0 {
@@ -449,6 +451,7 @@ priv fn put_bytes(mut core: Core, mut p: Process) {
         if left < 64 { core.frame[FRAME_NEEDS_BYTES] = 8 }
         let small = left <= 64
         p.heap.own.bytes.truncate(end)
+        core.frame[(AT_LAST_CHUNK / 8).to_u64()] = 0
         if small {
             core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
             return

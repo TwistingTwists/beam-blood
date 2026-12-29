@@ -358,7 +358,7 @@ priv fn translate(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8]) fails {
             let n = l.out.code.len()
             // What a function does last is a call that needs no frame, also if it calls a fun. The two steps stay, because
             // something else may lead there.
-            if made is .Return && n >= 2 && l.out.code[n - 1] is .Deallocate { words } && l.out.code[n - 2] is .CallFun { fun, arity } { l.out.code[n - 2] = .CallFunLast { fun, arity, words } }
+            if made is .Return && n >= 2 && l.out.code[n - 1] is .Deallocate { words } && l.out.code[n - 2] is .CallFun { fun, arity, to } { l.out.code[n - 2] = .CallFunLast { fun, arity, words, to } }
             // A multiply followed by an add into the same register reports the product first.
             if previous == 125 && opcode == 125 && made is .Add { a, b, to, miss: RAISE } && b == to {
                 if l.out.code[n - 1] is .Whole { what: .Multiply, to: product, miss: 0, .. } && product == b {
@@ -908,7 +908,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         74 => .NoCase { a: value(mut vm, mut l, file)? }
         75 => {
             let arity = small_number(mut l)?
-            .CallFun { fun: arity << 2 | IN_X, arity }
+            .CallFun { fun: arity << 2 | IN_X, arity, to: 0 }
         }
         77 => type_test(mut vm, mut l, file, .Function)?
         78 => {
@@ -1117,9 +1117,12 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             segments(mut vm, mut l, file, to, f)?
         }
         178 => {
-            let _ = take(mut l)?
+            let to = match take(mut l)? {
+                .Label(n) => if n > 0 && n < l.labels.len() { l.labels[n] } else { 0 }
+                _ => 0
+            }
             let arity = small_number(mut l)?
-            .CallFun { fun: value(mut vm, mut l, file)?, arity }
+            .CallFun { fun: value(mut vm, mut l, file)?, arity, to }
         }
         180 => .NoRecord { a: value(mut vm, mut l, file)? }
         181 => {

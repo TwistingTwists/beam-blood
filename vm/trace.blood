@@ -97,7 +97,15 @@ priv fn stack_trace(world: World, core: Core, mut h: Heap, raw: Term) -> Term {
     if h.is_tuple(raw) && h.size(raw) == 2 { return stack_trace(world, core, mut h, h.field(raw, 1)) }
     if !(h.is_tuple(raw) && h.size(raw) == 3) { return raw }
     let entries: Vec<Term> = []
-    if !h.field(raw, 1).is_nil() { entries.push(h.field(raw, 1)) }
+    let top = h.field(raw, 1)
+    if !top.is_nil() {
+        if h.is_tuple(top) && h.size(top) == 5 {
+            let module = h.field(top, 0).as_atom() ?? 0
+            let cause = h.field(top, 3).as_atom()
+            let about = error_info(world, core, mut h, module, cause)
+            entries.push(h.tuple([h.field(top, 0), h.field(top, 1), h.field(top, 2), about]))
+        } else { entries.push(top) }
+    }
     let places = h.items(h.field(raw, 2)) ?? []
     for t in places {
         let pc = (t.word >> 4).to_u32()
