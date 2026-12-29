@@ -5,3 +5,6 @@ Copyright © 1991-2026 Unicode, Inc., which are under the Unicode License V3. Se
 
 Bloom follows the behaviour and design of Erlang/OTP,
 licensed under the Apache License, Version 2.0. No Erlang/OTP code was copied.
+
+The idea of keeping design principles and measurable goals together comes from
+public posts 2137630422595231887 and 2137749795133354178.

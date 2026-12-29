@@ -2,6 +2,21 @@
 # OTP28 and OTP29 name the bin directories; they default to the installations of mise.
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-${TMPDIR:-/tmp}/vm-terms}
+# compile_compare.py times compile.sh, including this file. Use only shell
+# builtins for its guard and keep its single-value stdout protocol intact.
+case ${0##*/} in
+  compile.sh)
+    case ${BLOOM_EXPERIMENT-} in
+      '') [ "${BLOOM_JIT-off}" = off ] || {
+            echo 'Set BLOOM_JIT to off or supply BLOOM_EXPERIMENT.' >&2
+            exit 1
+          };;
+      [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) echo 'Invalid BLOOM_EXPERIMENT label.' >&2; exit 1;;
+      *) printf '# EXPERIMENT %s\n' "$BLOOM_EXPERIMENT" >&2;;
+    esac;;
+  pairs.sh) "$HERE/../../../scripts/gate.py" --mixed || exit 1;;
+  *) "$HERE/../../../scripts/gate.py" || exit 1;;
+esac
 otp() {
   case $1 in
     28) OTPBIN=${OTP28:-$HOME/.local/share/mise/installs/erlang/28.5/bin};;
