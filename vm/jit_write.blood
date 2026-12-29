@@ -116,6 +116,9 @@ priv const AT_CALL: u32 = 512
 priv const AT_CALL_END: u32 = 520
 /// Private to a loan, invalidated with AT_CHUNK before any change to the backing bytes.
 priv const AT_BINARY_TABLE: u32 = 528
+/// The scheduler's table of immutable long binaries, and its index mask.
+priv const AT_SEALED: u32 = 9368
+priv const AT_SEALED_MASK: u32 = 9376
 priv const BINARY_PLACES: u64 = 2048
 priv const AT_PUT: u32 = 704
 /// One missing atom key. The running Core writes it in get/1 and reads it here.
@@ -1183,6 +1186,15 @@ priv fn write_truth(mut d: Draft, to: u32, condition: u32) {
     d.set(to, 10)
 }
 
+/// Heap.binary_part gives a view of a writer a separate holder, even
+/// when the view spans the whole binary. Leave that work to the built-in.
+priv fn check_part_chunk(mut d: Draft, chunk: u32, exit: u32) {
+    d.a.address(14, chunk)
+    d.a.load(14, 14, 24)
+    d.a.compare_number(14, 0, 17)
+    d.a.when(LT, exit)
+}
+
 /// One of [[INLINE]]. Whatever is unusual about its arguments is left to the interpreter.
 priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u32, c: u32, to: u32) {
     let exit = d.exit(i)
@@ -1480,6 +1492,7 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.left(12, n, 3)
             d.a.number(8, header(KIND_BITS, 3))
             d.a.load(9, HELD_REG, 8)
+            check_part_chunk(mut d, 9, exit)
             d.a.store_two(8, 9, HP, 0)
             d.a.store_two(11, 12, HP, 16)
             d.a.made(10, TAG_BOXED)
@@ -1696,6 +1709,26 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.mov(0, 13)
             d.forget()
         }
+        "at" => {
+            // A byte index and the length in bytes, both still tagged.
+            // Leave unaligned views to byte_at, with both arguments intact.
+            d.expect(world, a, KIND_BITS, exit)
+            d.a.test_mask(1, 15)
+            d.a.when(NE, exit)
+            d.a.load_two(12, 13, HELD_REG, 16)
+            d.a.or(10, 12, 13)
+            d.a.test_mask(10, 7 << 4)
+            d.a.when(NE, exit)
+            d.a.right(10, 13, 3)
+            d.a.compare(1, 10)
+            d.a.when(HS, exit)
+            write_bytes(mut d, i)
+            d.a.right(12, 12, 7)
+            d.a.add_right(12, 12, 1, 4)
+            d.a.load_byte_at(8, 11, 12)
+            d.a.left(0, 8, 4)
+            d.forget()
+        }
         "split_binary" => {
             d.expect(world, a, KIND_BITS, exit)
             d.a.test_mask(1, 15)
@@ -1706,6 +1739,7 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.when(HI, exit)
             // Two views and their tuple, including any last partial byte.
             d.a.load_two(9, 10, HELD_REG, 8)
+            check_part_chunk(mut d, 9, exit)
             d.a.left(11, 1, 3)
             d.a.number(8, header(KIND_BITS, 3))
             d.a.store_two(8, 9, HP, 0)
