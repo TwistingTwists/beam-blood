@@ -175,6 +175,14 @@ priv fn install_data(mut vm: Vm) {
     vm.native(m, "is_port", 1, is_port)
     vm.native(m, "is_reference", 1, is_reference)
     vm.native(m, "is_tuple", 1, is_tuple)
+    if vm.world.release != "28" {
+        vm.native(m, "is_record", 1, any_record)
+        vm.native("records", "get", 2, record_get)
+        vm.native("records", "get_module", 1, record_module)
+        vm.native("records", "get_name", 1, record_name)
+        vm.native("records", "is_exported", 1, record_exported)
+        vm.native("records", "get_field_names", 1, record_fields)
+    }
     vm.native(m, "is_record", 2, is_record)
     vm.native(m, "is_record", 3, is_record_of)
     vm.native(m, "is_map_key", 2, native_is_map_key)
@@ -262,12 +270,14 @@ priv fn is_reference(world: World, mut core: Core, mut p: Process, move a: Args)
 priv fn is_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_tuple(a.a))) }
 priv fn is_record(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.b.is_atom() { return .None }
+    if p.heap.is_kind(a.a, KIND_RECORD) { return .Some(truth(p.heap.field(a.a, 1) == a.b)) }
     .Some(truth(p.heap.is_tuple(a.a) && p.heap.size(a.a) > 0 && p.heap.field(a.a, 0).word == a.b.word))
 }
 priv fn is_record_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.b.is_atom() { return .None }
-    // Since OTP 29 this asks for a native record, `is_record(Term, Module, Name)`, and there are none here.
-    if a.c.is_atom() && std.text.cmp(world.release, "29") != .Less { return .Some(truth(false)) }
+    if a.c.is_atom() && std.text.cmp(world.release, "29") != .Less {
+        return .Some(truth(p.heap.is_kind(a.a, KIND_RECORD) && p.heap.field(a.a, 0) == a.b && p.heap.field(a.a, 1) == a.c))
+    }
     let n = a.c.as_small()?.to_u64()
     .Some(truth(n > 0 && p.heap.is_tuple(a.a) && p.heap.size(a.a) == n && p.heap.field(a.a, 0).word == a.b.word))
 }
@@ -320,6 +330,7 @@ priv fn native_make_tuple_with(world: World, mut core: Core, mut p: Process, mov
 priv fn native_append_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_tuple(a.a) { return .None }
     let n = p.heap.size(a.a)
+    if n >= MAX_TUPLE { return .None }
     let t = p.heap.begin(KIND_TUPLE, n + 1)
     for i in 0..n { p.heap.push(p.heap.field(a.a, i)) }
     p.heap.push(a.b)
@@ -347,7 +358,17 @@ priv fn native_tuple_to_list(world: World, mut core: Core, mut p: Process, move 
     for i in 0..p.heap.size(a.a) { items.push(p.heap.field(a.a, i)) }
     .Some(p.heap.list(items, NIL))
 }
-priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple(p.heap.items(a.a)?)) }
+priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = p.heap.length(a.a)?
+    if n > MAX_TUPLE { return .None }
+    let tuple = p.heap.begin(KIND_TUPLE, n)
+    let list = a.a
+    while list.is_cons() {
+        p.heap.push(p.heap.head(list))
+        list = p.heap.tail(list)
+    }
+    .Some(tuple)
+}
 
 priv fn native_append(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.list(p.heap.items(a.a)?, a.b)) }
 

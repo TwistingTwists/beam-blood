@@ -96,9 +96,9 @@ A restart exactly `window` ago counts in both. Differences that remain:
 
 ## Random runs
 
-Three campaigns of 4,000 cases with 80 host operations each: 960,000 operations, 186,880 turns, 66,436 endings and
-1,200,727 trace entries, each compared with the oracle. Seeds 1,000,000, 2,000,000 and 3,000,000. `verify` runs
-case `i` on seed + `i`, so seeds closer together than 4,000 would repeat the same cases.
+Three campaigns of 4,000 cases with 80 host operations each cover 960,000 operations, 184,193 turns,
+65,369 endings and 1,192,506 trace entries. Each entry is compared with the oracle. Blood 0.0.25
+`verify` mixes each campaign seed (1,000,000, 2,000,000 and 3,000,000) before deriving the trial seeds.
 
 Operations are spawn, send, post, monitor, demonitor, kill, receive, clock and run. Messages carry up to
 four orders of the same kinds for the actor that gets them, and may tell it to stop, fail or keep working.

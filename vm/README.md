@@ -341,16 +341,20 @@ Known, and not hidden by the tests above:
 - **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
   module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
-- **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
+- **Distribution is partial.** OTP's TCP setup and authentication run unmodified. Pass-through ETF frames support
+  peer startup, monitored RPC, remote file IO and release commands between Blood VMs on loopback. Remote links,
+  distributed spawn options, monitor cancellation, node subscription details and flow control need further work.
+  Keep this experimental runtime on an isolated network with trusted peers.
 - **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another
-  hash. Smaller ones have the order of the BEAM, in which an atom comes before those that were made later. So do tables without an order: `ets:tab2list/1`
-  and all that is built on it, such as `digraph`, answer in this VM's own.
+  hash. Smaller ones have the order of the BEAM, in which an atom comes before those that were made later. Complete scans of small ETS sets with atom keys use OTP's initial
+  256 buckets for `ets:select/2` and `digraph`. Limited scans, larger sets and other key types retain the VM's order.
 - **Local time in an hour that exists twice, or not at all**, is taken for standard time. What the BEAM answers there comes from the C
   library of the system.
 - **Sizes and reductions are this VM's own.** What `process_info/2` says about memory and work is measured, but in other units than the
   BEAM's.
-- **Native records**, new in OTP 29, do not exist. Asking whether a term is one works and says no, which `io_lib` relies on. A
-  module that makes or reads one is refused. OTP and Elixir have none.
+- **Native records** have a scanned heap representation and ETF encoding. OTP 29 local construction, inspection and
+  field reads are exercised by `compat/regressions/peer_records.erl`. Dynamic creation, imported definitions, record
+  upgrades and exact hash parity remain unverified or incomplete.
 - A compiled pattern of `binary:compile_pattern/1` is a tuple that shows its contents, and `term_to_binary` with `local` marks
   its result with a fixed number.
 - A damaged module that loads may stop the whole VM with a fault or a trap when run. The BEAM does not check modules
@@ -377,3 +381,66 @@ Known, and not hidden by the tests above:
 | `packets.blood` | `erlang:decode_packet/3`, and the packets of sockets |
 | `*_tests.blood` | Tests of single parts. `link_tests.blood` goes through all orders in which two processes can link and unlink |
 | `cli/` | The host: reads files and clocks, runs programs, prints the result |
+
+### Peer and record regression
+
+Compile once with OTP 29 and run the same module on each named VM. Use separate EPMD ports and a host name
+that resolves to loopback on the test machine. Both nodes need the same cookie. The probe checks a native
+record, digraph traversal, peer startup, monitored RPC, a tagged monitor and peer shutdown.
+
+```sh
+work=$(mktemp -d)
+erlc -o "$work" compat/regressions/peer_records.erl
+ERL_EPMD_ADDRESS=127.0.0.1 ERL_EPMD_PORT=14678 erl -sname fixture -pa "$work" -noshell -s peer_records run -s init stop
+```
+
+### Optional native integer code
+
+In a private build tree with stock OTP 29 and Bun, run
+`bun scripts/beam-aot.ts INPUT.beam > native.txt`. After a successful exit,
+copy native.txt to vm/aot.blood and rebuild vm.cli.main. Use trusted inputs.
+`--scan DIR` counts candidates without generating code. The default file
+registers no native functions.
+
+The generator recognizes two-arm integer functions starting with one or
+more greater-than-or-equal tests, moves, addition, subtraction and local
+self calls. It folds register moves at compile time and emits direct native
+recursion or a loop for a frame-free tail call. Before instruction refinement,
+the loader checks the translated operations, operands, constants and branch
+targets. Matching is structural, so a renamed module can reuse a compiled
+body. No BEAM file is rewritten.
+
+The generated code accepts only signed 60-bit small integers. A failed guard,
+overflow or incomplete recursive evaluation discards the speculative result
+and its reduction count. Recursive trials are limited to 64 nested calls and
+the current reduction budget. Tail loops return live arguments at the budget
+boundary. Successful evaluations reproduce the stack capacity that process_info
+can observe. Tracing detours use the original test. --plain disables binding.
+
+Use scripts/bench-aot.ts with the integration runner for the benchmark and
+guard cases in bench/vm/aot_probe.erl. Also run compat/inside/run.py against
+the candidate. Whole-function coverage is limited. A recursive side exit can
+repeat work, and there is no dynamic JIT.
+
+### Hot blocks in AOT builds
+
+The loader recognizes an unsigned byte match after a match start, optionally
+with a saved offset. ReadByte keeps the failure PCs, handles unaligned input,
+and saves the position even on a short read. ReadRun combines a byte range,
+an increment and a self tail call when the four X registers are distinct.
+It advances by at most the remaining reductions. Pending collections, tracing
+detours, overflow and unaligned input take the ordinary one-byte path.
+
+scripts/math-blocks.ts lowers two to four straight-line arithmetic operations
+starting with multiplication to Blood. It matches exact register and constant
+operands before refinement. Native intermediate results are checked before
+writing any X registers. A failed check restarts at the original multiply.
+No opcode after the first is removed, so branches can enter the middle.
+
+Use scripts/profile-blocks.ts OUT from the source root for an instrumented
+VM and pass --stats to OUT. The table counts entries into the fast dispatch
+loop per PC with a minimum of 100 hits. It does not count every instruction
+inside a fused block. Use only on fixed modules without code reload, because
+a reused PC would share a counter. Time uninstrumented binaries separately.
+bench/vm/block_probe.erl checks short inputs, offsets, overflow, type errors
+and budget crossings and exercises OTP json and uri_string.

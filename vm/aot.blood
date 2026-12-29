@@ -1,0 +1,9 @@
+/// Default build with no precompiled functions. scripts/beam-aot.ts replaces this
+/// file in a private build tree only. No executable memory or runtime code loading.
+namespace vm
+
+priv fn bind_compiled(mut pages: Pages, base: Corner) {}
+priv fn run_compiled(id: u32, mut core: Core, mut peak: u32, mut fuel: u32) -> i64 { NATIVE_EXIT }
+priv fn run_math_block(id: u32, mut core: Core) -> u32 { 0 }
+
+priv fn native_loops() -> bool { false }

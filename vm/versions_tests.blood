@@ -1559,3 +1559,12 @@ test "I13 abort retries a dynamic erlang:apply/3 that had paused" {
     reload_retry_apply("three")
     reload_retry_apply("three_last")
 }
+
+test "I3 sparse label numbering preserves exported function targets" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let bytes = reload_plain_bytes()
+    // The Code header at 264 reserves more labels than fit in the instruction stream.
+    bytes[278] = 4
+    let .Ok(_) = try rt.engine.load(bytes, "") else { assert false; return }
+    reload_public_tag(mut rt, "d")
+}

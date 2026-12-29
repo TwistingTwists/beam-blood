@@ -1,8 +1,8 @@
 functions	stage	what it is about
-erlang:dist_* erts_internal:create_dist_channel/3 erts_internal:abort_pending_connection/2 erts_internal:new_connection/1 erts_internal:get_dflags/0 erts_debug:dist_ext_to_term/2	0.6	Distribution
+erlang:dist_* erts_debug:dist_ext_to_term/2	0.6	Distribution
 erts_internal:dirty_process_handle_signals/1 erts_internal:request_system_task/4 erts_debug:dirty*	0.5	Dirty schedulers
 erlang:trace* erlang:seq_trace* erts_internal:trace* erlang:system_profile/* erts_internal:system_monitor/* erts_debug:breakpoint/2 erl_debugger:* erts_internal:notify_breakpoint_hit/3	0.6, rung 2	Tracing, profiling, debugging
-records:* erlang:is_record/1	0.6, rung 2	Native records of OTP 29
+records:create/4 records:update/4 records:get_definition/2	0.6, rung 2	Native records of OTP 29
 erts_debug:lcnt_* erts_debug:instructions/0 erts_debug:interpreter_size/0 erts_debug:disassemble/1 erts_debug:map_info/1 erts_debug:unaligned_bitstring/2 erts_debug:size_shared/1 erts_debug:copy_shared/2	0.6, rung 2	How the BEAM is built. Only its own test suites ask, and each suite decides whether it applies
 erts_internal:ets_super_user/1 erts_internal:ets_raw_first/1 erts_internal:ets_raw_next/2 erts_internal:ets_lookup_binary_info/2	never	Parts of `ets:info(T, binary)`, which is one function here
 erts_internal:group_leader/3	never	`erlang:group_leader/2` calls it when `group_leader/2` cannot do it alone. Here it always can

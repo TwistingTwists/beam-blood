@@ -199,6 +199,16 @@ matched(Bits, B) -> case B of <<X:Bits, _/bits>> -> {X rem 1000003, X =:= 0}; _ 
 %% ---- what programs such as Elixir ask of the system when they begin
 
 asked() ->
+    %% Native package selection needs the CPU and OS. Darwin release suffixes vary by donor.
+    say(asked, system_architecture, fun() ->
+        Arch = erlang:system_info(system_architecture),
+        {lists:takewhile(fun(C) -> C =/= $- end, Arch),
+         string:find(Arch, "linux") =/= nomatch, string:find(Arch, "darwin") =/= nomatch}
+    end),
+    [say(asked, {nodes, Kind, I}, fun() -> nodes(Kind, Options) end)
+     || Kind <- [this, visible], {I, Options} <- lists:enumerate([
+         #{}, #{node_type => false}, #{connection_id => true}, #{unknown => true},
+         #{node_type => true, unknown => false}, #{1 => false}, #{connection_id => bad}])],
     [say(asked, What, fun() -> erlang:system_info(What) end) || What <- [endian, smp_support, threads, port_tasks, kernel_poll, eager_check_io, cpu_quota, debug_compiled,
         ets_always_compress, lock_checking, lock_counting, io_thread, break_ignored, decentralized_counter_groups_map, multi_scheduling_blockers, unknown_to_all]],
     %% These say how many there are, which each system may decide.

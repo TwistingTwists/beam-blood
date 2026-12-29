@@ -64,7 +64,7 @@ priv fn show_one(world: World, core: Core, h: Heap, t: Term, mut out: Vec<u8>, m
     }
     match h.kind(t) {
         KIND_FLOAT => out.push_bytes(shortest(h.float_value(t)))
-        KIND_TUPLE => {
+        KIND_TUPLE | KIND_RECORD => {
             out.push(123)
             todo.push(.Text("}"))
             let i = h.size(t)

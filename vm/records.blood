@@ -1,0 +1,87 @@
+namespace vm
+
+/// Scanned by the collector like a tuple. The first three terms are the
+/// defining module, record name and export flag, followed by key/value pairs.
+priv const KIND_RECORD: u64 = 5
+
+priv fn record_value(h: Heap, r: Term, key: Term) -> Option<Term> {
+    if !h.is_kind(r, KIND_RECORD) { return .None }
+    for i in 0..(h.size(r) - 3) / 2 {
+        if h.field(r, 3 + 2 * i) == key { return .Some(h.field(r, 4 + 2 * i)) }
+    }
+    .None
+}
+
+priv fn record_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    record_value(p.heap, a.b, a.a)
+}
+priv fn record_module(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_RECORD) { return .None }
+    .Some(p.heap.field(a.a, 0))
+}
+priv fn record_name(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_RECORD) { return .None }
+    .Some(p.heap.field(a.a, 1))
+}
+priv fn record_exported(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_RECORD) { return .None }
+    .Some(p.heap.field(a.a, 2))
+}
+priv fn record_fields(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_RECORD) { return .None }
+    let keys: Vec<Term> = []
+    for i in 0..(p.heap.size(a.a) - 3) / 2 { keys.push(p.heap.field(a.a, 3 + 2 * i)) }
+    .Some(p.heap.list(keys, NIL))
+}
+priv fn any_record(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(truth(p.heap.is_kind(a.a, KIND_RECORD)))
+}
+
+/// Resolve defaults once at load time. Values supplied by the instruction
+/// can be registers, so retain operand numbers until the process runs it.
+priv fn put_record(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadError } {
+    let miss = place(mut l)?
+    let .Atom(id) = take(mut l)? else { fail wrong(l) }
+    let src = value(mut vm, mut l, file)?
+    let to = value(mut vm, mut l, file)?
+    let _ = number(mut l)?
+    let n = list_length(mut l)?
+    if n % 2 != 0 { fail wrong(l) }
+    let supplied: Map<u64, u32> = Map.new()
+    for _ in 0..n / 2 {
+        let .Atom(key) = take(mut l)? else { fail wrong(l) }
+        let v = value(mut vm, mut l, file)?
+        let _ = supplied.insert(key, v)
+    }
+    for i in 0..l.records.len() {
+        if l.records[i][0] != beam.Operand.Atom(id) { continue }
+        let at = l.base.lists + l.out.lists.len().to_u32()
+        let module = constant(mut vm, mut l, atom(l.module))
+        let name = constant(mut vm, mut l, atom(l.atoms[id - 1]))
+        let .Atom(flag) = l.records[i][1] else { fail wrong(l) }
+        let exported = constant(mut vm, mut l, atom(l.atoms[flag - 1]))
+        l.out.lists.push(module)
+        l.out.lists.push(name)
+        l.out.lists.push(exported)
+        let fields = (l.records[i].len() - 3) / 2
+        for j in 0..fields {
+            let .Atom(k) = l.records[i][3 + 2 * j] else { fail wrong(l) }
+            let key = constant(mut vm, mut l, atom(l.atoms[k - 1]))
+            l.out.lists.push(key)
+            if supplied.lookup(k) is .Some(v) {
+                l.out.lists.push(v)
+                supplied.remove(k)
+                l.out.lists.push(1)
+            } else {
+                let x = l.records[i][4 + 2 * j]
+                let t = if x is .Unsigned(0) { atom(UNDEFINED) } else { constant_term(mut l, x, file)? }
+                let v = constant(mut vm, mut l, t)
+                l.out.lists.push(v)
+                l.out.lists.push(0)
+            }
+        }
+        if supplied.len() != 0 { fail wrong(l) }
+        return .PutRecord { at, n: fields.to_u32(), src, to, miss }
+    }
+    fail wrong(l)
+}

@@ -400,6 +400,26 @@ priv fn rows_by_key(world: World, atoms: Atoms, mut h: Heap, t: Table, s: Spec) 
     .Some(move rows)
 }
 
+/// OTP hash sets start with 256 buckets. Selection prepends each match, so
+/// higher buckets come first and collisions recover insertion order. Only
+/// reorder complete scans here. Limited scans must preserve their cursor.
+priv fn atom_bucket_rows(atoms: Atoms, mut h: Heap, t: Table) -> Option<Vec<u32>> {
+    if !(t.kind is .Set) || t.rows.len() > 256 { return .None }
+    let order: Vec<(u32, u32)> = []
+    for i in 0..t.rows.len() {
+        if !(t.rows[i].state is .Live) { continue }
+        let mark = h.mark()
+        let name = part(mut h, t.rows[i].data, t.key).as_atom()
+        h.rewind(mark)
+        let bucket = (atom_hash(atoms.name(name?)) >> 1) & 255
+        order.push((bucket, i.to_u32()))
+    }
+    order.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { y.0.cmp(x.0) } }
+    let rows: Vec<u32> = []
+    for entry in order { rows.push(entry.1) }
+    .Some(move rows)
+}
+
 /// Runs the specification on one row and does what is to be done with it.
 priv fn visit(world: World, mut core: Core, mut p: Process, mut t: Table, s: Spec, mut a: Attempt, mut w: Walk, row: u32) {
     w.seen += 1
@@ -430,6 +450,9 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
     let t = std.mem.replace(mut core.tables.all[i], Table.new())
     let a = Attempt.new(s)
     let few = rows_by_key(world, core.atoms, mut p.heap, t, s)
+    if few is .None && w.purpose is .Collect && w.most == std.u64.MAX {
+        few = atom_bucket_rows(core.atoms, mut p.heap, t)
+    }
     if few is .Some(rows) {
         for row in rows { visit(world, mut core, mut p, mut t, s, mut a, mut w, row) }
         // The newest come first then, and programs use this to ask for the last one of a key.

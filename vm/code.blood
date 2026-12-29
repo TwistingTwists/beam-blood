@@ -9,6 +9,10 @@ priv const IN_X: u32 = 0
 priv const IN_Y: u32 = 1
 priv const IN_CONSTANTS: u32 = 2
 
+// Outside the signed 60-bit range of an unboxed Erlang small integer.
+priv const NATIVE_EXIT: i64 = 576_460_752_303_423_488
+priv const NATIVE_RESUME: i64 = 576_460_752_303_423_489
+
 // The first instructions belong to no module.
 
 /// A failure goes here. It is 0 because that is also where a test goes that must not fail.
@@ -82,6 +86,8 @@ priv enum Op {
 
     Jump { to: u32 },
     IsLess { a: u32, b: u32, miss: u32 },
+    // Validated, non-allocating native function. Keep its first test for side exits.
+    Compiled { id: u32, home: u32, a: u32, b: u32, miss: u32, exact: bool },
     IsAtLeast { a: u32, b: u32, miss: u32 },
     IsEqual { a: u32, b: u32, miss: u32 },
     IsNotEqual { a: u32, b: u32, miss: u32 },
@@ -91,6 +97,9 @@ priv enum Op {
     IsCons { a: u32, miss: u32 },
     IsAtom { a: u32, miss: u32 },
     IsTuple { a: u32, miss: u32 },
+    RecordTest { a: u32, scope: u32, name: u32, mode: u32, miss: u32 },
+    RecordFields { a: u32, at: u32, n: u32, miss: u32, name: u32, module: u32 },
+    PutRecord { at: u32, n: u32, src: u32, to: u32, miss: u32 },
     IsInteger { a: u32, miss: u32 },
     Is { what: Type, a: u32, miss: u32 },
     /// The arity is an operand, too.
@@ -160,6 +169,8 @@ priv enum Op {
     FloatConvert { from: u32, to: u32 },
     FloatDo { what: FloatOp, a: u32, b: u32, to: u32 },
 
+    ReadRun { regs: u32, limits: u32, home: u32, miss: u32, short: u32 },
+    ReadByte { pair: u32, save: u32, dest: u32, miss: u32, short: u32 },
     BitsStart { a: u32, to: u32, miss: u32 },
     /// `n` of [[Vm.matches]].
     BitsMatch { a: u32, at: u32, n: u32, miss: u32 },
@@ -172,6 +183,7 @@ priv enum Op {
     BitsField { a: u32, field: u32, miss: u32 },
     BitsText { a: u32, at: u32, bits: u32, miss: u32 },
     /// `n` of [[Vm.segments]].
+    PackedAppend { at: u32, n: u32, to: u32, miss: u32, widths: u32 },
     BitsBuild { at: u32, n: u32, to: u32, miss: u32 },
     BitsWritable,
 
@@ -250,6 +262,11 @@ priv enum Op {
 
     // One operation each of [[Op.Whole]].
 
+    TupleLoop { home: u32, miss: u32, width: u32, export: u32 },
+    ListDescent { home: u32, miss: u32 },
+    MapLoop { home: u32, miss: u32 },
+    FoldLoop { home: u32, miss: u32, to: u32 },
+    MathBlock { id: u32, native: u32, a: u32, b: u32, to: u32 },
     Multiply { native: u32, a: u32, b: u32, to: u32, miss: u32 },
     Remainder { native: u32, a: u32, b: u32, to: u32, miss: u32 },
     Quotient { native: u32, a: u32, b: u32, to: u32, miss: u32 },
@@ -658,6 +675,8 @@ pub struct Core {
     priv driving: u64,
     pub limits: Limits,
     /// Whose end takes the node off the network.
+    priv remote_requests: Map<u64, RemoteRequest>,
+    priv connections: Vec<Connection>,
     priv net_kernel: u64,
     priv node_watchers: Vec<NodeWatcher>,
     /// The group leader of the first process.
@@ -851,7 +870,7 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
     }
     let core = Core {
         atoms: Atoms.with_drivers(sctp, ids), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
-        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), net_kernel: 0, node_watchers: [],
+        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), remote_requests: Map.new(), connections: [], net_kernel: 0, node_watchers: [],
         console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], purging: .None, purge_waiters: Map.new(), changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), retiring: 0, known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
     }

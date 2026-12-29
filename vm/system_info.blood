@@ -71,7 +71,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "otp_release" => world.release.clone()
         "version" => world.version.clone()
         "system_version" => world.system_version()
-        "system_architecture" => "aarch64-apple-darwin"
+        "system_architecture" => if std.os.linux() { "x86_64-pc-linux-gnu" } else { "aarch64-apple-darwin" }
         "driver_version" => "3.3"
         "nif_version" => if world.release == "28" { "2.17" } else { "2.18" }
         _ => ""
@@ -95,6 +95,16 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "thread_pool_size" => count(1)
         "logical_processors" | "logical_processors_available" | "logical_processors_online" => count(core.machine.processors)
         "update_cpu_info" => atom(core.atoms.intern("unchanged"))
+        // Counter updates are serialized by the scheduler. No native ethread primitives are linked.
+        "ethread_info" => {
+            let rows: Vec<Term> = []
+            let no = p.heap.string(b"no", NIL)
+            for name in ["32-bit native atomics", "64-bit native atomics", "Double word native atomics"] {
+                let key = p.heap.string(std.bytes.of_str(name), NIL)
+                rows.push(p.heap.tuple([key, no, NIL]))
+            }
+            p.heap.list(rows, NIL)
+        }
         "wordsize" => count(8)
         "endian" => atom(core.atoms.intern("little"))
         "max_integer" => p.heap.big(largest())

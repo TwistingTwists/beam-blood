@@ -186,6 +186,12 @@ priv fn native_monitor_node(world: World, mut core: Core, mut p: Process, move a
     if !a.a.is_atom() { return .None }
     if core.atoms.node == NONODE && !a.a.is(NONODE) { return core.fail(atom(core.atoms.intern("notalive"))) }
     let on = as_truth(a.b)?
+    if connection(core, a.a.as_atom()?) is .Some(i) && core.connections[i].port != 0 {
+        if on { core.connections[i].watchers.push(p.me) } else {
+            core.connections[i].watchers.retain() { id => id != p.me }
+        }
+        return .Some(truth(true))
+    }
     if on && !a.a.is(core.atoms.node) {
         let down = core.atoms.intern("nodedown")
         p.inbox.push(p.heap.tuple([atom(down), a.a]))

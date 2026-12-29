@@ -4,11 +4,11 @@
 # of this file, never a surprise.
 set -e
 dir=${1:-$(dirname "$0")/../.toolchain}
-version=0.0.22
+version=0.0.26
 case "$(uname -s) $(uname -m)" in
-"Linux x86_64") host=linux-x86_64 sha=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
-"Linux aarch64") host=linux-arm64 sha=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;;
-"Darwin arm64") host=macos-arm64 sha=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 ;;
+"Linux x86_64") host=linux-x86_64 sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+"Linux aarch64") host=linux-arm64 sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+"Darwin arm64") host=macos-arm64 sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
 *) echo "no Blood toolchain for $(uname -sm)" >&2; exit 1 ;;
 esac
 mkdir -p "$dir"
@@ -21,5 +21,5 @@ tar xzf "$archive" -C "$dir"
 rm "$archive"
 "$dir/blood" --version
 
-# The packages of package.lock, into .cache/pkgs. Without them nothing here builds.
+# The packages of package.lock, into the user package cache. Without them nothing here builds.
 if [ $# = 0 ]; then cd "$(dirname "$0")/.." && scripts/blood pkg fetch; fi

@@ -269,8 +269,8 @@ priv fn native_pid_to_list(world: World, mut core: Core, mut p: Process, move a:
     .Some(p.heap.string(address_text(core, p.heap, a.a), NIL))
 }
 
-/// The numbers in a text such as `<0.80.0>`, between `start` and `>`. The first has to be 0, for this node.
-priv fn numbers_in(h: Heap, t: Term, start: str) -> Option<Vec<u64>> {
+/// The numbers in a text such as `<0.80.0>`, between `start` and `>`. Channel zero is local. Resolve every other channel against the live connection, which knows the creation.
+priv fn numbers_in(core: Core, h: Heap, t: Term, start: str) -> Option<(u32, u64, Vec<u64>)> {
     let text = list_text(h, t, 127)?
     let n = start.len()
     if text.len() < n + 2 || text[0..n].to_vec() != std.bytes.of_str(start) || text[text.len() - 1] != 62 { return .None }
@@ -287,26 +287,29 @@ priv fn numbers_in(h: Heap, t: Term, start: str) -> Option<Vec<u64>> {
             digits = 0
         } else { return .None }
     }
-    if all[0] != 0 { return .None }
-    let _ = all.try_remove(0)
-    .Some(move all)
+    let channel = all.try_remove(0)?
+    if channel == 0 { return .Some((core.atoms.node, core.atoms.creation, move all)) }
+    if channel > 0xffff_ffff { return .None }
+    let i = connection(core, channel.to_u32())?
+    if core.connections[i].port == 0 { return .None }
+    .Some((core.connections[i].node, core.connections[i].creation, move all))
 }
 priv fn native_list_to_pid(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let n = numbers_in(p.heap, a.a, "<")?
+    let (node, creation, n) = numbers_in(core, p.heap, a.a, "<")?
     if n.len() != 2 || n[0] > 0xffff_ffff || n[1] > 0xffff_ffff { return .None }
-    .Some(addressed(core, mut p.heap, KIND_PID, n[1] << 32 | n[0], core.atoms.node, core.atoms.creation))
+    .Some(addressed(core, mut p.heap, KIND_PID, n[1] << 32 | n[0], node, creation))
 }
 priv fn native_list_to_port(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let n = numbers_in(p.heap, a.a, "#Port<")?
+    let (node, creation, n) = numbers_in(core, p.heap, a.a, "#Port<")?
     if n.len() != 1 { return .None }
-    .Some(addressed(core, mut p.heap, KIND_PORT, n[0], core.atoms.node, core.atoms.creation))
+    .Some(addressed(core, mut p.heap, KIND_PORT, n[0], node, creation))
 }
 priv fn native_list_to_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let n = numbers_in(p.heap, a.a, "#Ref<")?
+    let (node, creation, n) = numbers_in(core, p.heap, a.a, "#Ref<")?
     if n.is_empty() || n.len() > 5 { return .None }
     for x in n { if x > 0xffff_ffff { return .None } }
     n.reverse()
-    referenced(core, mut p.heap, move n, core.atoms.node, core.atoms.creation)
+    referenced(core, mut p.heap, move n, node, creation)
 }
 priv fn native_ref_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }

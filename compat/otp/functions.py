@@ -27,10 +27,10 @@ def main():
         if vm.startswith(work):
             built = subprocess.run([os.path.join(ROOT, "scripts", "blood"), "build", "vm.cli.main", "-o", vm], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if built.returncode: sys.exit(built.stdout.decode())
-        said = subprocess.run(["erl", "-noshell", "-eval", """io:format("~s ~s~n", [erlang:system_info(otp_release), code:lib_dir()]),
+        said = subprocess.run(["erl", "-noshell", "-eval", """io:format("~s ~s ~s~n", [erlang:system_info(otp_release), erlang:system_info(version), code:lib_dir()]),
             [io:format("~w:~w/~w~n", [M, F, A]) || {M, F, A} <- lists:usort(erlang:system_info(snifs))], halt()."""], cwd=work, env=ENV, stdout=subprocess.PIPE, check=True).stdout.decode()
         about, *there = said.rstrip("\n").split("\n")
-        release, library = about.split(" ", 1)
+        release, version, library = about.split(" ", 2)
         with open(os.path.join(HERE, "..", "atomvm", "builtins.tsv")) as f: imported = [name for name, _, modules, *_ in (line.split("\t") for line in list(f)[1:]) if modules != "0"]
         parts = lambda name: re.fullmatch(r"(.+?):(.+)/(\d+)", name).groups()
         quoted = lambda atom: atom if re.fullmatch(r"[a-z]\w*", atom) and atom not in ("and", "or", "not", "band", "bor", "bnot", "bsl", "bsr", "bxor", "div", "rem", "xor") else "'" + atom.strip("'") + "'"
@@ -38,7 +38,7 @@ def main():
         with open(os.path.join(work, "functions.erl"), "w") as f: f.write(ASK % ", ".join(f"{{{quoted(m)}, {quoted(f)}, {a}}}" for m, f, a in sorted(every)))
         subprocess.run(["erlc", "functions.erl"], cwd=work, env=ENV, check=True)
         paths = [a for name in ("erts", "stdlib", "kernel") for p in glob.glob(f"{library}/{name}-*/ebin") for a in ("-pa", p)]
-        answer = subprocess.run([vm, "-pa", ".", *paths, "functions"], cwd=work, env=ENV, stdout=subprocess.PIPE).stdout.decode()
+        answer = subprocess.run([vm, "-pa", ".", *paths, "--otp", release, version, "functions"], cwd=work, env=ENV, stdout=subprocess.PIPE).stdout.decode()
         if "result 0" not in answer: sys.exit(f"the VM did not finish:\n{answer[-500:]}")
         have = {(m.strip("'"), f.strip("'"), a) for m, f, a in re.findall(r"^\{([^,]+),(.+),(\d+)\}$", answer, re.M)}
         absent = collections.defaultdict(list)

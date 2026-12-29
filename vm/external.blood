@@ -67,6 +67,28 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
         }
         106 => .Some(TAG_NIL)
         100 | 115 | 118 | 119 => decode_atom(world, mut core, mut r, tag, how)
+        67 if world.release != "28" => {
+            let n = r.u32_be()?.to_u64()
+            let flag = r.u8()?
+            if flag > 1 { return .None }
+            need(r, 2 * n + 2)?
+            let module = decode_atom_term(world, mut core, mut r, how)?
+            let name = decode_atom_term(world, mut core, mut r, how)?
+            let record = h.begin(KIND_RECORD, 3 + 2 * n)
+            h.push(atom(module))
+            h.push(atom(name))
+            h.push(truth(flag == 1))
+            let keys: Map<u32, bool> = Map.new()
+            for _ in 0..n {
+                let key = decode_atom_term(world, mut core, mut r, how)?
+                if keys.lookup(key).is_some() { return .None }
+                let _ = keys.insert(key, true)
+                h.push(atom(key))
+                h.push(NIL)
+            }
+            gaps.push(Gap { at: (record.word >> 4) + 5, left: n, stride: 2, map: .None })
+            .Some(record.word)
+        }
         104 => {
             let n = r.u8()?.to_u64()
             tuple_of(mut h, r, n, mut gaps)
@@ -264,6 +286,18 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                 } else {
                     out.push_byte(70)
                     out.push_u64_be(h.word(t, 1))
+                }
+                KIND_RECORD => {
+                    let n = (h.size(t) - 3) / 2
+                    out.push_byte(67)
+                    out.push_u32_be(n.to_u32())
+                    out.push_byte(if h.field(t, 2).is(TRUE) { 1 } else { 0 })
+                    encode_atom(world, core, h.field(t, 0).as_atom()?, minor, mut out)
+                    encode_atom(world, core, h.field(t, 1).as_atom()?, minor, mut out)
+                    for i in 0..n {
+                        encode_atom(world, core, h.field(t, 3 + 2 * i).as_atom()?, minor, mut out)
+                        todo.push(h.field(t, 4 + 2 * (n - 1 - i)))
+                    }
                 }
                 KIND_TUPLE => {
                     let n = h.size(t)

@@ -1,0 +1,360 @@
+/// Lower a contiguous start, optional position save and unsigned byte extraction
+/// to one native handler. All interior instructions remain valid branch targets.
+namespace vm
+
+priv const NO_POSITION: u32 = 0xffff_ffff
+
+priv fn byte_blocks(mut pages: Pages, base: Corner) {
+    for i in 0..pages.code.len() {
+        if pages.code[i] is .BitsBuild { at, n, to, miss } {
+            if append_widths(pages, base, at, n) is .Some(widths) {
+                pages.code[i] = .PackedAppend { at, n, to, miss, widths }
+            }
+            continue
+        }
+        let .BitsStart { a, to, miss } = pages.code[i] else { continue }
+        if (a | to) & 3 != IN_X || i + 1 >= pages.code.len() { continue }
+        let j = i + 1
+        let save = NO_POSITION
+        if pages.code[j] is .BitsPosition { a: context, to: slot } {
+            if context != to || slot == to || slot & 3 != IN_X { continue }
+            save = slot
+            j += 1
+        }
+        if j >= pages.code.len() { continue }
+        let .BitsMatch { a: source, at, n, miss: short } = pages.code[j] else { continue }
+        if source != to || n != 2 { continue }
+        let k = (at - base.matches).to_u64()
+        let .AtLeast { bits, unit } = pages.matches[k] else { continue }
+        let .Integer { bits: width, how, to: dest } = pages.matches[k + 1] else { continue }
+        if bits != 8 || unit != 1 || width != 8 || how.signed || dest & 3 != IN_X { continue }
+        if a == to && byte_run(pages, base, i, a, save, dest, miss, short) is .Some(block) {
+            pages.code[i] = block
+            continue
+        }
+        // X operands fit in 12 bits including their two tag bits.
+        pages.code[i] = .ReadByte { pair: a | (to << 12), save, dest, miss, short }
+    }
+}
+
+@inline
+priv fn read_byte(mut core: Core, mut p: Process, pair: u32, save: u32, dest: u32, miss: u32, short: u32, pc: u32) -> u32 {
+    let c = Term { word: xr(core, pair) }
+    if !p.heap.is_kind(c, KIND_MATCH) {
+        if !p.heap.is_bits(c) { return miss }
+        c = start_match(mut p.heap, c)
+    }
+    xw(mut core, pair >> 12, c.word)
+    let s = remaining(p.heap, c)
+    // Position is relative to the start of the slice, even on the short-input edge.
+    if save != NO_POSITION { xw(mut core, save, count(s.first - (p.heap.field(c, 3).word >> 4)).word) }
+    if s.bits < 8 { return short }
+    let at = p.heap.start(s.chunk) * 8 + s.first
+    let bytes = p.heap.bytes(s.chunk)
+    let byte = if at & 7 == 0 { bytes[at >> 3].to_u64() } else { get_bits(bytes, at, 8) }
+    xw(mut core, dest, count(byte).word)
+    advance(mut p.heap, c, s.first + 8)
+    pc + if save == NO_POSITION { 2 } else { 3 }
+}
+
+/// A range test, increment and tail call to this same byte reader. Keep the
+/// original tests at their PCs for the first nonmatching byte and guard exits.
+priv fn byte_run(pages: Pages, base: Corner, i: u64, context: u32, save: u32, dest: u32, miss: u32, short: u32) -> Option<Op> {
+    if i + 6 >= pages.code.len() || save == NO_POSITION || dest == context || dest == save { return .None }
+    let .IsAtLeast { a, b, .. } = pages.code[i + 3] else { return .None }
+    let .IsAtLeast { a: hi, b: tested, .. } = pages.code[i + 4] else { return .None }
+    if a != dest || tested != dest { return .None }
+    let low = small_immediate(pages.constants, base.constants, b)?
+    let high = small_immediate(pages.constants, base.constants, hi)?
+    if low > high || high > 255 << 4 { return .None }
+    let .Add { a: counter, b: one, to, .. } = pages.code[i + 5] else { return .None }
+    if counter != to || counter & 3 != IN_X || counter == save || counter == dest || counter == context { return .None }
+    if small_immediate(pages.constants, base.constants, one)? != 16 { return .None }
+    let .CallOnly { to: home, .. } = pages.code[i + 6] else { return .None }
+    if home != base.code + i.to_u32() { return .None }
+    // Four eight-bit X indices keep the instruction the same size as ReadByte.
+    if (context | save | dest | counter) >= 1024 { return .None }
+    let regs = (context >> 2) | (save << 6) | (dest << 14) | (counter << 22)
+    .Some(.ReadRun { regs, limits: (low >> 4) | (high << 4), home, miss, short })
+}
+
+@inline(never)
+priv fn read_run(mut core: Core, mut p: Process, mut left: u32, allowed: u64, regs: u32, limits: u32, home: u32, miss: u32, short: u32, pc: u32) -> u32 {
+    let context = (regs & 255) << 2
+    let save = ((regs >> 8) & 255) << 2
+    let dest = ((regs >> 16) & 255) << 2
+    let counter = (regs >> 24) << 2
+    let c = Term { word: xr(core, context) }
+    let x = xr(core, counter)
+    // A copied first instruction belongs to tracing. A pending collection
+    // or a large result has to take the ordinary tail call.
+    if home == pc && left > 0 && p.heap.own.words.len() < allowed && x & 15 == TAG_SMALL && p.heap.is_kind(c, KIND_MATCH) {
+        let s = remaining(p.heap, c)
+        let cap = std.num.min(s.bits >> 3, left.to_u64())
+        if s.first & 7 == 0 && sum_of(x, count(cap).word) is .Some(_) {
+            let from = p.heap.start(s.chunk) + (s.first >> 3)
+            let bytes = p.heap.bytes(s.chunk)
+            let n: u64 = 0
+            if cap >= 16 {
+                let lo = std.simd.u8x16.splat((limits & 255).to_u8())
+                let hi = std.simd.u8x16.splat((limits >> 8).to_u8())
+                while cap - n >= 16 {
+                    let lanes = std.simd.u8x16.load(bytes, from + n)
+                    if std.simd.boolx16.any(lanes < lo) || std.simd.boolx16.any(lanes > hi) { break }
+                    n += 16
+                }
+            }
+            while n < cap {
+                let byte = bytes[from + n].to_u32()
+                if byte < (limits & 255) || byte > (limits >> 8) { break }
+                n += 1
+            }
+            if n != 0 {
+                xw(mut core, dest, count(bytes[from + n - 1].to_u64()).word)
+                xw(mut core, counter, x.wrapping_add(count(n).word))
+                advance(mut p.heap, c, s.first + n * 8)
+                left -= n.to_u32()
+            }
+        }
+    }
+    // This always saves the next position and, on success, the next byte.
+    // A short read also needs the last byte from the preceding iteration.
+    read_byte(mut core, mut p, context | (context << 12), save, dest, miss, short, pc)
+}
+
+/// Precompute the widths of up to five integer fields appended as whole bytes.
+/// Each width uses six bits. Leave wide and variable fields to build_bits.
+priv fn append_widths(pages: Pages, base: Corner, at: u32, n: u32) -> Option<u32> {
+    if n < 2 || n > 6 { return .None }
+    let first = (at - base.segments).to_u64()
+    let prefix = pages.segments[first]
+    if !(prefix.kind is .Append) || prefix.size != NO_SIZE || prefix.unit == 0 { return .None }
+    let packed: u32 = 0
+    let total: u64 = 0
+    for i in 1..n.to_u64() {
+        let s = pages.segments[first + i]
+        if !(s.kind is .Integer) || s.size == NO_SIZE || s.unit > 63 { return .None }
+        let width = (small_immediate(pages.constants, base.constants, s.size)? >> 4).to_u64() * s.unit
+        if width == 0 || width > 63 || s.little && width % 8 != 0 { return .None }
+        total += width
+        if total > 64 { return .None }
+        packed |= width.to_u32() << ((i.to_u32() - 1) * 6)
+    }
+    if total % 8 != 0 { return .None }
+    .Some(packed)
+}
+
+/// All inputs are read before extending a possibly shared prefix. On any guard
+/// failure the original builder still owns error selection and stack traces.
+priv fn append_word(world: World, core: Core, mut p: Process, at: u64, n: u64, widths: u32) -> Option<Term> {
+    let prefix = world.segments[at]
+    let base = p.heap.as_span(get(world, core, p, prefix.from))?
+    if (base.first | base.bits) & 7 != 0 || base.bits % prefix.unit != 0 { return .None }
+    let bits: u64 = 0
+    let word: u64 = 0
+    let sizes = widths
+    for i in at + 1..at + n {
+        let s = world.segments[i]
+        let t = get(world, core, p, s.from)
+        if !t.is_small() { return .None }
+        let width = (sizes & 63).to_u64()
+        let value = t.small_value().to_u64()
+        let part = if s.little { value.swap_bytes() >> (64 - width) } else { value & ((1u64 << width) - 1) }
+        word = (word << width) | part
+        bits += width
+        sizes >>= 6
+    }
+    let whole = p.heap.extend(base, bits)
+    let result = p.heap.view_bits(whole)
+    let first = p.heap.start(whole.chunk) + ((whole.first + base.bits) >> 3)
+    let bytes = p.heap.room(whole.chunk)
+    for i in 0..bits / 8 { bytes[first + i] = (word >> (bits - 8 - i * 8)).to_u8() }
+    .Some(result)
+}
+
+/// Recognize loops in loaded code before refine fuses moves. Preserve each
+/// successor as an interpreter entry point. No module or function names are
+/// assumed. External BIF identities come from the actual export table.
+priv fn loop_blocks(world: World, core: Core, mut pages: Pages, base: Corner) {
+    for f in pages.functions {
+        let home = f.from + 1
+        let i = (home - base.code).to_u64()
+        if i >= pages.code.len() { continue }
+        if f.arity == 2 && pages.code[i] is .IsSame { a: 0, b, miss } {
+            if (small_immediate(pages.constants, base.constants, b) ?? 1) != 0 || miss < base.code { continue }
+            if tuple_step(world, core, pages, base, home, (miss - base.code).to_u64()) is .Some((width, export)) {
+                pages.code[i] = .TupleLoop { home, miss, width, export }
+            }
+        }
+        let .IsCons { a, miss } = pages.code[i] else { continue }
+        if f.arity == 2 && a == IN_X && i + 4 < pages.code.len() {
+            if pages.code[i + 1] is .Allocate { words: 1 } && pages.code[i + 2] is .Parts { list: 0, head: 1, tail: 0 } {
+                if pages.code[i + 3] is .Call { to, arity: 2 } {
+                    if to == home { pages.code[i] = .ListDescent { home, miss } }
+                }
+            }
+            continue
+        }
+        if i + 9 >= pages.code.len() { continue }
+        if !(pages.code[i + 1] is .Allocate { words: 2 }) { continue }
+        if !(pages.code[i + 2] is .Move { from: 0, to: 5 }) { continue }
+        let .Parts { list, head: 0, tail: 1 } = pages.code[i + 3] else { continue }
+        if list != a { continue }
+        if f.arity == 3 && a == 8 {
+            let .Call { to, arity: 2 } = pages.code[i + 4] else { continue }
+            if !(pages.code[i + 5] is .Move { from: 0, to: 4 }) { continue }
+            if !(pages.code[i + 6] is .Move { from: 1, to: 8 }) { continue }
+            if !(pages.code[i + 7] is .Move { from: 5, to: 0 }) { continue }
+            let .CallLast { to: back, arity: 3, words: 2 } = pages.code[i + 8] else { continue }
+            if back == home { pages.code[i] = .FoldLoop { home, miss, to } }
+        }
+        if f.arity == 2 && a == 4 {
+            if !(pages.code[i + 4] is .Move { from: 5, to: 4 }) { continue }
+            if !(pages.code[i + 5] is .CallFun { fun: 4, arity: 1 }) { continue }
+            if !(pages.code[i + 6] is .Swap { a: 5, b: 0 }) { continue }
+            if !(pages.code[i + 7] is .Move { from: 1, to: 4 }) { continue }
+            if !(pages.code[i + 8] is .Trim { words: 1 }) { continue }
+            let .Call { to: back, arity: 2 } = pages.code[i + 9] else { continue }
+            if back == home { pages.code[i] = .MapLoop { home, miss } }
+        }
+    }
+}
+
+/// Loop carried values are X0 (counter) and X1 (immutable tuple). A successful
+/// iteration replaces one element by its sum with the counter, then decrements.
+priv fn tuple_step(world: World, core: Core, pages: Pages, base: Corner, home: u32, i: u64) -> Option<(u32, u32)> {
+    if i + 11 >= pages.code.len() { return .None }
+    let .Whole { what: .Rest, a: 0, b, to: 8, miss: 0, .. } = pages.code[i] else { return .None }
+    let width = small_immediate(pages.constants, base.constants, b)? >> 4
+    if width == 0 || width > 32 { return .None }
+    let .Add { a: 8, b: one, to: 8, miss: 0 } = pages.code[i + 1] else { return .None }
+    let .Subtract { a: 0, b: step, to: 12, miss: 0 } = pages.code[i + 2] else { return .None }
+    if small_immediate(pages.constants, base.constants, one)? != 16 || small_immediate(pages.constants, base.constants, step)? != 16 { return .None }
+    let .Native2 { native, a: 8, b: 4, to: 16, miss: 0 } = pages.code[i + 3] else { return .None }
+    let read = world.exports[world.natives[native.to_u64()].export.to_u64()]
+    if read.module != core.atoms.ids.id(ERLANG) || core.atoms.name(read.function) != "element" { return .None }
+    if !(pages.code[i + 4] is .Add { a: 16, b: 0, to: 0, miss: 0 }) { return .None }
+    if !(pages.code[i + 5] is .Allocate { words: 1 }) { return .None }
+    if !(pages.code[i + 6] is .Move { from: 12, to: 1 }) { return .None }
+    if !(pages.code[i + 7] is .Swap { a: 0, b: 8 }) { return .None }
+    let .CallExternal { export } = pages.code[i + 8] else { return .None }
+    let write = world.exports[export.to_u64()]
+    if write.module != core.atoms.ids.id(ERLANG) || write.arity != 3 || core.atoms.name(write.function) != "setelement" { return .None }
+    if !(pages.code[i + 9] is .Move { from: 0, to: 4 }) { return .None }
+    if !(pages.code[i + 10] is .Move { from: 1, to: 0 }) { return .None }
+    let .CallLast { to, arity: 2, words: 1 } = pages.code[i + 11] else { return .None }
+    if to != home { return .None }
+    .Some((width, export))
+}
+
+priv fn stack_peak(mut p: Process, words: u32) {
+    let saved = p.stack.len()
+    if saved + words.to_u64() > p.stack.cap() {
+        for _ in 0..words.to_u64() { p.stack.push(TAG_NIL) }
+        p.stack.truncate(saved)
+    }
+}
+
+/// Unreachable words between live values count against the young heap. Use
+/// bulk writes up to the current capacity and the usual push at its boundary.
+priv fn charge_dead(mut words: Vec<u64>, count: u64) {
+    let empty: [u64; 512] = [TAG_SMALL; 512]
+    let remaining = count
+    while remaining > 0 {
+        let end = words.len()
+        let chunk = std.num.min(remaining, std.num.min(words.cap() - end, 512))
+        if chunk == 0 {
+            words.push(TAG_SMALL)
+            remaining -= 1
+        } else {
+            words.items.copy_from_slice(end, empty[..], 0, chunk)
+            remaining -= chunk
+        }
+    }
+}
+
+/// Only the last version can escape. Charge the intervening dead words to
+/// the same young heap so GC thresholds, capacity and traces stay identical.
+/// Stop before the next collection, materialize the live result, then collect.
+priv fn tuple_run(mut core: Core, mut p: Process, mut left: u32, width: u32, allowed: u64) {
+    let tuple = Term { word: core.x[1] }
+    let n = core.x[0]
+    if n & 15 != TAG_SMALL || n.to_i64() <= 0 || !p.heap.is_tuple(tuple) { return }
+    let size = p.heap.size(tuple)
+    if size < width.to_u64() || size > 32 { return }
+    let fields: [u64; 32] = [0u64; 32]
+    for k in 0..size { fields[k] = p.heap.field(tuple, k).word }
+    let room = allowed - p.heap.own.words.len()
+    let slots = 1 + (room - 1) / (size + 1)
+    let steps = std.num.min(slots, std.num.min(n >> 4, (left >> 1).to_u64()))
+    let at = (n >> 4) % width.to_u64()
+    for _ in 0..steps {
+        let old = fields[at]
+        if old & 15 != TAG_SMALL { break }
+        let .Some(next) = sum_of(old, n) else { break }
+        fields[at] = next
+        n -= 16
+        at = if at == 0 { width.to_u64() - 1 } else { at - 1 }
+    }
+    let done = (core.x[0] - n) >> 4
+    if done == 0 { return }
+    left -= done.to_u32() * 2
+    stack_peak(mut p, 2)
+    if done > 1 { charge_dead(mut p.heap.own.words, (done - 1) * (size + 1)) }
+    let result = p.heap.begin(KIND_TUPLE, size)
+    for k in 0..size { p.heap.push(Term { word: fields[k] }) }
+    core.x[0] = n
+    core.x[1] = result.word
+}
+
+/// Check the live callee on every entry. A trace detour or replacement body
+/// is an ordinary call, as are overflow and non-small arguments.
+priv fn simple_sum(world: World, to: u32) -> bool {
+    let i = to.to_u64()
+    if i + 1 >= world.code.len() { return false }
+    let .AddXXX { a, b, to: 0, miss: 0 } = world.code[i] else { return false }
+    (a == 0 && b == 4 || a == 4 && b == 0) && world.code[i + 1] is .Return
+}
+
+priv fn fold_run(world: World, mut core: Core, mut p: Process, mut left: u32, to: u32) {
+    if !simple_sum(world, to) { return }
+    let cell = Term { word: core.x[2] }
+    let acc = core.x[1]
+    while left >= 2 && cell.is_cons() {
+        let head = p.heap.head(cell).word
+        if (head | acc) & 15 != TAG_SMALL { break }
+        let .Some(next) = sum_of(head, acc) else { break }
+        acc = next
+        cell = p.heap.tail(cell)
+        left -= 2
+    }
+    if cell.word != core.x[2] {
+        stack_peak(mut p, 3)
+        core.x[1] = acc
+        core.x[2] = cell.word
+    }
+}
+
+/// Keep the exact continuation frame for each mapped value, including the
+/// transient third stack word before trim. Unwinding still uses normal code.
+priv fn map_run(world: World, mut core: Core, mut p: Process, mut left: u32, home: u32) {
+    let f = Term { word: core.x[0] }
+    if !p.heap.is_kind(f, KIND_FUN) { return }
+    let .Some(i) = lambda_of(world, p.heap, f) else { return }
+    let l = world.lambdas[i]
+    if l.arity != 1 || l.free != 1 || !simple_sum(world, l.code) { return }
+    let capture = p.heap.field(f, 1).word
+    let cell = Term { word: core.x[1] }
+    while left >= 2 && cell.is_cons() {
+        let head = p.heap.head(cell).word
+        if (head | capture) & 15 != TAG_SMALL { break }
+        let .Some(next) = sum_of(head, capture) else { break }
+        p.stack.push(p.cp.to_u64() << 4 | TAG_RETURN)
+        p.stack.push(next)
+        if p.stack.len() == p.stack.cap() { stack_peak(mut p, 1) }
+        p.cp = home + 10
+        cell = p.heap.tail(cell)
+        left -= 2
+    }
+    core.x[1] = cell.word
+}

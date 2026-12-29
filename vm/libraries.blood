@@ -498,7 +498,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         // To a process, from which nobody hears if it is gone.
         26 => {
             let there = a.word != core.retiring && cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
-            if there {
+            if there && !dist_input(mut core, mut h, mut cx, b) {
                 let message = h.export(b)
                 signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Term(move message))
                 // From a thread, which will not ask again.

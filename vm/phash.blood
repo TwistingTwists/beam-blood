@@ -137,7 +137,7 @@ priv fn portable_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
         } else {
             let n = h.size(t)
             match h.kind(t) {
-                KIND_TUPLE => {
+                KIND_TUPLE | KIND_RECORD => {
                     hash = blend_two(hash, (n & 0xffff_ffff).to_u32(), 0, 9)
                     let i = n
                     while i > 0 {
@@ -287,7 +287,7 @@ priv fn old_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
         } else {
             let n = h.size(t)
             match h.kind(t) {
-                KIND_TUPLE => {
+                KIND_TUPLE | KIND_RECORD => {
                     todo.push(.Tuple((n & 0xffff_ffff).to_u32()))
                     let i = n
                     while i > 0 {

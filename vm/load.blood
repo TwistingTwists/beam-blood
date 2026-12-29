@@ -34,10 +34,12 @@ priv struct Loader {
     /// Numbers of the module's atoms here. The file counts them from 1.
     atoms: Vec<u32>,
     module: u32,
+    records: Vec<Vec<beam.Operand>>,
     literals: Vec<Term>,
     imports: Vec<u32>,
     /// Where each label is.
     labels: Vec<u32>,
+    sparse: Map<u64, u64>,
     /// The tables it fills, and where they will be. See [[Room]].
     out: Pages,
     base: Corner,
@@ -82,7 +84,7 @@ pub fn Vm.load_as(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> u32 f
 fn Vm.prepare(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> Prepared fails { LoadError } {
     let m = beam.Module.parse(file) catch { e => fail .Malformed(e) }
     let l = Loader {
-        atoms: [], module: 0, literals: [], imports: [], labels: std.Vec.filled(m.code.labels, 0), out: Pages.new(), base: vm.world.extent(),
+        atoms: [], module: 0, records: [], literals: [], imports: [], labels: std.Vec.filled(if m.code.labels <= m.code.to - m.code.from { m.code.labels } else { 0 }, 0), sparse: Map.new(), out: Pages.new(), base: vm.world.extent(),
         unit: if vm.world.free_units.is_empty() { vm.world.modules.len().to_u32() } else { vm.world.free_units[vm.world.free_units.len() - 1] }, lambdas: 0,
         constants: Map.new(), led: [], foreign: [], heap: Heap { literals: std.mem.replace(mut vm.core.literals, Literals.new()), ..Heap.new() },
         operands: [], next: 0, opcode: 0, positions: [], on_load: .None,
@@ -123,6 +125,7 @@ priv fn is_preloaded(name: str) -> bool {
 priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path: str, wanted: Option<u32>) -> Prepared fails { LoadError } {
     for name in m.atoms.names { l.atoms.push(vm.core.atoms.intern(name)) }
     l.module = l.atoms[0]
+    l.records = m.record_definitions(file) catch { e => fail .Malformed(e) }
     if wanted is .Some(w) && w != l.module { fail .WrongName }
     // Translation and local calls must already see the built-in targets.
     vm.install_pending(m.atoms.names[0])
@@ -179,7 +182,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
             if f.free > f.arity || f.arity > 255 { fail .BadArity }
             lambdas.push(Lambda {
                 module: l.module, function: l.atoms[f.function - 1], unit: l.unit, flock: (known ?? vm.world.flocks.len()).to_u32(), arity: (f.arity - f.free).to_u32(), free: f.free.to_u32(),
-                index: f.index.to_u32(), uniq: f.old_uniq, code: l.labels[f.label],
+                index: f.index.to_u32(), uniq: f.old_uniq, code: label_pc(l, f.label),
             })
         }
     }
@@ -190,7 +193,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         if e.arity > 255 { fail .BadArity }
         let id = vm.export(l.module, l.atoms[e.function - 1], e.arity.to_u32())
         let _ = exported.insert(export_key(l.module, l.atoms[e.function - 1], e.arity.to_u32()), true)
-        targets.push((id, l.labels[e.label]))
+        targets.push((id, label_pc(l, e.label)))
     }
     for i in 0..l.out.functions.len() {
         let f = l.out.functions[i]
@@ -201,7 +204,11 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         // Calls from within the module reach what this engine has itself, too.
         if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { l.out.code[(f.from - l.base.code).to_u64() + 1] = .Builtin { export } } }
     }
-    if vm.world.ahead > 0 { refine(mut l.out.code, l.out.constants, l.base.constants) }
+    if vm.world.ahead > 0 {
+        bind_compiled(mut l.out, l.base)
+        if native_loops() { loop_blocks(vm.world, vm.core, mut l.out, l.base) }
+        refine(mut l.out.code, l.out.constants, l.base.constants)
+    }
     let attributes = m.chunk(file, b"Attr") ?? []
     let compile = m.chunk(file, b"CInf") ?? []
 
@@ -233,6 +240,13 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     // Bind this module's own declarations while the loader still owns World.
     if !vm.world.has_gate && m.atoms.names[0] == "prim_tty" { load_terminal(mut vm, l.unit) }
     Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, lambdas: move lambdas, on_load: l.on_load }
+}
+
+/// An ordinary module has dense label numbers. If the declared range exceeds the
+/// instruction bytes, index only the definitions that actually occur in the file.
+priv fn label_pc(l: Loader, n: u64) -> u32 {
+    if l.sparse.is_empty() { return if n < l.labels.len() { l.labels[n] } else { 0 } }
+    if l.sparse.lookup(n) is .Some(i) { l.labels[i] } else { 0 }
 }
 
 /// After [[place_labels]], or for another room. 0 is no place.
@@ -304,9 +318,15 @@ priv fn place_labels(mut l: Loader, m: beam.Module, file: [u8]) -> u32 fails { b
     let pc: u64 = 1
     let operands: Vec<beam.Operand> = []
     let labels: u64 = 0
+    let sparse = l.labels.is_empty()
     while w.next(mut operands)? is .Some(op) {
         if is_second_label(op, mut labels) { pc += 1 }
-        if op == 1 { if operands[0] is .Unsigned(n) { l.labels[n] = pc.to_u32() } }
+        if op == 1 && operands[0] is .Unsigned(n) {
+            if sparse {
+                let _ = l.sparse.insert(n, l.labels.len())
+                l.labels.push(pc.to_u32())
+            } else { l.labels[n] = pc.to_u32() }
+        }
         if !is_silent(op) { pc += 1 }
     }
     (pc - 1).to_u32()
@@ -378,7 +398,7 @@ priv fn bits_needed(mut l: Loader) -> u64 fails { LoadError } {
 
 /// Where a label is. 0 for none.
 priv fn place(mut l: Loader) -> u32 fails { LoadError } {
-    match take(mut l)? { .Label(n) => l.labels[n], .Unsigned(0) => 0, _ => fail wrong(l) }
+    match take(mut l)? { .Label(n) => label_pc(l, n), .Unsigned(0) => 0, _ => fail wrong(l) }
 }
 
 priv fn list_length(mut l: Loader) -> u64 fails { LoadError } {
@@ -1052,8 +1072,24 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let a = value(mut vm, mut l, file)?
             matches(mut vm, mut l, file, a, f)?
         }
-        // Tests for native records, which OTP 29 has added. There are none here, so all of them say no.
-        186 | 187 | 190 => .Jump { to: place(mut l)? }
+        186 | 187 | 190 => {
+            let miss = place(mut l)?
+            let a = value(mut vm, mut l, file)?
+            let scope = if l.opcode == 186 { 0 } else { value(mut vm, mut l, file)? }
+            let name = if l.opcode == 187 { value(mut vm, mut l, file)? } else { 0 }
+            .RecordTest { a, scope, name, mode: l.opcode.to_u32(), miss }
+        }
+        188 | 191 => {
+            let miss = place(mut l)?
+            let a = value(mut vm, mut l, file)?
+            let single = l.opcode == 191
+            let name = if single { value(mut vm, mut l, file)? } else { 0 }
+            let n = if single { 2 } else { list_length(mut l)? }
+            if n % 2 != 0 { fail wrong(l) }
+            let at = values(mut vm, mut l, file, n)?
+            .RecordFields { a, at, n: (n / 2).to_u32(), miss, name, module: if single { l.module } else { NO_NAME } }
+        }
+        189 => put_record(mut vm, mut l, file)?
         // The BEAM too refuses a module for an instruction it does not have.
         opcode => fail .Unsupported { opcode }
     }

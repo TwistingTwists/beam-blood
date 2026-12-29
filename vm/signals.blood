@@ -178,6 +178,7 @@ priv enum AliasMode {
 /// A monitor of the process it is in. In the order of their references.
 @derive(Copy)
 priv struct Watch {
+    remote: bool,
     reference: u64,
     /// 0 if there was nobody with that name, and [[PORT]] if there was no such port.
     target: u64,
@@ -451,10 +452,11 @@ priv fn down_heard(core: Core, mut p: Process, reference: u64, move reason: Frag
     let w = p.watching[i]
     let _ = try p.watching.remove(i)
     if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
-    let first = p.forget(reference) ?? atom(DOWN)
+    let saved = p.forget(reference) ?? atom(DOWN)
+    let first = if w.remote { p.heap.field(saved, 0) } else { saved }
     let r = p.heap.reference(reference, if w.is_alias { p.me } else { 0 })
     let what = if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }
-    let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node)]) }
+    let who = if w.remote { p.heap.field(saved, 1) } else if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node)]) }
     let why = p.heap.import(move reason)
     let m = p.heap.tuple([first, r, atom(what), who, why])
     if w.urgent { p.add_urgent(m) } else { p.inbox.push(m) }
@@ -550,6 +552,14 @@ priv fn perish_by(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     let reason = p.heap.export(p.doom ?? atom(NORMAL))
     if !core.hatching.is_empty() { hatch_done(mut core, p.me, false) }
     if !core.files.is_empty() { abandon_files(mut core, p.me, cx.self_pid()) }
+    if !core.remote_requests.is_empty() {
+        let obsolete: Vec<u64> = []
+        for id in core.remote_requests.keys_view() {
+            if core.remote_requests.lookup(id) is .Some(r) && r.owner == p.me { obsolete.push(id) }
+        }
+        for id in obsolete { let _ = core.remote_requests.remove(id) }
+    }
+    for c in mut core.connections { c.watchers.retain() { id => id != p.me } }
     if !core.node_watchers.is_empty() { core.node_watchers.retain() { w => w.process != p.me } }
     if !core.known_outside.is_empty() && core.known_outside.remove(p.me).is_some() { core.gone_outside.push(p.me) }
     if !p.tables.is_empty() || !core.tables.moving.is_empty() { abandon_tables(world, mut core, mut p, mut cx) }

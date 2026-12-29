@@ -319,6 +319,11 @@ priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             let _ = drive(world, mut core, mut p, mut cx, LOOK, 0)
         }
         .Down { reference, reason } => {
+            if !core.connections.is_empty() && p.forget(reference) is .Some(saved) {
+                let why = p.heap.import(move reason)
+                dist_down(world, mut core, mut p, mut cx, saved, why)
+                return
+            }
             p.heap.blobs.drop(move reason)
             if core.library_watches.remove(reference).is_some() {
                 core.talk[6] = count(reference).word
@@ -350,6 +355,7 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
     let number = (work & ~FORCED) >> 8
     let t = p.heap.import(move data)
     match what {
+        DIST_INPUT => { let _ = dist_read(world, mut core, mut p, mut cx, t) }
         COMMAND => {
             command_port(world, mut core, mut p, mut cx, from, t, 0)
             answer_from_port(mut core, mut p, mut cx, from, reference, truth(true))
@@ -579,6 +585,24 @@ priv fn close_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
 
 /// Nothing is left of the port but what others wait for.
 priv fn port_ends(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    for i in 0..core.connections.len() {
+        if core.connections[i].port != p.me { continue }
+        if core.connections.try_remove(i) is .Some(c) {
+            disconnect_requests(mut core, mut p, mut cx, c.node)
+            let tag = atom(core.atoms.intern("nodedown"))
+            let msg = p.heap.tuple([tag, atom(c.node)])
+            for id in c.watchers { post(mut core, mut p, mut cx, id, msg) }
+            let info = p.heap.tuple([atom(core.atoms.intern("node_type")), atom(core.atoms.intern(if c.flags & 1 == 1 { "visible" } else { "hidden" }))])
+            let list = p.heap.list([info], NIL)
+            let detailed = p.heap.tuple([tag, atom(c.node), list])
+            for j in 0..core.node_watchers.len() {
+                let w = core.node_watchers[j]
+                if w.how & ONLY_HIDDEN == 0 && c.flags & 1 == 0 { continue }
+                post(mut core, mut p, mut cx, w.process, if w.how == 0 { msg } else { detailed })
+            }
+        }
+        break
+    }
     if core.port_data.remove(p.me) is .Some(f) { p.heap.blobs.drop(move f) }
     let _ = core.tracing.tracees.remove(p.me)
     let .Some(d) = core.doors.remove(p.me) else { return }

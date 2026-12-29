@@ -2,6 +2,10 @@
 namespace vm
 
 priv fn install_system(mut vm: Vm) {
+    vm.native("erts_internal", "get_dflags", 0, handshake_flags)
+    vm.native("erts_internal", "new_connection", 1, new_connection)
+    vm.act("erts_internal", "abort_pending_connection", 2, abort_connection)
+    vm.act("erts_internal", "create_dist_channel", 3, create_channel)
     let m = "erlang"
     vm.act(m, "system_info", 1, act_system_info)
     vm.native(m, "system_flag", 2, native_system_flag)
@@ -337,32 +341,67 @@ priv fn native_env(world: World, mut core: Core, mut p: Process, move a: Args) -
     .Some(p.heap.list(all, NIL))
 }
 
-/// Whether the node of a process takes text in Unicode. There are no other nodes yet.
-priv fn native_unicode_io(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) { .Some(truth(p.heap.as_address(a.a) is .Some(_))) } else { .None } }
+/// Whether the node of a process takes text in Unicode.
+priv fn native_unicode_io(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_kind(a.a, KIND_PID) { return .None }
+    if p.heap.as_address(a.a).is_some() { return .Some(truth(true)) }
+    let node = node_of(core, p.heap, a.a).0
+    .Some(truth(connection(core, node) is .Some(i) && core.connections[i].flags & 0x1000 != 0))
+}
 
-/// There is no node but this one yet.
 priv fn native_nodes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if is_absent(a.a) { return .Some(NIL) }
-    let kinds = if a.a.is_atom() { [a.a].to_vec() } else { p.heap.items(a.a)? }
+    let kinds = if is_absent(a.a) { [atom(core.atoms.intern("visible"))].to_vec() } else if a.a.is_atom() { [a.a].to_vec() } else { p.heap.items(a.a)? }
     let own = false
-    for k in kinds { match core.atoms.name(k.as_atom()?) { "this" | "known" => own = true, "visible" | "hidden" | "connected" => {}, _ => return .None } }
-    let here = atom(core.atoms.node)
-    .Some(if own { p.heap.list([here], NIL) } else { NIL })
+    let visible = false
+    let hidden = false
+    for k in kinds {
+        match core.atoms.name(k.as_atom()?) {
+            "this" => own = true
+            "known" => { own = true
+                visible = true
+                hidden = true }
+            "visible" => visible = true
+            "hidden" => hidden = true
+            "connected" => { visible = true
+                hidden = true }
+            _ => return .None
+        }
+    }
+    let nodes: Vec<Term> = []
+    if own { nodes.push(atom(core.atoms.node)) }
+    for c in core.connections {
+        if c.port != 0 && (if c.flags & 1 == 1 { visible } else { hidden }) { nodes.push(atom(c.node)) }
+    }
+    .Some(p.heap.list(nodes, NIL))
 }
 /// With what the second argument asks to know of each.
 priv fn native_nodes_with(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let list = native_nodes(world, mut core, mut p, Args { a: a.a, b: ABSENT, c: ABSENT, d: ABSENT })?
     if !p.heap.is_map(a.b) { return .None }
     let about: Vec<Entry> = []
+    let recognized: u64 = 0
     for name in ["connection_id", "node_type"] {
         let key = atom(core.atoms.intern(name))
         let .Some(wanted) = map_get(world, core, p.heap, a.b, key) else { continue }
+        recognized += 1
         if wanted.is(TRUE) { about.push(Entry { key, value: atom(if name == "node_type" { core.atoms.intern("this") } else { UNDEFINED }) }) } else if !wanted.is(FALSE) { return .None }
     }
+    if recognized != p.heap.map_size(a.b) { return .None }
     if list.is_nil() { return .Some(NIL) }
-    let unique = true
-    let map = map_of(world, core, mut p.heap, move about, mut unique)
-    let one = p.heap.tuple([atom(core.atoms.node), map])
-    .Some(p.heap.list([one], NIL))
+    let nodes: Vec<Term> = []
+    let key = core.atoms.intern("node_type")
+    for node in p.heap.items(list)? {
+        let details = about[..].to_vec()
+        if connection(core, node.as_atom()?) is .Some(i) {
+            let flags = core.connections[i].flags
+            for e in mut details {
+                e.value = if e.key.is(key) { atom(core.atoms.intern(if flags & 1 == 1 { "visible" } else { "hidden" })) } else { count(core.connections[i].id & 0xff_ffff) }
+            }
+        }
+        let unique = true
+        let map = map_of(world, core, mut p.heap, move details, mut unique)
+        nodes.push(p.heap.tuple([node, map]))
+    }
+    .Some(p.heap.list(nodes, NIL))
 }
 priv fn native_is_alive(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(core.atoms.node != NONODE)) }

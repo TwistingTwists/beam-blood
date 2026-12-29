@@ -539,13 +539,24 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
     }
     if !to.is_boxed() { return false }
     match p.heap.kind(to) {
-        // What has no address here is on another node, and those cannot be reached yet.
+        KIND_PID if p.heap.is_foreign(to) => {
+            let node = node_of(core, p.heap, to).0
+            let ctl = p.heap.tuple([count(2), atom(core.atoms.intern("")), to])
+            let _ = dist_frame(world, mut core, mut p, mut cx, node, ctl, message)
+            true
+        }
         KIND_PID | KIND_PORT => {
             let .Some(address) = p.heap.as_address(to) else { return true }
             post_to(mut core, mut p, mut cx, address, message)
         }
         // A reference that is no alias, or no longer, takes everything and does nothing.
         KIND_REFERENCE => {
+            if p.heap.is_foreign(to) {
+                let node = node_of(core, p.heap, to).0
+                let from = p.heap.address(p.me)
+                let ctl = p.heap.tuple([count(33), from, to])
+                let _ = dist_frame(world, mut core, mut p, mut cx, node, ctl, message)
+            }
             if p.heap.alias_of(to) is .Some(owner) {
                 let body = p.heap.export(message)
                 pay_for(mut cx, body)
@@ -558,7 +569,12 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
             if p.heap.size(to) != 2 { return false }
             let .Some(name) = p.heap.field(to, 0).as_atom() else { return false }
             let .Some(node) = p.heap.field(to, 1).as_atom() else { return false }
-            if node != core.atoms.node { return true }
+            if node != core.atoms.node {
+                let from = p.heap.address(p.me)
+                let ctl = p.heap.tuple([count(6), from, atom(core.atoms.intern("")), atom(name)])
+                let _ = dist_frame(world, mut core, mut p, mut cx, node, ctl, message)
+                return true
+            }
             let .Some(address) = core.names.lookup(name) else { return true }
             post_to(mut core, mut p, mut cx, address, message)
         }
@@ -849,6 +865,19 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc = return_from(mut p)
             }
             .RoomConsDeallocateReturn { live, head, tail, to, words } => {
+                // Build runs of cells while unwinding recursive map frames.
+                // The next continuation must be this same instruction.
+                if native_loops() && live == 1 && head == IN_Y && tail == IN_X && to == IN_X && words == 1 {
+                    let home = pc
+                    loop {
+                        keep_room(world, mut core, mut p, 1, mut allowed)
+                        let h = Term { word: yr(p, IN_Y) }
+                        core.x[0] = p.heap.cons(h, Term { word: core.x[0] }).word
+                        pc = return_through(mut p, 1)
+                        if pc != home { break }
+                    }
+                    continue
+                }
                 keep_room(world, mut core, mut p, live.to_u64(), mut allowed)
                 let h = get(world, core, p, head)
                 let t = get(world, core, p, tail)
@@ -979,6 +1008,54 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 allowed = words_allowed(world, p)
             }
 
+            .PackedAppend { at, n, to, widths, .. } => {
+                if append_word(world, core, mut p, at.to_u64(), n.to_u64(), widths) is .Some(t) {
+                    set(world, mut core, mut p, to, t)
+                    pc += 1
+                } else { pc = medium_step(world, mut core, mut p, pc) }
+                allowed = words_allowed(world, p)
+            }
+            .ReadRun { regs, limits, home, miss, short } => pc = read_run(mut core, mut p, mut left, allowed, regs, limits, home, miss, short, pc)
+            .ReadByte { pair, save, dest, miss, short } => pc = read_byte(mut core, mut p, pair, save, dest, miss, short, pc)
+            .TupleLoop { home, miss, width, export } => {
+                if pc == home && left >= 2 && p.heap.own.words.len() < allowed && world.exports[export.to_u64()].target is .Native(_) {
+                    tuple_run(mut core, mut p, mut left, width, allowed)
+                    keep_room(world, mut core, mut p, 2, mut allowed)
+                }
+                if core.x[0] == TAG_SMALL { pc += 1 } else { pc = miss }
+            }
+            .ListDescent { home, miss } => {
+                // The continuation may do anything. Preserve its head and
+                // return address for every call, including the outermost.
+                let cell = Term { word: core.x[0] }
+                if pc == home && p.heap.own.words.len() < allowed {
+                    while left > 0 && cell.is_cons() {
+                        p.stack.push(p.cp.to_u64() << 4 | TAG_RETURN)
+                        p.stack.push(p.heap.head(cell).word)
+                        p.cp = home + 4
+                        cell = p.heap.tail(cell)
+                        left -= 1
+                    }
+                    core.x[0] = cell.word
+                }
+                if cell.is_cons() { pc += 1 } else { pc = miss }
+            }
+            .MapLoop { home, miss } => {
+                if pc == home && left >= 2 && p.heap.own.words.len() < allowed { map_run(world, mut core, mut p, mut left, home) }
+                if core.x[1] & 7 == TAG_CONS { pc += 1 } else { pc = miss }
+            }
+            .FoldLoop { home, miss, to } => {
+                if pc == home && left >= 2 && p.heap.own.words.len() < allowed { fold_run(world, mut core, mut p, mut left, to) }
+                if core.x[2] & 7 == TAG_CONS { pc += 1 } else { pc = miss }
+            }
+            .MathBlock { id, native, a, b, to } => {
+                // Every guard precedes the first write. On failure, execute just
+                // the original multiply and dispatch its successor normally.
+                let width = run_math_block(id, mut core)
+                if width == 0 {
+                    pc = calculate_whole(world, mut core, mut p, .Multiply, native, a, b, to, 0, pc, mut allowed)
+                } else { pc += width }
+            }
             .Multiply { native, a, b, to, miss } => {
                 pc = calculate_whole(world, mut core, mut p, .Multiply, native, a, b, to, miss, pc, mut allowed)
                 // Mostly a sum comes next.
@@ -1035,6 +1112,32 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                     continue
                 }
                 if word.to_i64() < y.to_i64() { pc += 1 } else { pc = miss.black_box() }
+            }
+            .Compiled { id, home, a, b, miss, exact } => {
+                // A trace detour copies the first instruction. Never bypass its recursive call events.
+                // The compiled functions cannot allocate. An outstanding collection still needs the slow path.
+                if pc == home && left > 0 && p.heap.own.words.len() < allowed {
+                    let fuel = left
+                    let peak: u32 = 0
+                    let answer = run_compiled(id, mut core, mut peak, mut fuel)
+                    if answer == NATIVE_RESUME {
+                        left = fuel
+                        continue
+                    }
+                    if answer != NATIVE_EXIT {
+                        // process_info observes stack capacity. Reproduce the high-water
+                        // mark once, using the same growth policy as enter_frame.
+                        stack_peak(mut p, peak)
+                        core.x[0] = small(answer).word
+                        left = fuel
+                        pc = return_from(mut p)
+                        continue
+                    }
+                }
+                let lhs = get(world, core, p, a)
+                let rhs = get(world, core, p, b)
+                let ok = if exact { same_term(p.heap, lhs, rhs) } else { !less(world, core, p, lhs.word, rhs.word) }
+                if ok { pc += 1 } else { pc = miss }
             }
             .IsAtLeast { a, b, miss } => {
                 let x = get(world, core, p, a)
@@ -1374,7 +1477,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc += 1
             }
 
-            .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
+            .RecordFields { .. } | .RecordTest { .. } | .PutRecord { .. } | .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
                 let next = medium(world, mut core, mut p, pc)
                 // It has them all, or this would go on for ever.
                 if next == pc { break }
@@ -1545,7 +1648,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
         .BitsUnit { a, unit, miss } => pc = if remaining(p.heap, get(world, core, p, a)).bits % unit.to_u64() == 0 { pc + 1 } else { miss }
         .BitsField { a, field, miss } => pc = if match_field(world, mut core, mut p, get(world, core, p, a), world.fields[field.to_u64()]) { pc + 1 } else { miss }
         .BitsText { a, at, bits, miss } => pc = if match_text(world, core, mut p.heap, get(world, core, p, a), at.to_u64(), bits.to_u64()) { pc + 1 } else { miss }
-        .BitsBuild { at, n, to, miss } => {
+        .BitsBuild { at, n, to, miss } | .PackedAppend { at, n, to, miss, .. } => {
             if build_bits(world, mut core, mut p, at.to_u64(), n.to_u64()) is .Some(t) {
                 set(world, mut core, mut p, to, t)
                 pc += 1
@@ -1592,6 +1695,54 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             }
             if next != miss { set(world, mut core, mut p, to, m) }
             pc = next
+        }
+        .RecordTest { a, scope, name, mode, miss } => {
+            let r = get(world, core, p, a)
+            let ok = p.heap.is_kind(r, KIND_RECORD) && (mode == 186 ||
+                (mode == 187 && p.heap.field(r, 0) == get(world, core, p, scope) && p.heap.field(r, 1) == get(world, core, p, name)) ||
+                (mode == 190 && (p.heap.field(r, 2).is(TRUE) || p.heap.field(r, 0) == get(world, core, p, scope))))
+            pc = if ok { pc + 1 } else { miss }
+        }
+        .RecordFields { a, at, n, miss, name, module } => {
+            let r = get(world, core, p, a)
+            let ok = p.heap.is_kind(r, KIND_RECORD) && (module == NO_NAME ||
+                (p.heap.field(r, 0).is(module) && p.heap.field(r, 1) == get(world, core, p, name)))
+            if ok {
+                for i in 0..n.to_u64() {
+                    let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
+                    let .Some(v) = record_value(p.heap, r, k) else {
+                        ok = false
+                        break
+                    }
+                    set(world, mut core, mut p, world.lists[at.to_u64() + 2 * i + 1], v)
+                }
+            }
+            pc = if ok { pc + 1 } else { refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADRECORD), r) }
+        }
+        .PutRecord { at, n, src, to, miss } => {
+            let old = get(world, core, p, src)
+            let base = at.to_u64()
+            if !old.is_nil() && (!p.heap.is_kind(old, KIND_RECORD) ||
+                p.heap.field(old, 0) != get(world, core, p, world.lists[base]) ||
+                p.heap.field(old, 1) != get(world, core, p, world.lists[base + 1])) {
+                pc = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADRECORD), old)
+            } else {
+                let t = p.heap.begin(KIND_RECORD, 3 + 2 * n.to_u64())
+                for j in 0..3u64 {
+                    let v = get(world, core, p, world.lists[base + j])
+                    p.heap.push(v)
+                }
+                for j in 0..n.to_u64() {
+                    let i = base + 3 + 3 * j
+                    let k = get(world, core, p, world.lists[i])
+                    let v = get(world, core, p, world.lists[i + 1])
+                    if !old.is_nil() && world.lists[i + 2] == 0 && record_value(p.heap, old, k) is .Some(prev) { v = prev }
+                    p.heap.push(k)
+                    p.heap.push(v)
+                }
+                set(world, mut core, mut p, to, t)
+                pc += 1
+            }
         }
         .MapGet { map, at, n, miss } => {
             let m = get(world, core, p, map)

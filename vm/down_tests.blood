@@ -30,12 +30,12 @@ test "I11 a DOWN goes before the end of a monitor when a mailbox is small" {
     let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100, mailbox_capacity: 1 })
     let watcher = process_new(rt.engine.world, mut rt.engine.core, PERISH)
     // Whom it watches only shows in the message, so any number does.
-    watcher.watching.push(Watch { reference: 5, target: 1, name: NO_NAME, is_alias: false, urgent: false })
+    watcher.watching.push(Watch { remote: false, reference: 5, target: 1, name: NO_NAME, is_alias: false, urgent: false })
     let .Ok(there) = rt.spawn(move watcher) else { assert false; return }
     let ending = process_new(rt.engine.world, mut rt.engine.core, PERISH)
     ending.doom = .Some(atom(NORMAL))
     ending.watched.push(Watcher { from: there.raw(), reference: 5 })
-    ending.watching.push(Watch { reference: 9, target: there.raw(), name: NO_NAME, is_alias: false, urgent: false })
+    ending.watching.push(Watch { remote: false, reference: 9, target: there.raw(), name: NO_NAME, is_alias: false, urgent: false })
     let .Ok(_) = rt.spawn(move ending) else { assert false; return }
     // What the first one has at the end of its turn, after it has taken in everything.
     assert rt.run_by(100) { mut vm, mut p, mut cx =>

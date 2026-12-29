@@ -237,9 +237,9 @@ priv fn boxed_hash(world: World, limits: Limits, h: Heap, first: Term) -> u64 {
         let n = h.size(t)
         let kind = h.kind(t)
         match kind {
-            KIND_TUPLE | KIND_FUN => {
+            KIND_TUPLE | KIND_RECORD | KIND_FUN => {
                 let start: u64 = 0
-                if kind == KIND_TUPLE {
+                if kind == KIND_TUPLE || kind == KIND_RECORD {
                     alpha(mut m, 6)
                     beta(mut m, n)
                 } else {

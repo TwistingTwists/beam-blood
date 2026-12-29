@@ -100,3 +100,28 @@ pub fn Module.chunk(m: Module, file: [u8], name: [u8]) -> Option<Vec<u8>> {
     for c in m.chunks { if c.id == id { return .Some(c.contents(file).to_vec()) } }
     .None
 }
+
+/// OTP 29 encodes each Recs entry as call_last with a field/default list.
+pub fn Module.record_definitions(m: Module, file: [u8]) -> Vec<Vec<Operand>> fails { Malformed } {
+    let defs: Vec<Vec<Operand>> = []
+    let .Some(c) = find_chunk(m.chunks, b"Recs")? else { return defs }
+    let w = m.walk(file)
+    w.r = chunk_reader(file, c)
+    w.max_opcode = 5
+    let bad = Malformed { at: c.at, fault: .BadOperand }
+    if read_word(mut w.r)? != 0 { fail bad }
+    let count = read_word(mut w.r)?
+    let fields = read_word(mut w.r)?
+    for _ in 0..count {
+        let row: Vec<Operand> = []
+        let .Some(5) = w.next(mut row)? else { fail bad }
+        if row.len() < 3 || !(row[0] is .Atom(_)) || !(row[1] is .Atom(_)) { fail bad }
+        let .List(n) = row[2] else { fail bad }
+        if n % 2 != 0 || n / 2 > fields { fail bad }
+        fields -= n / 2
+        defs.push(move row)
+    }
+    if fields != 0 { fail bad }
+    read_end(w.r)?
+    defs
+}
