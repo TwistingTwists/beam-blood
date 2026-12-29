@@ -561,8 +561,16 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             held(mut p, reference, atom(core.atoms.ids.id(SUSPENDED)), truth(true))
         }
         .Ask { from, number, what } => {
+            // A receiver can go straight back to sleep without allocating.
+            // At the start of its turn all its roots are on the stack or
+            // in the process. Collect before acknowledging, outside the
+            // temporary heap mark used to build other answers.
             let service_gc = cx.servicing() && what is .Collect
-            let answer = answer_to(world, mut core, mut p, move what)
+            let answer = if !service_gc && what is .Collect && p.waits && p.saved.is_empty() && p.asking == 0 && p.me & PORT == 0 {
+                p.limit = 0
+                collect(world, mut core, mut p, mut cx, 0)
+                Fragment.of(truth(true))
+            } else { answer_to(world, mut core, mut p, move what) }
             if service_gc {
                 // A borrowed turn ends after signals. Waiting for the next
                 // ordinary turn could leave the heap uncollected indefinitely.
@@ -677,6 +685,7 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     if p.name != NO_NAME { let _ = core.take_name_away(p.name, p.me) }
     for l in p.links.all {
         if l.version & 1 == 0 { continue }
+        if core.crew && l.peer & PORT == 0 && !reason.root.is(NORMAL) && cx.some_are_away() && end_native(mut core, mut p.heap.blobs, mut cx, l.peer, p.me, false, reason) { continue }
         let why = p.heap.blobs.another(reason)
         signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }
@@ -778,6 +787,8 @@ priv fn perish_notifying(world: World, mut core: Core, mut p: Process, mut cx: a
                 if take_watch(mut core.fronts[reference % FRONTS], reference).is_some() { down(mut core, mut p.heap, mut cx, reference) }
                 continue
             }
+            // These signals were included in the close under the sender lock.
+            if (m is .Monitor { .. } || m is .Tie { version, .. } && version & 1 != 0) && p.setting(AWAY_ENDED, 0) != 0 { continue }
             // An Inherit here has already been dealt with, possibly by passing it to an heir.
             undelivered(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, move m)
         }

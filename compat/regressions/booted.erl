@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([binary_holders/0, invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bounded_sequences/0, bounded_rows/0, bounded_addresses/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, bounded_products/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -47,6 +47,10 @@ waits_for_whole_milliseconds() ->
 
 %% One that has caught nothing is the same each time, and nobody knows who made it.
 constant_funs() ->
+    [begin
+         Text = integer_to_binary(N,Base),
+         Text = list_to_binary(integer_to_list(N,Base))
+     end || N <- [0,1,-1,1 bsl 59,-(1 bsl 59),(1 bsl 59)-1], Base <- lists:seq(2,36)],
     Make = fun() -> fun(X) -> {x, X} end end, F = Make(), Z = self(), G = fun(X) -> {Z, X} end,
     say([erts_debug:same(Make(), Make()), erts_debug:flat_size(F), erts_debug:flat_size(G), [erlang:fun_info(X, pid) =:= {pid, whereis(init)} || X <- [F, G]], erlang:fun_info(F, env)]),
     spawn(fun() -> receive {A, H} -> A ! {erts_debug:same(H, F), H(1)} end end) ! {Z, F}, receive M -> say(M) end,
@@ -479,6 +483,17 @@ next_tcp(S) ->
 %% I4, I6, I7, I10. Readers reconstruct each round independently. Keep
 %% their views live across growth, collection, migration and writer exit.
 shared_views() ->
+    %% Several views can refer to one young, inline chunk.
+    [begin
+         Bin = binary:copy(<<I>>,I),
+         <<_:3,Body:9/bits,_/bits>> = Bin,
+         Tail = binary:part(Bin,1,I-1),
+         Views = {Body,Tail,Bin,Body},
+         erlang:garbage_collect(),
+         {Body,Tail,Bin,Body} = Views,
+         <<I,Tail/binary>> = Bin,
+         <<_:3,Body:9/bits,_/bits>> = binary:copy(<<I>>,I)
+     end || I <- [2,31,65,128,255]],
     Count = min(8, erlang:system_info(schedulers_online)),
     Readers = [spawn_opt(fun() -> read_views(S, []) end,
                          [link, {scheduler, S}]) || S <- lists:seq(1, Count)],
@@ -660,6 +675,10 @@ next_input(S, N) ->
 %% A whole piece has its own right to append. An unsuccessful search,
 %% in contrast, returns the argument. Keep collection out of this check.
 full_views() ->
+    [begin
+         <<_:3,One:1/binary,_/bits>> = <<0:3,I,0:5>>,
+         <<I,I,I>> = iolist_to_binary([One,[<<I>>]|One])
+     end || I <- lists:seq(0,255)],
     {Pid, Ref} = spawn_opt(fun() ->
         [append_piece(K) || K <- [part, bif, left, right, short, raw, no_match]],
         ok
@@ -743,6 +762,11 @@ bag_chain() ->
     M = maps:from_list([{I,#{I => [S,B]}} || I <- lists:seq(1,40)]),
     Values = [-0.0,0.0,1,1.0,1 bsl 120,-(1 bsl 120),B,S,L,<<3:2>>,<<2:2>>,
               #{a => [1|tail]},#{a => [1.0|tail]},M,fun lists:reverse/1,make_ref(),self()],
+    Prefix = lists:seq(1,1024),
+    Tails = [{Prefix ++ Tail,tail} || Tail <- [[],[1],[1.0],atom,{B,make_ref()}]],
+    true = ets:insert(T,Tails),
+    true = ets:insert(T,binary_to_term(term_to_binary(Tails))),
+    Tails = ets:lookup(T,tail),
     Rows = [{X,key} || X <- Values],
     Copies = binary_to_term(term_to_binary(Rows)),
     true = ets:insert_new(T,Rows ++ Copies),
@@ -750,6 +774,17 @@ bag_chain() ->
     [] = ets:lookup(T,new),
     [true = ets:insert(T,R) || R <- Copies],
     Rows = ets:lookup(T,key),
+    Values = ets:lookup_element(T,key,1),
+    [begin
+         D = ets:new(rows,[Type]),
+         true = ets:insert(D,[{k,1,S},{k,2,B},{k,3}]),
+         [1,2,3] = ets:lookup_element(D,k,2),
+         none = ets:lookup_element(D,absent,2,none),
+         try ets:lookup_element(D,k,3,none) of
+             _ -> error(expected_badarg)
+         catch error:badarg -> ok end,
+         true = ets:delete(D)
+     end || Type <- [bag,duplicate_bag]],
     true = ets:safe_fixtable(T,true),
     true = ets:delete_object(T,{1,key}),
     true = ets:insert(T,{1,key}),
@@ -939,3 +974,135 @@ invalid_wait() ->
     end || T <- [invalid,-1,1 bsl 32,1.5]],
     erlang:display(ok).
 invalid_wait(T) -> receive never -> unexpected after T -> timeout end.
+%% A product may need one, two or three limbs. Use the result as a
+%% live operand across a collection and again after a failing guard.
+bounded_products() ->
+    Ns = [0, 1, -1, 1 bsl 58, -(1 bsl 59), 1 bsl 59, (1 bsl 64)-1,
+          -(1 bsl 127), (1 bsl 128)-1, 1 bsl 129],
+    [begin
+        X = A * B, X = B * A,
+        true = erlang:garbage_collect(),
+        true = B =:= 0 orelse X div B =:= A,
+        true = checked_product(A, B, X),
+        false = checked_product(A, bad, X)
+    end || A <- Ns, B <- Ns],
+    ok.
+
+checked_product(A, B, X) when A * B =:= X -> true;
+checked_product(_, _, _) -> false.
+
+bounded_sequences() ->
+    [begin
+        L = [{I, self(), make_ref(), <<I>>} || I <- lists:seq(1, N)],
+        T = list_to_tuple(L),
+        true = erlang:garbage_collect(),
+        L = tuple_to_list(T),
+        try list_to_tuple([T | wrong]) of _ -> error(accepted_tail) catch error:badarg -> ok end,
+        try tuple_to_list(L) of _ -> error(accepted_list) catch error:badarg -> ok end
+    end || N <- [0, 1, 11, 12, 13, 23]],
+    ok.
+
+%% Colliding hints, deletion, reuse, a non-leading key and a counter
+%% crossing the small-integer boundary in both directions.
+bounded_rows() ->
+    T = ets:new(rows, [set, private, {keypos, 2}]),
+    V = (1 bsl 59) - 2,
+    true = ets:insert(T, [{first, 1, V}, {other, 129, 7}]),
+    [begin
+        true = ets:member(T, 1),
+        [{other, 129, 7}] = ets:lookup(T, 129),
+        first = ets:lookup_element(T, 1, 1),
+        A = ets:update_counter(T, 1, 1),
+        B = ets:update_counter(T, 1, 1),
+        true = A + 1 =:= B,
+        V = ets:update_counter(T, 1, -2),
+        true = ets:delete(T, 129),
+        false = ets:member(T, 129),
+        true = ets:insert(T, {other, 129, 7})
+    end || _ <- lists:seq(1, 50)],
+    [begin try F() of _ -> error(accepted_badarg) catch error:badarg -> ok end end ||
+        F <- [fun() -> ets:lookup_element(T, 129, 4) end,
+              fun() -> ets:update_counter(T, 1, wrong) end]],
+    true = ets:delete(T),
+    try ets:member(T, 1) of _ -> error(stale_table) catch error:badarg -> ok end.
+
+%% A fast table call must validate its address again, including after
+%% renaming and reuse. A stored reference can be a literal.
+bounded_addresses() ->
+    [begin
+        A = ets:new(first_set, [named_table, set, Access, {write_concurrency, W}, {read_concurrency, R}]),
+        true = ets:insert(A, {7, 12, 17}),
+        Id = ets:whereis(A),
+        ok = persistent_term:put(saved_table, Id),
+        try
+            Id = persistent_term:get(saved_table),
+            [begin
+                true = ets:member(Ref, 7),
+                [{7, 12, 17}] = ets:lookup(Ref, 7),
+                17 = ets:lookup_element(Ref, 7, 3),
+                13 = ets:update_counter(Ref, 7, 1),
+                12 = ets:update_counter(Ref, 7, -1)
+            end || Ref <- [A, persistent_term:get(saved_table)]],
+            second_set = ets:rename(A, second_set),
+            try ets:member(A, 7) of _ -> error(old_name) catch error:badarg -> ok end,
+            A = ets:new(first_set, [set, named_table, Access, {write_concurrency, W}]),
+            true = ets:insert(A, {7, 80, 81}),
+            81 = ets:lookup_element(A, 7, 3),
+            82 = ets:update_counter(A, 7, 2),
+            12 = ets:lookup_element(second_set, 7, 2),
+            12 = ets:lookup_element(persistent_term:get(saved_table), 7, 2),
+            true = ets:delete(second_set),
+            try ets:update_counter(persistent_term:get(saved_table), 7, 9) of
+                _ -> error(stale_reference)
+            catch error:badarg -> ok end,
+            82 = ets:lookup_element(A, 7, 2),
+            true = ets:delete(A)
+        after persistent_term:erase(saved_table) end
+    end || W <- [false, true], R <- [false, true], Access <- [public, protected]],
+    ok.
+
+%% I1, I4, I10. Ask the owner both ways and again after it has ended.
+%% Compare identity without printing an address. Keep the view live past the collection.
+binary_holders() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        B = binary:copy(<<42>>, 1024), V = binary:part(B, 2, 900),
+        put(view, V),
+        erlang:garbage_collect(),
+        {binary, [{Id, 1024, 1}]} = process_info(self(), binary),
+        Parent ! {self(), Id},
+        receive done -> Parent ! {binary:last(B), byte_size(get(view))} end
+    end),
+    receive {Pid, Id} when is_integer(Id) ->
+        One = {binary, [{Id, 1024, 1}]},
+        One = process_info(Pid, binary),
+        [One, {message_queue_len, 0}, One] = process_info(Pid, [binary, message_queue_len, binary])
+    end,
+    Pid ! done,
+    receive {42, 900} -> ok end,
+    receive {'DOWN', Ref, process, Pid, normal} -> undefined = process_info(Pid, binary) end,
+    %% No allocation after the explicit collection, even for the acknowledgement.
+    Q = spawn_link(fun() ->
+        _ = binary:copy(<<1>>, 1024),
+        erlang:garbage_collect(),
+        Parent ! collected,
+        receive done -> ok end
+    end),
+    receive collected -> {binary, []} = process_info(Q, binary) end,
+    Q ! done,
+    %% A remote major collection must also finish before acknowledging.
+    R = spawn_link(fun() ->
+        First = binary:copy(<<2>>, 1024),
+        Second = binary:copy(<<4>>, 300),
+        put(held, {Second, First}),
+        _ = binary:copy(<<3>>, 777),
+        Parent ! ready,
+        receive done -> {X,Y} = get(held), Parent ! {byte_size(X),byte_size(Y)} end
+    end),
+    receive ready -> ok end,
+    true = erlang:garbage_collect(R),
+    {binary, Live} = process_info(R, binary),
+    [{300,1},{1024,1}] = lists:sort([{Size,Count} || {_,Size,Count} <- Live]),
+    R ! done,
+    receive {300,1024} -> ok end,
+    say(ok).

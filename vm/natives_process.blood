@@ -486,6 +486,75 @@ priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     .Some(truth(true))
 }
 
+priv const AWAY_ENDED: u32 = 4_294_967_289
+priv const AWAY_LINK: u64 = 1
+priv const AWAY_WATCH: u64 = 2
+
+/// Replay changes accepted before close against the published name, trap
+/// flag and triples of (kind, peer, version or monitor reference).
+priv fn include_watch(m: Message, mut note: Vec<u64>) -> bool {
+    match m {
+        .Monitor { from, reference } => if from != HOST { note.push(AWAY_WATCH); note.push(from); note.push(reference) }
+        .Demonitor { reference } => for i in 0..note.len() / 3 {
+            let at = 2 + i * 3
+            if note[at] == AWAY_WATCH && note[at + 2] == reference { note[at] = 0 }
+        }
+        .Tie { from, version } => {
+            for i in 0..note.len() / 3 {
+                let at = 2 + i * 3
+                if note[at] == AWAY_LINK && note[at + 1] == from {
+                    note[at + 2] = std.num.max(note[at + 2], version)
+                    return true
+                }
+            }
+            note.push(AWAY_LINK); note.push(from); note.push(version)
+        }
+        .Exit { .. } | .Inherit { .. } => return false
+        _ => {}
+    }
+    true
+}
+
+priv fn accepts_exit(note: Vec<u64>, from: u64, force: bool) -> bool {
+    if force { return true }
+    if note[1] != 0 { return false }
+    if from == 0 { return true }
+    for i in 0..note.len() / 3 {
+        let at = 2 + i * 3
+        if note[at] == AWAY_LINK && note[at + 1] == from { return note[at + 2] & 1 != 0 }
+    }
+    false
+}
+
+/// Close once under the mailbox lock. Propagate through chains of busy
+/// native calls iteratively. No other scheduler touches the native heap.
+@cold
+priv fn end_native(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, to: u64, from: u64, force: bool, reason: Fragment) -> bool {
+    let pending: Vec<(u64, u64, bool)> = [(to, from, force)]
+    while pending.try_pop() is .Some(item) {
+        let (who, peer, kill) = item
+        let .Some(note) = cx.end_away(pid_of(who), include_watch, { n => accepts_exit(n, peer, kill) }, { => blobs.another(reason) }) else {
+            if who == to && peer == from { return false }
+            let why = blobs.another(reason)
+            signal(core.atoms.ids, mut blobs, mut cx, who, .Exit { from: peer, link: true, alias: 0, urgent: false, reason: move why })
+            continue
+        }
+        if note[0].to_u32() != NO_NAME { let _ = core.take_name_away(note[0].to_u32(), who) }
+        for i in 0..note.len() / 3 {
+            let at = 2 + i * 3
+            let target = note[at + 1]
+            let value = note[at + 2]
+            if note[at] == AWAY_LINK && value & 1 != 0 && target != peer {
+                pending.push((target, who, false))
+            } else if note[at] == AWAY_WATCH {
+                let why = blobs.another(reason)
+                signal(core.atoms.ids, mut blobs, mut cx, target, .Down { reference: value, reason: move why })
+            }
+        }
+    }
+    true
+}
+
 priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
@@ -498,6 +567,13 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         alias = p.heap.word(a.a, 1)
         to = owner
     } else if p.heap.as_address(a.a) is .Some(x) { to = x } else { return .Some(truth(true)) }
+    if !is_alias && to != p.me && to & PORT == 0 && !a.b.is(NORMAL) && core.crew && cx.some_are_away() {
+        let kill = a.b.is(core.atoms.ids.id(KILL))
+        let why = p.heap.export(if kill { atom(core.atoms.ids.id(KILLED)) } else { a.b })
+        let done = end_native(mut core, mut p.heap.blobs, mut cx, to, 0, kill, why)
+        p.heap.blobs.drop(move why)
+        if done { return .Some(truth(true)) }
+    }
     let reason = p.heap.export(a.b)
     if to == p.me {
         // It takes effect before this returns, but behind whatever came first.
@@ -766,8 +842,30 @@ priv fn act_process_info(world: World, mut core: Core, mut p: Process, mut cx: a
         hear(world, mut core, mut p, mut cx)
         return .Some(information(world, mut core, mut p, a.b, true))
     }
+    // The published PC belongs to the native frame. Its heap stays
+    // with the worker. Other questions still travel in signal order.
+    if p.asking == 0 && cx.is_crew() && cx.some_are_away() {
+        if cx.word_of(pid_of(who)) is .Some(places) {
+            if running_info(world, mut core, mut p.heap, a.b, places[0].to_u32()) is .Some(answer) { return .Some(answer) }
+        }
+    }
     let items = p.heap.export(a.b)
     ask(mut core, mut p, mut cx, who, .Info(move items))
+}
+
+priv fn running_info(world: World, mut core: Core, mut h: Heap, what: Term, pc: u32) -> Option<Term> {
+    let items = if what.is_atom() { [what].to_vec() } else { h.items(what)? }
+    let f = world.function_at(pc)?
+    for key in items {
+        let name = core.atoms.name(key.as_atom()?)
+        if name != "current_function" && name != "status" { return .None }
+    }
+    let all: Vec<Term> = []
+    for key in items {
+        let value = if core.atoms.name(key.as_atom()?) == "status" { atom(core.atoms.intern("running")) } else { mfa_of(mut h, export_key(f.module, f.function, f.arity)) }
+        all.push(h.tuple([key, value]))
+    }
+    .Some(if what.is_atom() { all[0] } else { h.list(all, NIL) })
 }
 
 /// `erts_internal:process_display(Pid, backtrace)`. What is wrong with the arguments is an answer.
@@ -832,6 +930,103 @@ priv fn information_all(world: World, mut core: Core, mut p: Process, running: b
 
 priv fn mfa_of(mut h: Heap, key: u64) -> Term { h.tuple([atom((key >> 36).to_u32()), atom((key >> 8 & 0xfff_ffff).to_u32()), count(key & 0xff)]) }
 
+/// Bloom imports messages before the receiver inspects them. OTP leaves
+/// off-heap messages out of the list. Follow just the unconsumed messages.
+priv fn queued_chunks(h: Heap, inbox: [Term]) -> Map<u32, u64> {
+    let skip: Map<u32, u64> = Map.new()
+    let pending = inbox.to_vec()
+    let seen: Map<u64, bool> = Map.new()
+    while pending.try_pop() is .Some(t) {
+        if !is_own(t.word) || seen.contains(t.word) { continue }
+        let _ = seen.insert(t.word, true)
+        if t.is_cons() {
+            pending.push(h.head(t))
+            pending.push(h.tail(t))
+        } else if h.kind(t) == KIND_CHUNK {
+            let start = h.word(t, 1)
+            if start & OUTSIDE != 0 {
+                let id = (start & ~OUTSIDE).to_u32()
+                let n = skip.lookup(id) ?? 0
+                let _ = skip.insert(id, n + 1)
+            }
+        } else if h.kind(t) < KIND_RAW {
+            for i in 0..h.size(t) { pending.push(h.field(t, i)) }
+        }
+    }
+    skip
+}
+
+/// A local send or view of an append can need a second chunk here to
+/// preserve the writer flag. OTP still has one reference. Only look for
+/// these when more than one chunk leads to the same bytes.
+priv fn local_views(words: [u64]) -> Map<u32, u64> {
+    let local: Map<u32, u64> = Map.new()
+    let at: u64 = 0
+    while at < words.len() {
+        let w = words[at]
+        if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+            if w == header(KIND_CHUNK, 3) && words[at + 1] & OUTSIDE != 0 && words[at + 2] == LOCAL_VIEW {
+                let id = (words[at + 1] & ~OUTSIDE).to_u32()
+                let n = local.lookup(id) ?? 0
+                let _ = local.insert(id, n + 1)
+            }
+            at += w >> 8
+        }
+        at += 1
+    }
+    local
+}
+
+/// The owner answers even a question from another process. Each chunk pins
+/// its bytes while we read the shared count. Use its stable table number
+/// in place of a native address. Writable binaries precede the others.
+@cold
+priv fn binary_info(mut p: Process, ids: AtomLayout) -> Term {
+    let outside = p.setting(ids.id(MESSAGE_QUEUE_DATA), 0) == atom(ids.id(OFF_HEAP)).word
+    let queued: Map<u32, u64> = if outside { queued_chunks(p.heap, p.inbox[p.first..]) } else { Map.new() }
+    let repeated = false
+    let here: Map<u32, u64> = Map.new()
+    let resources: Map<u64, u64> = Map.new()
+    for id in p.heap.own.held {
+        let n = here.lookup(id) ?? 0
+        if n != 0 { repeated = true }
+        let _ = here.insert(id, n + 1)
+        let i = id.to_u64()
+        if p.heap.blobs.all[i].kind == MEMORY {
+            let owner = std.bytes.load_u64_le(p.heap.blobs.all[i].bytes, 0)
+            let _ = resources.insert(owner, count_of(p.heap.blobs.all[i]))
+        }
+    }
+    let local: Map<u32, u64> = if repeated && !outside { local_views(p.heap.own.words) } else { Map.new() }
+    let seen: Map<u32, u64> = Map.new()
+    let writers: Vec<Term> = []
+    let others: Vec<Term> = []
+    for id in p.heap.own.held {
+        let i = id.to_u64()
+        let kind = p.heap.blobs.all[i].kind
+        if kind != ORDINARY && kind != MEMORY_BYTES { continue }
+        let room = p.heap.blobs.all[i].writing
+        let n = std.num.max(room, p.heap.blobs.all[i].bytes.len())
+        let refs = count_of(p.heap.blobs.all[i])
+        let copies = here.lookup(id) ?? 1
+        let aliases = std.num.min(copies - 1, local.lookup(id) ?? 0)
+        let omitted = aliases + (queued.lookup(id) ?? 0)
+        let before = seen.lookup(id) ?? 0
+        if before + omitted >= copies { continue }
+        let _ = seen.insert(id, before + 1)
+        refs -= aliases
+        if kind == MEMORY_BYTES {
+            // OTP 29 reports the word-rounded resource including its header.
+            n = 104 + ((p.heap.blobs.all[i].observed + 7) & ~7)
+            refs += resources.lookup(p.heap.blobs.all[i].owner) ?? 0
+        }
+        let entry = p.heap.tuple([count(i + 1), count(n), count(refs)])
+        if room != 0 { writers.push(entry) } else { others.push(entry) }
+    }
+    let tail = p.heap.list(others, NIL)
+    p.heap.list(writers, tail)
+}
+
 priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, running: bool) -> Term {
     if p.heap.is_tuple(item) { return if entry_of(p, p.heap.field(item, 1)) is .Some(i) { p.dictionary[i] } else { atom(UNDEFINED) } }
     let a = item.as_atom() ?? UNDEFINED
@@ -843,6 +1038,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             let name = own_name(core, p)
             if name == NO_NAME { NIL } else { atom(name) }
         }
+        "binary" => binary_info(mut p, core.atoms.ids)
         "message_queue_len" => count(p.waiting())
         "messages" => {
             let all = p.inbox[p.first..].to_vec()

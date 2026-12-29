@@ -33,6 +33,11 @@ pub struct Tables {
     recent: (u64, u64),
     /// A row number, never a reference to its data. Recheck even on the same table.
     suggested: u32,
+    /// Candidate rows for immediate keys. Never retain an address here.
+    hints: [u32; 128],
+    /// Last table needing the general insertion path. A stale hint
+    /// merely sends an insertion through normal lookup and validation.
+    general_insert: u64,
     /// Where that table begins, how many parts it has room for, which element is the key, and whether it is ordered, which only tables with parts say here.
     first: u64, parts: u64, recent_key: u64, in_order: bool,
     /// What this scheduler remembers of the list: where tables are, by the last bits of their numbers, and which numbers names stand for. By
@@ -132,7 +137,7 @@ struct Chain { first: u32, last: u32 }
 priv const NO_ROW: u32 = 4_294_967_295
 priv const PIECE: u64 = 256
 
-fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), suggested: NO_ROW, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
+fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), hints: [NO_ROW; 128], suggested: NO_ROW, general_insert: 0, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
 
 fn Table.new() -> Table {
     Table {
@@ -202,12 +207,19 @@ priv fn lock_place(mut core: Core, i: u64, together: bool) -> bool {
     if core.tables.has_several() && i >= core.tables.held && i - core.tables.held < SHARES && core.tables.held_parts >> i - core.tables.held & 1 != 0 { return false }
     core.let_table_go()
     let waits = false
-    if together { core.tables.easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1) } else { waits = core.tables.locks[i].change(core.tables.readers, i + 1) }
+    if together && core.ordinary != 1 { core.tables.easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1) } else { waits = take_to_change(mut core, i) }
     if !together { core.tables.before = slot_words(core.tables.all[i]) }
     core.tables.held = i
     core.tables.held_parts = 1
     core.tables.together = together
     waits
+}
+/// Locks a place for this scheduler alone and answers whether somebody else had it. With one ordinary scheduler no reader ever announces itself, so
+/// every access, on the host and the dirty schedulers too, takes the lock this way or lets [[SharedLock.alone]] do it.
+@inline
+priv fn take_to_change(mut core: Core, i: u64) -> bool {
+    // The count is fixed once the tables are shared.
+    if core.ordinary == 1 { core.tables.locks[i].alone() } else { core.tables.locks[i].change(core.tables.readers, i + 1) }
 }
 /// Whether this scheduler has more than one part of a table locked. Then it keeps them until it asks for another place.
 @inline
@@ -224,7 +236,7 @@ priv fn lock_parts(mut core: Core, parts: u64) {
 /// It has to be a later one than all that are locked already.
 priv fn lock_one_more(mut core: Core, part: u64) {
     let i = core.tables.first + part
-    let _ = core.tables.locks[i].change(core.tables.readers, i + 1)
+    let _ = take_to_change(mut core, i)
     core.tables.before += slot_words(core.tables.all[i])
     core.tables.held_parts = core.tables.held_parts | 1 << part
 }
@@ -322,7 +334,14 @@ priv fn account_rows(d: TableList, before: u64, after: u64) {
 priv fn unlock_table(mut core: Core) {
     let easy = core.tables.easy
     let i = core.tables.held
-    if core.tables.together { core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy) } else {
+    if core.tables.held_parts == 1 && core.ordinary == 1 {
+        if !core.tables.together {
+            let after = slot_words(core.tables.all[i])
+            let before = core.tables.before
+            account_rows(core.tables.list[0], before, after)
+        }
+        core.tables.locks[i].changed()
+    } else if core.tables.together { core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy) } else {
         let left = core.tables.held_parts
         let after: u64 = 0
         while left != 0 {
@@ -624,7 +643,7 @@ priv fn give_parts(mut core: Core, id: u64) {
     // Nobody knows of this place yet. Who still holds a lock there is about to find out that what was there is gone, and waits for nobody.
     for k in 0..parts.len() {
         let i = to + k
-        let _ = core.tables.locks[i].change(core.tables.readers, i + 1)
+        let _ = take_to_change(mut core, i)
         account_rows(core.tables.list[0], slot_words(core.tables.all[i]), slot_words(parts[k]))
         std.mem.swap(mut core.tables.all[i], mut parts[k])
         core.tables.locks[i].changed()
@@ -1021,6 +1040,22 @@ priv fn same_in_row(h: Heap, f: Fragment, object: Term) -> bool {
             let at = a.word >> 4
             if a.is_cons() {
                 if !b.is_cons() { return false }
+                // Immediate heads compare by value. Advance both tails
+                // without saving a continuation for the head.
+                if !is_pointer(f.data[at]) {
+                    let left = at
+                    loop {
+                        let right = b.word >> 4
+                        let other = if b.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+                        if f.data[left] != other[right] { return false }
+                        a = Term { word: f.data[left + 1] }
+                        b = Term { word: other[right + 1] }
+                        if a.word & 15 != TAG_CONS || !b.is_cons() { break }
+                        left = a.word >> 4
+                        if is_pointer(f.data[left]) { break }
+                    }
+                    continue
+                }
                 todo.push((Term { word: f.data[at + 1] }, h.tail(b)))
                 a = Term { word: f.data[at] }
                 b = h.head(b)
@@ -1359,6 +1394,7 @@ priv fn insert_quickly(world: World, mut core: Core, mut p: Process, a: Args) ->
     if p.heap.size(a.b) <= at { return .None }
     let key = p.heap.field(a.b, at)
     if core.tables.in_order { return insert_in_order(world, mut core, mut p, id, name, key, a.b) }
+    if core.tables.general_insert == id { return .None }
     let hash = hash_of(p.heap, key)
     let new = p.heap.export(a.b)
     let old = Fragment.of(NIL)
@@ -1369,6 +1405,8 @@ priv fn insert_quickly(world: World, mut core: Core, mut p: Process, a: Args) ->
         if t.key == at && (t.owner == p.me || t.access is .Public) && t.kind is .Set | .DuplicateBag && (name is .None || core.tables.is_called(name ?? 0)) {
             put_ready(world, core.atoms, mut p.heap, mut core.tables.all[i], key, hash, mut new, mut old)
             done = true
+        } else if t.kind is .Bag | .OrderedSet {
+            core.tables.general_insert = id
         }
         core.let_table_go()
     }
@@ -1592,8 +1630,8 @@ priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a:
         let all: Vec<Term> = []
         let row = find_row(world, atoms, mut p.heap, t, a.b)
         while row != NO_ROW {
-            let o = p.heap.import_copy(t.rows[row.to_u64()].data)
-            if n > p.heap.size(o) { wrong = true } else { all.push(p.heap.field(o, n - 1)) }
+            let data = t.rows[row.to_u64()].data
+            if n > width_of(p.heap, data) { wrong = true } else { all.push(part(mut p.heap, data, n - 1)) }
             row = find_next(world, atoms, mut p.heap, t, row, a.b)
         }
         all

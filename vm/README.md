@@ -315,11 +315,22 @@ Known, and not hidden by the tests above:
   `BLOOM_SCHEDULERS` ([ADR 17](../docs/decisions/0017-several-schedulers.md)). The CPU quota limits how many
   start online. An explicit count after the colon overrides that limit for ordinary schedulers. For example,
   `+S 8:4` starts four of eight online. Dirty CPU workers use the smaller of the online count and the quota.
-  Changing `schedulers_online` later leaves the dirty pool at its startup size. With one scheduler dirty calls
-  run inline and Bloom reports zero dirty CPU schedulers (OTP reports one).
+  Changing `schedulers_online` later leaves the dirty pool at its startup size. With one ordinary scheduler
+  the first dirty call changes the run loop once, between turns. The caller moves to a dirty worker.
+  The ordinary scheduler continues to serve other processes. The pools report one CPU and ten I/O workers
+  even before the first call. A CPU request alone leaves the I/O workers unstarted. Without an address
+  limit, loading a native library that declares dirty entries reserves space for code at load time. This
+  can raise virtual memory use even if no dirty entry is called. With a finite limit the reservations
+  wait until the first dirty call. The initial handoff can delay a timer, especially with many live processes.
   [Process priorities](../docs/decisions/0018-process-priorities.md) apply from the first turn,
   including with one scheduler. A continuously runnable higher class can starve a lower one.
   A process bound by `spawn_opt` uses its assigned ordinary scheduler from the first turn, even when it is offline.
+- **Address space.** With a finite address-space limit the shared runtime tries successively smaller
+  reservations for long binaries, ETS slots, literal words and bytes, native entries, code and JIT tables,
+  down to 1/32 of their usual sizes. It keeps the process and atom arrays at 1,048,576 slots.
+  `process_limit` is capped at the process array size. `ets_limit` is a sizing hint as on OTP, capped at
+  half the ETS slots because concurrent writers can use the other half for partitions. Small programs
+  can still start with a low limit. A larger workload can exhaust the reduced tables or its heap.
 - **Module changes can retain copies.** Each publication pause with a worker away copies ten movable tables.
   A single update can take several pauses. Each writer keeps its copies until its own next pause with nobody
   away. For 100,000 rooms, the room entries alone take 8.4 MB per copy. See [ADR 17](../docs/decisions/0017-several-schedulers.md).
@@ -349,8 +360,10 @@ Known, and not hidden by the tests above:
 - **`kernel` runs only if OTP was booted.** A function that is started directly, as in the first example, has no `application`, no `logger`,
   no code server and no files. `~p` cannot print an atom there, because OTP asks `kernel` how.
 - **No interactive shell.** `prim_tty` reads whole lines from the standard input, never single keys.
-- **One host thread handles files in order.** It reads module files before pausing the workers to install code.
-  Slow reads can still delay a pause requested by a worker. With one scheduler all processes wait during file access and long native calls.
+- **File requests run in order.** With one scheduler a separate thread starts on the first request for
+  file work. It keeps the queue across the change of run loop. With several schedulers the host handles
+  these requests. The host still reads module files before pausing the workers to install code. Slow
+  module reads can delay a pause requested by a worker.
 - **`crypto:strong_rand_bytes/1` is built in as long as OTP was not booted**, because AtomVM's tests call it. After booting it is OTP's own.
 - **A crash dump is short.** It has the reason and the version, and nothing about processes.
 - **SCTP on Linux is optional.** [Packaging](../scripts/otp.sh) never runs the original emulator.
@@ -443,6 +456,9 @@ Known, and not hidden by the tests above:
   Tables without an order also use this VM's own traversal order in `ets:tab2list/1` and in callers such as `digraph`.
 - **Local time in an hour that exists twice, or not at all**, is taken for standard time. What the BEAM answers there comes from the C
   library of the system.
+- **Binary references.** `process_info(Pid, binary)` lists ordinary binaries from 256 bytes on. OTP lists them from 65 bytes.
+  A view can refer to a larger binary, and a growing binary or a resource can have its own storage even when small.
+  The order of the entries can change during collection.
 - **Sizes and reductions are this VM's own.** What `process_info/2` says about memory and work is measured, but in other units than the
   BEAM's.
 - **Native records**, new in OTP 29, do not exist. Asking whether a term is one works and says no, which `io_lib` relies on. A

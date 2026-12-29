@@ -166,6 +166,7 @@ priv fn give_common(mut core: Core) {
 /// The dispatcher drains its own backlog. If a load leaves work behind,
 /// giving back Common after clearing callback calls the host again.
 priv fn callbacks_ready(c: Common) -> bool { !c.callback && !c.library_jobs.is_empty() }
+priv fn initial_mask(core: Core) { note_rare(core.shared[0], core.common[0]) }
 priv fn note_rare(s: Shared, c: Common) {
     let some: u32 = 0
     if c.tracing.any != 0 || c.tracing.framed || c.tracing.timed { some = some | SOME_TRACING }
@@ -491,12 +492,18 @@ pub fn Vm.nothing_renewed() -> Renewed { Renewed { code: no_code(), literals: Li
 /// Vectors that do not move: all their entries are there and blank, but in `words` and `bytes`, which are empty and have room.
 pub struct Fixed { pub names: Vec<str>, pub blobs: Vec<Blob>, pub tables: Vec<Table>, pub table_locks: Vec<actor.SharedLock>, pub words: Vec<u64>, pub bytes: Vec<u8> }
 
+/// At a late handoff all existing entries must fit before any vector moves.
+pub fn Vm.fits(vm: Vm, atoms: u64, binaries: u64, tables: u64, words: u64, bytes: u64) -> bool {
+    vm.core.atoms.names.len() <= atoms && vm.core.blobs.all.len() <= binaries && vm.core.tables.all.len() <= tables
+        && vm.core.literals.words.len() <= words && vm.core.literals.bytes.len() <= bytes
+}
+
 /// Prepares the first scheduler for others beside it: `count` of them in all, the host's included, and `ordinary` of them for all processes. After this it
 /// is one of several.
-pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
+pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, scale: u64, move room: Fixed) {
     vm.core.ordinary = ordinary
-    make_world_stay(mut vm.world)
-    vm.core.foreign.reserve(0x10_0000)
+    if vm.world.code.cap() < 0x400_0000 { make_world_stay(mut vm.world, scale) }
+    vm.core.foreign.reserve(0x10_0000 / scale)
     let Fixed { names, blobs, tables, table_locks, words, bytes } = move room
     for i in 0..vm.core.atoms.names.len() { std.mem.swap(mut names[i], mut vm.core.atoms.names[i]) }
     std.mem.swap(mut names, mut vm.core.atoms.names)
@@ -506,6 +513,12 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
     for i in 0..used { std.mem.swap(mut blobs[i], mut vm.core.blobs.all[i]) }
     std.mem.swap(mut blobs, mut vm.core.blobs.all)
     vm.core.blobs.more[0].top = used.to_u32()
+    // Recycle the old free list once, before settle_in resets local caches.
+    while vm.core.blobs.free != NO_BLOB {
+        let i = vm.core.blobs.free
+        vm.core.blobs.free = count_of(vm.core.blobs.all[i.to_u64()]).to_u32()
+        vm.core.blobs.more[0].places.push(i)
+    }
     // Recycled byte vectors belong to the single scheduler that filled them.
     vm.core.blobs.buffers.clear()
     vm.core.blobs.crew = true
@@ -521,6 +534,8 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
     bytes.push_bytes(vm.core.literals.bytes)
     vm.core.literals.words = move words
     vm.core.literals.bytes = move bytes
+    // A timed receive in this slice can still be outside the heap of deadlines.
+    file_recent(mut vm.core.timers[0])
     for _ in 1..count { vm.core.timers.push(Timers.new()) }
     for _ in 0..count { vm.core.shared[0].tallies.push(SchedulerTally { reductions: Atomic.new(0), turns: Atomic.new(0), collections: Atomic.new(0), binaries: Atomic.new(0), entered: Atomic.new(0), collection_reductions: Atomic.new(0), apart: [0; 10] }) }
     let offset = vm.core.clock.offset
@@ -528,29 +543,32 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
     let processes = vm.core.processes
     let weight = vm.core.weight
     start_totals(vm.core.shared[0], processes, weight)
+    let depth = vm.core.depth
+    set_depth(vm.core.shared[0], depth)
+    initial_mask(vm.core)
     vm.core.crew = true
     // From now on it is free.
     std.mem.swap(mut vm.core.parked, mut vm.core.common)
 }
 
 /// So much room that no vector of the code ever has to move: [[keep_what_was]] relies on it. It is only addresses until something is there.
-priv fn make_world_stay(mut w: World) {
-    w.code.reserve(0x400_0000)
-    w.matches.reserve(0x40_0000)
-    w.fields.reserve(0x40_0000)
-    w.segments.reserve(0x40_0000)
-    w.lists.reserve(0x200_0000)
-    w.constants.reserve(0x200_0000)
-    w.strings.reserve(0x1000_0000)
-    w.functions.reserve(0x80_0000)
-    w.places.reserve(0x200_0000)
-    w.files.reserve(0x40_0000)
-    w.exports.reserve(0x100_0000)
-    w.lambdas.reserve(0x100_0000)
-    w.modules.reserve(0x10_0000)
+priv fn make_world_stay(mut w: World, scale: u64) {
+    w.code.reserve(0x400_0000 / scale)
+    w.matches.reserve(0x40_0000 / scale)
+    w.fields.reserve(0x40_0000 / scale)
+    w.segments.reserve(0x40_0000 / scale)
+    w.lists.reserve(0x200_0000 / scale)
+    w.constants.reserve(0x200_0000 / scale)
+    w.strings.reserve(0x1000_0000 / scale)
+    w.functions.reserve(0x80_0000 / scale)
+    w.places.reserve(0x200_0000 / scale)
+    w.files.reserve(0x40_0000 / scale)
+    w.exports.reserve(0x100_0000 / scale)
+    w.lambdas.reserve(0x100_0000 / scale)
+    w.modules.reserve(0x10_0000 / scale)
     if w.jit.on {
-        w.jit.tab.reserve(0x400_0000)
-        w.jit.doors.reserve(0x400_0000)
+        w.jit.tab.reserve(0x400_0000 / scale)
+        w.jit.doors.reserve(0x400_0000 / scale)
     }
 }
 
@@ -574,7 +592,10 @@ pub fn Vm.settle_in(mut vm: Vm, first: Beginning, number: u32) {
     vm.core.unique = (number.to_u64() + 1) << NUMBERS | unique
     vm.core.blobs.free = NO_BLOB
     vm.core.blobs.spare = 0
-    vm.core.blobs.used = 0
+    if number.to_u64() + 1 != vm.core.timers.len() {
+        vm.core.blobs.used = 0
+        vm.core.frame[FRAME_ENTERED] = 0
+    }
     vm.core.blobs.next = 0
     vm.core.blobs.end = 0
 }

@@ -72,6 +72,8 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     if process.doom.is_none() && (cx.servicing() || process.is_held()) { return false }
     if trace_flags(mut me.core) & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
     if process.doom.is_some() { process.pc = PERISH }
+    // A later signal in this turn can find live terms in registers.
+    process.waits = false
     take_saved(mut me.core, mut process)
     true
 }
@@ -494,6 +496,20 @@ priv fn enter_missing(world: World, mut core: Core, mut p: Process, e: Export, f
 
 /// Puts the items of a list into the X registers and answers how many there were.
 priv fn spread(world: World, mut core: Core, mut p: Process, list: Term) -> Option<u64> {
+    // Check the complete short spine before changing any register.
+    if list.is_nil() { return .Some(0) }
+    if list.is_cons() {
+        let tail = p.heap.tail(list)
+        if tail.is_nil() {
+            core.x[0] = p.heap.head(list).word
+            return .Some(1)
+        }
+        if tail.is_cons() && p.heap.tail(tail).is_nil() {
+            core.x[0] = p.heap.head(list).word
+            core.x[1] = p.heap.head(tail).word
+            return .Some(2)
+        }
+    }
     let items = p.heap.items(list)?
     if items.len() > 255 { return .None }
     for i in 0..items.len() { core.x[i] = items[i].word }
@@ -2176,6 +2192,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 .Foreign { entry } => {
                     if core.foreign[entry.to_u64()].address == 0 { pc += 1 } else {
                         match foreign(world, mut core, mut p, mut cx, entry) {
+                            .Ended => return .Completed
                             .Returned => pc = return_from(mut p)
                             .Raised => pc = RAISE
                             .Through => {
