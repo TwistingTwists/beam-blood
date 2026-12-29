@@ -97,3 +97,6 @@ addresses still name instructions in a module version, so a suspended process ho
 no address into executable memory. With [several schedulers](scheduler.md#several-cores),
 changes to the code and its executable pages take place while the workers are paused
 between turns (see [ADR 17](decisions/0017-several-schedulers.md)).
+Calls through exported funs check the live target before entering a built-in.
+If tracing or code replacement changes that target, the ordinary call path
+still has the original arguments.
