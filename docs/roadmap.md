@@ -21,6 +21,25 @@ Every stage has the same kind of test: **run the same `.beam` files on Erlang/OT
 
 Dates are not given: nothing here has been estimated. That a stage is much work is no reason to cut it (ADR 11). A failed gate is.
 
+## Open speed work
+
+Each item targets zero likely dealbreakers. These counts come from the last complete
+[JIT-off table](nightly-performance.md) at `1d2d988edc6e`. A case can miss at both
+scheduler counts. The groups are working hypotheses.
+
+| Open item | 1 scheduler | 4 schedulers | Total |
+| --- | ---: | ---: | ---: |
+| Reduce map lookup and key ordering costs | 6 | 6 | 12 |
+| Reduce map construction and copying | 4 | 4 | 8 |
+| Speed up boxed and structural equality | 3 | 3 | 6 |
+| Reduce interpreter dispatch and register access costs | 3 | 3 | 6 |
+| Separate client work from waiting and reduce both | 2 | 3 | 5 |
+| **Open rows** | **18** | **19** | **37** |
+
+At each milestone compare both full tables by case and scheduler. Report previous and current
+counts, resolved rows and new misses for every item. Track changes of classification separately.
+Nightly instruction counts guide the work. Only complete timing tables change these counts.
+
 ## The gate
 
 The same programs on this VM, on the BEAM with its JIT and on the BEAM built without it. Single-process speed alone would flatter

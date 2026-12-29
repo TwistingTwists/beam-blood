@@ -29,7 +29,25 @@ A complete table has exactly one answer for every case at each scheduler count. 
 
 Only milestone runs time all 480 cases at each scheduler count against OTP 29.1.2 with its shipping JIT. Subtract stock median time from Bloom median time. Treat at most 1 ms or 5% added time as a wash. Otherwise flag an interactive case at 250 ms added or a batch case at 500 ms. All 960 answers matched on `1d2d988edc6e`. The ten largest overruns crossed their limits in all 70 confirmation pairs. The separate JIT-on experiment reached 0 and 0. Earlier tables used compiled code.
 
+## Operational checks
+
+- Weekly, boot the unmodified application on the current main revision in the isolated
+  [acceptance setup](docs/decisions/0002-final-acceptance-test.md). Use one scheduler.
+  Compare the application list, registered names, supervision tree and endpoint answers
+  with stock on the same machine. Report pass or fail and differences out of each total.
+  Report missing coverage separately. Keep the full test suite result separate from boot.
+- Run the multi-day soak on one fixed build. Record the revision, compiler, VM identity,
+  load, elapsed time, resident memory after warm-up and at regular intervals, peak memory,
+  errors, crashes and restarts. Start a new series when the build changes at a milestone.
+- Track [each speed item](docs/roadmap.md#open-speed-work) against its last complete table.
+
 ## Gate of 0.4
+
+Before issuing a timing verdict, measure stock OTP with its JIT disabled on each measurement
+host. Start with messaging (limit 0.909×) and the 100-byte TCP round trip (1.5×).
+Record executable identity, runtime mode, scheduler count, workload, repetitions and raw times.
+Match those conditions for Bloom. Repeat the baseline after a host or toolchain change.
+Keep the milestone table against stock's shipping JIT separate.
 
 [Limits](docs/roadmap.md#the-gate-of-04) apply with one scheduler. Time ratios are Bloom over
 stock without its JIT. The first two limits allow 10% over the 0.3 means.
