@@ -304,7 +304,9 @@ Known, and not hidden by the tests above:
   start online. An explicit count after the colon overrides that limit for ordinary schedulers. For example,
   `+S 8:4` starts four of eight online. Dirty CPU workers use the smaller of the online count and the quota.
   Changing `schedulers_online` later leaves the dirty pool at its startup size. With one scheduler dirty calls
-  run inline, Bloom reports zero dirty CPU schedulers (OTP reports one), and priorities have no effect.
+  run inline and Bloom reports zero dirty CPU schedulers (OTP reports one).
+  [Process priorities](../docs/decisions/0018-process-priorities.md) apply from the first turn,
+  including with one scheduler. A continuously runnable higher class can starve a lower one.
   A process bound by `spawn_opt` uses its assigned ordinary scheduler from the first turn, even when it is offline.
 - **Module changes can retain copies.** Each publication pause with a worker away copies ten movable tables.
   A single update can take several pauses. Each writer keeps its copies until its own next pause with nobody

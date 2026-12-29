@@ -2,7 +2,7 @@
 
 ## Rule with one scheduler
 
-One queue, first in, first out. The head has a turn of at most `budget` reductions. If it still has work
+Each priority class has a queue. The selected actor has a turn of at most `budget` reductions. If it still has work
 it goes to the tail. If it waits on an empty mailbox it leaves the queue until an event arrives.
 
 ```
@@ -11,14 +11,16 @@ Idle ──event──▶ Queued ──head──▶ Running ──Waiting, mail
                   └────Yielded──────┘ └──ended──▶ Exiting ──reclaimed──▶ Free
 ```
 
-There are no priorities and no timers. Each would be a policy with a cost, and nothing has needed one yet.
+As in OTP, max comes before high and high before normal. Low shares the normal queue. Move a low
+actor to the tail up to seven times per turn while others wait. Alone it runs immediately. Priority
+applies on the first enqueue and changes take effect at the next enqueue. See ADR 18.
 
-Two exceptions came with sockets, in 0.4. A port is an actor here (ADR [15](decisions/0015-ports-are-processes-with-drivers.md)), and on the BEAM it
+Two rules apply when neither max nor high waits. A port is an actor here (ADR [15](decisions/0015-ports-are-processes-with-drivers.md)), and on the BEAM it
 is not. So whoever asked its port something went to the tail and waited for a turn of all others, eight times for one accepted
 connection. With ten busy processes, 300 questions to a port let the others have 6,000 turns. On the BEAM it was 60. Listeners lost
 connections because of that.
 
-- **A turn can be passed on** (`Context.pass_turn`). When it ends, a certain other actor goes on with what is left of it, if it has something to
+- **A turn can be passed on** (`Context.pass_turn`). When it ends, a normal actor goes on with what is left of it, if it has something to
   do. A process passes its turn to the port it asks, and the port passes it back with the answer. All of that is one turn, as long as any
   other, so nobody else waits longer. The 300 questions now cost the others 20 turns.
 - **Some actors are preferred** (`Context.prefer`). They have a queue of their own, and the two queues are served in turns: one actor of the
@@ -28,7 +30,7 @@ connections because of that.
 
 - **No concurrent self-execution (I1).** One thread, and an actor is in the queue at most once. With several, see [below](#several-cores).
 - **No budget while suspended (I8).** An `Idle` actor is in no queue. A million of them do not slow a turn.
-- **Bounded waiting (I9).** With R actors runnable, a runnable actor's next turn comes after at most R − 1
+- **Bounded waiting (I9).** With R normal actors runnable and no higher priorities, a runnable actor's next turn comes after at most R − 1
   others, and one of a preferred actor before each of them. Later arrivals of its own kind go behind it. Time is bounded only as far as a turn is.
 - **Determinism (I13).** The order depends on the inputs alone. `Runtime.run(n)` stops only between turns,
   so cutting a run into pieces does not change it. A test compares trace digests for this.
@@ -81,7 +83,9 @@ process.
 All above is one scheduler. A host can have several, ADR [17](decisions/0017-several-schedulers.md), and then [`runtime/crew.blood`](../runtime/crew.blood) takes the place of the queue and the mailboxes here. Everything
 about turns, budgets and engines stays the same. What is different:
 
-- **Three queues for each scheduler**, as on the BEAM: the highest priority, high, and all others, where low is passed over seven times.
+- **Three classes for both open and bound work.** Choose the highest eligible class across both sets.
+  Alternate sides on ties. A low process competes with normal on either side. A scheduler taken offline
+  still serves its own bound work. Only open work can move to another scheduler.
 - **Idle schedulers take work from others.** Who wakes a process gets it into its own queue.
 - **No determinism (I13).** The trace is off.
 - **Bounded waiting (I9)** holds within a queue. A process may wait longer than others in a shorter one until somebody idle takes it.
