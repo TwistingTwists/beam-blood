@@ -51,6 +51,8 @@ pub enum Message {
     Inherit { table: u64, message: Fragment },
     /// What the function returned that the host started.
     Result(Fragment),
+    /// A round has begun: look at what you hold. See `vm/reclaim.blood`.
+    Reclaim,
 }
 
 /// What one process can ask another to say or to do. All but the first change nothing in it that a program sees
@@ -334,7 +336,7 @@ priv fn prepare_copy(mut core: Core, mut h: Heap, t: Term) -> Term {
 }
 
 priv fn packed_copy(mut core: Core, mut h: Heap, t: Term) -> Fragment {
-    if !is_own(t.word) { return Fragment.of(t) }
+    if !is_own(t.word) && !h.literals.goes(t.word) { return Fragment.of(t) }
     let root = prepare_copy(mut core, mut h, t)
     core.scratch_out(root)
 }
@@ -342,11 +344,11 @@ priv fn packed_copy(mut core: Core, mut h: Heap, t: Term) -> Fragment {
 /// A copy of `t` to send.
 @inline
 priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, t: Term) -> Message {
-    if !is_own(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
+    if !is_own(t.word) && !h.literals.goes(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
     // Common envelopes have a single local pid or ordinary reference followed
     // by a value that needs no relocation. Encode the usual breadth-first
     // layout directly. Never treat an alias or a resource as a plain reference.
-    if t.word & 15 == TAG_BOXED {
+    if !h.literals.is_giving() && t.word & 15 == TAG_BOXED {
         let first = h.word(t, 0)
         if first == header(KIND_TUPLE, 2) {
             let a = h.field(t, 0)
@@ -375,6 +377,21 @@ priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message
         return .Small { root, n, words }
     }
     let f = core.scratch_out(Term { word: root })
+    pay_for(mut cx, f)
+    .Term(move f)
+}
+
+/// The same for a copy that depends on no literal.
+@cold
+priv fn pack_apart(mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, t: Term) -> Message {
+    if !is_pointer(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
+    let f = h.export_apart(t)
+    let n = f.words.to_u64()
+    if n <= 6 && f.data.len() == n {
+        let words = [0u64; 6]
+        for i in 0..n { words[i] = f.data[i] }
+        return .Small { root: f.root.word, n, words }
+    }
     pay_for(mut cx, f)
     .Term(move f)
 }
@@ -572,6 +589,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             }
         }
         .Result(f) => p.heap.blobs.drop(move f)
+        .Reclaim => hear_of_round(world, mut core, mut p, mut cx)
     }
 }
 

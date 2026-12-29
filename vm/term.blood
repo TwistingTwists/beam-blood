@@ -90,9 +90,14 @@ pub struct Heap {
 }
 
 /// Terms that every process can read and nobody collects.
-pub struct Literals { priv words: Vec<u64>, priv bytes: Vec<u8> }
+pub struct Literals {
+    priv words: Vec<u64>, priv bytes: Vec<u8>,
+    /// Empty until something is given back: see `vm/reclaim.blood`. The literals go to a process and back with every turn,
+    /// so they take little room.
+    priv books: Vec<Books>,
+}
 
-fn Literals.new() -> Literals { Literals { words: [], bytes: [] } }
+fn Literals.new() -> Literals { Literals { words: [], bytes: [], books: [] } }
 
 pub fn Heap.new() -> Heap { Heap { own: Area.new(), old: EMPTY, fresh: 0, literals: Literals.new(), blobs: Blobs.new() } }
 
@@ -623,15 +628,24 @@ fn Heap.export(mut h: Heap, t: Term) -> Fragment {
     fragment_of(move to, root)
 }
 
-/// A copy that has the bytes of long binaries, too. It means the same everywhere.
+/// A copy that has the bytes of long binaries and all literals, too. It means the same everywhere and for ever.
 fn Heap.export_flat(mut h: Heap, t: Term) -> Fragment {
     let to = Area.new()
-    let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    let root = h.copy_apart(mut to, t, true)
     fragment_of(move to, root)
 }
 
 /// Appends such a copy to an area.
-fn Heap.copy_to(mut h: Heap, mut to: Area, t: Term) -> Term { copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false) }
+fn Heap.copy_to(mut h: Heap, mut to: Area, t: Term) -> Term {
+    if !h.literals.books.is_empty() { return h.copy_in_round(mut to, t) }
+    copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false)
+}
+@cold
+fn Heap.copy_in_round(mut h: Heap, mut to: Area, t: Term) -> Term {
+    let from = to.words.len()
+    let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false)
+    if h.literals.is_giving() { h.without_leaving(mut to, from, root) } else { root }
+}
 
 /// Puts a copy of a part of a fragment's term on the heap.
 fn Heap.import_part(mut h: Heap, f: Fragment, t: Term) -> Term {
@@ -644,9 +658,15 @@ fn Heap.literal(mut h: Heap, t: Term) -> Term {
     if !is_own(t.word) { return t }
     let to = Area.new()
     let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    h.append_literals(move to, root)
+}
+
+/// Puts a finished copy behind the literals.
+fn Heap.append_literals(mut h: Heap, move to: Area, root: Term) -> Term {
     let base = h.literals.words.len()
     append(mut h.literals.words, to.words, 0, to.words.len())
-    let there = relocate(mut h.literals.words, base, h.literals.bytes.len(), root.word, LITERAL)
+    // Without bytes, the chunks of empty binaries begin at 0, which stays within the bytes wherever they end later.
+    let there = relocate(mut h.literals.words, base, if to.bytes.is_empty() { 0 } else { h.literals.bytes.len() }, root.word, LITERAL)
     h.literals.bytes.push_bytes(to.bytes)
     there
 }
@@ -659,7 +679,8 @@ priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut bl
 /// A message sent to oneself stays in the writer's process.
 fn Heap.send_local(mut h: Heap, t: Term) -> Fragment {
     let to = Area.new()
-    let root = copy_between(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false, true)
+    let copied = copy_between(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false, true)
+    let root = if h.literals.is_giving() { h.without_leaving(mut to, 0, copied) } else { copied }
     fragment_of(move to, root)
 }
 
