@@ -6,6 +6,8 @@ An experimental BEAM runtime written in Blood. Compile an Erlang module once, th
 
 The goal is to run existing Erlang and Elixir applications unchanged and beat OTP 29 JIT on representative workloads. See the [known release blockers](TESTING.md#known-release-blockers). Keep stock OTP installed for its libraries and as the reference implementation.
 
+See [performance numbers](performance%20numbers.md) for the experimental AOT branch’s 17 workloads against OTP 29 JIT, Phoenix throughput and compatibility results. The current `main` branch uses a different compiler.
+
 ## Run your first module
 
 Start in the repository root on Apple silicon macOS or x86-64 Linux with glibc. Install Git, curl, tar, Clang, OpenSSL 3 and zlib development libraries, Python 3 and Erlang/OTP 29 with `erlc`. The installer verifies the pinned Blood toolchain and fetches its dependencies.
