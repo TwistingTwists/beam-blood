@@ -450,7 +450,7 @@ Known, and not hidden by the tests above:
 - **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
   module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
-- **Distribution** has [experimental limits](../README.md#bloom). Use the [test carriers](../compat/dist/README.md)
+- **Distribution** has [experimental limits](../BLOOM.md#bloom). Use the [test carriers](../compat/dist/README.md)
   with a private EPMD. Plain traffic uses the built-in TCP driver. The TLS carrier uses OpenSSL 3.
   Stock carriers on Bloom, distributed tracing, atom caches and fragmentation are outside this comparison.
 - **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another

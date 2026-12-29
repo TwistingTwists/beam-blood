@@ -20,3 +20,16 @@ erl_crash.dump
 *.pem
 *.key
 docs/private/
+
+# Local VM builds, profiler output and release bundles
+/vm-cli
+/vm-cli.dSYM/
+/dist/
+*.profraw
+*.profdata
+perf.data
+perf.data.*
+*.trace/
+.DS_Store
+.vscode/
+.idea/
