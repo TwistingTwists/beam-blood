@@ -281,6 +281,15 @@ priv fn send_fragment(mut core: Core, mut h: Heap, mut cx: actor.Context<Process
     let used = core.talk[SAID + 3]
     let words = n - packed_words(used)
     let message = Fragment { data: move data, words: words.to_u32(), bytes: used.to_u32(), root: Term { word: TAG_BOXED } }
+    // Packed socket replies bypass library_send. Trace the send before
+    // publishing the fragment, while the driver still owns the turn.
+    if core.driving != 0 && trace_flags(mut core) & SENDS != 0 {
+        let before = h.mark()
+        let term = h.import_copy(message)
+        let sender = core.driving
+        native_sent(mut core, mut h, mut cx, sender, to, term, true)
+        h.rewind(before)
+    }
     if move cx.send(pid_of(to), .Term(move message)) is .Err(e) {
         h.blobs.drop_message(actor.SendError.into_message(move e))
     }
