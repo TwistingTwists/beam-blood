@@ -93,6 +93,10 @@ export VM="$PWD/vm-cli"
 bun compat/virtual_time/run.ts
 bun compat/virtual_time/network/run.ts
 bun compat/virtual_time/replay.ts
+bun compat/virtual_time/controller.ts
+bun compat/virtual_time/oracle.ts
+bun compat/virtual_time/apps/run.ts  # requires elixirc, or pass --erlang-only
+bun compat/virtual_time/cluster/run.ts
 ```
 
 ### Reproduce a race
@@ -138,12 +142,47 @@ and verifies the resulting trace before writing FILE.reduced. The
 [network fixture](compat/virtual_time/network/README.md) demonstrates a
 lost acknowledgement and an idempotent retry.
 
+### Move a recording
+
+Use the compiled race module from above. Each explicit guest directory
+becomes a numbered folder inside a fresh bundle. Keep the VM, OTP modules,
+JIT settings and argument order identical. The driver checks hashes.
+
+```sh
+bun tools/simulate.ts bundle "$work/archive" -- \
+  --virtual-time 0 --seed 42 -pa "$work" virtual_time race
+mv "$work/archive" "$work/moved"
+bun tools/simulate.ts replay "$work/moved/trace.json" -- \
+  --virtual-time 0 --seed 42 -pa "$work/moved/modules-0" virtual_time race
+```
+
+### Control a running module
+
+Follow [controller.ts](compat/virtual_time/controller.ts) for a complete
+Bun example. The session starts paused. Await each command before sending
+the next and close the session in a finally block.
+
+- `step()` runs one turn. `runUntilIdle()` drains runnable work.
+- `advance(24)` moves the clock by 24 ms. Call `runUntilIdle()` to deliver
+  expired timers and execute the resulting work.
+- `pendingTimers()` reports queue counts and the next deadline in ns.
+  Queue entries may include stale timers. `mailboxes()` reports depths for
+  up to 128 processes. `kill(pid)` terminates a selected guest process.
+
+The interactive CLI reads commands on stdin. Keep it separate from the
+recording driver. The oracle compares generated timer batches to a sorted
+model. The application tests check exact clock jumps in interpreter, JIT
+and check modes. The cluster test reduces a missing write to a single
+delayed packet that reaches a partition.
+
 ### Limits
 
-Use trusted, pure guest code. This is a test driver. It is not a sandbox.
-It rejects crew transitions and unsupported host requests. Native code,
-entropy, CPU counters, environment and external services can still expose
-uncontrolled inputs. The scheduler explores choices among eligible peers
-in the oldest arrival batch, with priority and handoff constraints. It
-cannot explore arbitrary preemption points. The link experiment models
-endpoints in one VM and does not exercise distributed Erlang transport.
+Use trusted guest code. The simulator starts with an empty environment,
+uses UTC, refuses guest native library loads and reports low entropy for
+strong random bytes. Read the [host input audit](docs/simulation-effects.md)
+before relying on deterministic results. This driver provides no sandbox.
+
+Schedule choices stay within eligible peers in the oldest arrival batch,
+subject to priority and handoff constraints. The cluster harness runs a
+fresh VM per incarnation and routes scripted writes. Live distributed
+Erlang and real storage services remain outside these tests.
