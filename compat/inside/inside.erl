@@ -3,7 +3,7 @@
 %%
 %% `start/0` prints a line for each program, with a hash of all that was seen and the end of it. run.py compares two ways of running.
 -module(inside).
--export([start/0]).
+-export([start/0, selective/0]).
 -compile({no_auto_import, [round/1]}).
 
 start() ->
@@ -33,6 +33,7 @@ programs() -> [
         || A <- [0, 1, -1, 7, -7, 1 bsl 58, -(1 bsl 59), (1 bsl 59) - 1], B <- [1, -1, 2, 13, 1 bsl 40, (1 bsl 59) - 1]] end},
     {ranges, fun() -> [kind(X) || X <- [$a, $5, -1, 1 bsl 40, 1 bsl 70, 1.5, x, n, "", $z, $9 + 1, self]] end},
     {messages, fun() -> [self() ! {N, count(1, N rem 7), <<N:64>>} || N <- count(1, 300)], [receive {N, _, _} -> N end || N <- lists:seq(300, 1, -1)] end},
+    {selective, fun selective/0},
     {echo, fun() -> P = spawn_link(fun echo/0), R = [begin P ! {self(), N}, receive {P, Y} -> Y end end || N <- count(1, 200)], P ! stop, R end},
     {names, fun() -> register(here, self()), A = alias(), [begin here ! N, {here, node()} ! N, A ! N, erlang:send(self(), N) end || N <- count(1, 100)], unregister(here), unalias(A), drain(0) end},
     {timeouts, fun() -> [receive never -> x after 0 -> N end || N <- count(1, 100)] end},
@@ -96,3 +97,31 @@ kind(X) when m =< X, X < q -> between;
 kind(_) -> other.
 drain(S) -> receive N -> drain(S + N) after 0 -> S end.
 echo() -> receive {F, X} -> F ! {self(), X}, echo(); stop -> ok end.
+
+%% I7, I9, I13. Revisit a uniform prefix with new bounds and with only
+%% part of a turn left. The harness also compares reductions and GC.
+selective() ->
+    [self() ! {old, N} || N <- lists:seq(1, 72)],
+    timeout = pick(absent),
+    self() ! {early, one},
+    self() ! {early, two},
+    self() ! {late, three},
+    one = pick(early),
+    three = pick(late),
+    timeout = pick(absent),
+    two = pick(early),
+    1 = pick(old),
+    self() ! other,
+    self() ! {old, wrong, size},
+    self() ! {new, four},
+    four = pick(new),
+    [begin N = pick(old) end || N <- lists:seq(2, 72)],
+    other = receive A -> A end,
+    {old, wrong, size} = receive B -> B end,
+    timeout = pick(old).
+
+pick(Key) ->
+    %% Preserve Key across a collection in a Y register. The tuple
+    %% addresses can move but the comparison and message order cannot.
+    erlang:garbage_collect(),
+    receive {K, Value} when K =:= Key -> Value after 0 -> timeout end.

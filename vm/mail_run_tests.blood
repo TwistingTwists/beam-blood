@@ -1,0 +1,83 @@
+namespace vm
+
+/// I7, I9, I13. The target register and the extracted field must have
+/// the same values at a budget boundary as in an ordinary failed match.
+test "I13 selective receive skips only the charged prefix and reloads the live bound" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let start = vm.world.code.len().to_u32()
+    let skip = start + 5
+    vm.world.code.push(.Next { to: IN_X, empty: skip + 1 })
+    vm.world.code.push(.IsTuple { a: IN_X, miss: skip })
+    vm.world.code.push(.HasArity { a: IN_X, size: 2, miss: skip })
+    vm.world.code.push(.Element { tuple: IN_X, i: 0, to: 4 })
+    vm.world.code.push(.IsSame { a: 4, b: IN_Y, miss: skip })
+    vm.world.code.push(.Skip { to: start })
+    for n in 0..80u64 { p.inbox.push(p.heap.tuple([count(1), count(n)])) }
+    p.stack.push(count(2).word)
+    p.look = 1
+    assert skip_tuples(vm.world, mut vm.core, mut p, start, skip, 90, false) == 11
+    assert p.look == 80 && p.mail_run.end == 80
+    p.look = 1
+    vm.core.x[0] = 0
+    vm.core.x[1] = 0
+    assert skip_tuples(vm.world, mut vm.core, mut p, start, skip, 4, false) == 0
+    assert p.look == 5 && vm.core.x[0] == p.inbox[4].word && vm.core.x[1] == count(1).word
+    p.stack[0] = count(1).word
+    assert skip_tuples(vm.world, mut vm.core, mut p, start, skip, 9, false) == 9
+    assert p.look == 5
+    p.stack[0] = count(2).word
+    p.inbox.push(p.heap.tuple([count(2), count(81)]))
+    p.inbox.push(p.heap.tuple([count(2), count(82)]))
+    assert skip_tuples(vm.world, mut vm.core, mut p, start, skip, 80, false) == 5
+    assert p.look == 80 && vm.core.x[0] == p.inbox[80].word
+    p.take()
+    assert p.mail_run.end == 80 && p.heap.field(p.inbox[80], 1) == count(82)
+    process_end(mut vm.core, move p)
+}
+
+/// I7. Never apply one tuple shape or field to another, nor reuse a
+/// run after a priority arrival or a shift of the older messages.
+test "I7 selective receive discards moved prefixes and rejects mixed keys" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    for n in 0..48u64 { p.inbox.push(p.heap.tuple([count(3), count(n)])) }
+    p.look = 1
+    assert rejected_run(mut p, 2, 0, count(4), 16) == 16
+    p.look = 17
+    assert rejected_run(mut p, 2, 0, count(4), 48) == 48
+    p.look = 1
+    assert rejected_run(mut p, 2, 1, count(4), 48) == 1
+    assert rejected_run(mut p, 3, 0, count(4), 48) == 1
+    p.look = 20
+    p.take()
+    assert p.mail_run.end == 0
+    assert rejected_run(mut p, 2, 0, count(4), p.inbox.len()) == p.inbox.len()
+    let urgent = p.heap.tuple([count(4), count(7)])
+    p.add_urgent(urgent)
+    assert p.mail_run.end == 0 && p.inbox[p.first] == urgent
+    process_end(mut vm.core, move p)
+}
+
+/// I7. Removing the last reply can leave older messages in place.
+/// Removing a reply with a longer tail moves the prefix instead.
+test "I7 selective receive handles a shifted prefix and a boxed key" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    for n in 0..40u64 { p.inbox.push(p.heap.tuple([count(n), count(7)])) }
+    p.look = 1
+    assert rejected_run(mut p, 2, 1, count(9), 40) == 40
+    for n in 0..64u64 { p.inbox.push(p.heap.tuple([count(n), count(9)])) }
+    p.look = 40
+    p.take()
+    assert p.first == 1 && p.mail_run.end == 0
+    p.look = 2
+    assert rejected_run(mut p, 2, 1, count(9), 104) == 41
+    let key = p.heap.binary(b"boxed")
+    let urgent = p.heap.tuple([count(0), key])
+    p.add_urgent(urgent)
+    p.look = p.first + 1
+    assert rejected_run(mut p, 2, 1, count(9), 104) == p.look
+    assert p.mail_run.end == 0
+    process_end(mut vm.core, move p)
+}

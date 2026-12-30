@@ -1757,6 +1757,17 @@ priv fn skip_tuples(world: World, mut core: Core, mut p: Process, start: u32, sk
     let bound = Term { word: yr(p, b) }
     let end = std.num.min(p.inbox.len(), p.look + left.to_u64())
     let before = p.look
+    if p.inbox.len() - p.first >= 32 {
+        let stop = rejected_run(mut p, size, i, bound, end)
+        if stop > before {
+            // Reproduce both writes of the last skipped iteration, even
+            // when the two registers alias or the budget ends here.
+            let last = p.inbox[stop - 1]
+            xw(mut core, msg, last.word)
+            xw(mut core, field, p.heap.field(last, i.to_u64()).word)
+            p.look = stop
+        }
+    }
     while p.look < end {
         let t = p.inbox[p.look]
         xw(mut core, msg, t.word)
@@ -1768,6 +1779,34 @@ priv fn skip_tuples(world: World, mut core: Core, mut p: Process, start: u32, sk
         p.look += 1
     }
     left - (p.look - before).to_u32()
+}
+
+/// A one-entry zone map over the oldest messages. A uniform immediate
+/// key can reject the entire run for any other exact bound. Recheck the
+/// live key rather than retaining terms or depending on a receive PC.
+priv fn rejected_run(mut p: Process, size: u32, i: u32, bound: Term, end: u64) -> u64 {
+    let first = p.inbox[p.first]
+    let shape = header(KIND_TUPLE, size.to_u64())
+    if !first.is_boxed() || p.heap.word(first, 0) != shape { return p.look }
+    let key = p.heap.field(first, i.to_u64())
+    if is_pointer(key.word) || key.word == bound.word { return p.look }
+    let stop = p.first + 1
+    if p.mail_run.arity == size && p.mail_run.field == i && p.mail_run.end > stop {
+        stop = p.mail_run.end
+    }
+    if stop >= end { return end }
+    // A yield can leave one ordinary Skip between two batches. Verify
+    // that entry too. Never rescan a long gap on a fragmented mailbox.
+    if p.look > stop + 1 { return p.look }
+    while stop < end {
+        let t = p.inbox[stop]
+        if !t.is_boxed() || p.heap.word(t, 0) != shape || p.heap.field(t, i.to_u64()).word != key.word { break }
+        stop += 1
+    }
+    if stop > p.look {
+        p.mail_run = MailRun { end: stop, arity: size, field: i }
+    }
+    std.num.max(stop, p.look)
 }
 
 /// Does the `Move2` at `at`, if there is one, and those behind it. Answers where the first other instruction is.
