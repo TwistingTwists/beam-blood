@@ -1,0 +1,67 @@
+/// Control guest time between turns. Advancing never executes a process or
+/// delivers a timeout. The host can inspect the clock first, then call expire.
+namespace vm
+
+/// Use the same upper bound as timer arguments. This leaves space for one
+/// maximum receive timeout following a suspension and reserves i64.MAX for infinity.
+priv const VIRTUAL_MAX_NS: i64 = 9_000_000_000_000_000_000
+
+pub fn Vm.virtual_start(mut vm: Vm, epoch_ms: u64) -> bool {
+    if vm.core.crew || vm.core.clock.virtual_time || vm.core.turns != 0 || epoch_ms > VIRTUAL_MAX_NS.to_u64() / 1_000_000 { return false }
+    let epoch = epoch_ms.to_i64() * 1_000_000
+    vm.core.started = 0
+    vm.core.clock = Clock { virtual_time: true, monotonic: 0, system: epoch, used: 0, offset: epoch, fresh: false }
+    true
+}
+
+/// The absolute target is elapsed nanoseconds, independent of the epoch.
+pub fn Vm.virtual_jump(mut vm: Vm, ns: i64) -> bool {
+    let c = vm.core.clock
+    if !c.virtual_time || ns < c.monotonic || ns > VIRTUAL_MAX_NS - c.offset { return false }
+    vm.core.clock.monotonic = ns
+    vm.core.clock.system = ns + c.offset
+    true
+}
+
+pub fn Vm.virtual_advance(mut vm: Vm, ms: u64) -> bool {
+    let c = vm.core.clock
+    if !c.virtual_time || ms > (VIRTUAL_MAX_NS - c.system).to_u64() / 1_000_000 { return false }
+    vm.virtual_jump(c.monotonic + ms.to_i64() * 1_000_000)
+}
+
+/// A negative absolute deadline is already due. Check the bound before
+/// converting milliseconds or adding the elapsed time.
+fn Clock.can_schedule(c: Clock, ms: i64, absolute: bool) -> bool {
+    if !c.virtual_time { return true }
+    let origin = if absolute { c.offset } else { c.system }
+    ms <= (VIRTUAL_MAX_NS - origin) / 1_000_000
+}
+
+/// Only a single scheduler may drive virtual time. Fold the two caches into
+/// the queue before looking at its head. Remove dead and cancelled entries
+/// lazily so unrelated future timers require no scan. A name can be rebound.
+pub fn Vm.virtual_due(mut vm: Vm, cx: actor.Context<Process, Message, Fragment>) -> Option<i64> {
+    if !vm.core.clock.virtual_time || vm.core.crew { return .None }
+    next_live(mut vm.core.timers[0], mut vm.core.blobs, cx)
+}
+
+priv fn next_live(mut t: Timers, mut blobs: Blobs, cx: actor.Context<Process, Message, Fragment>) -> Option<i64> {
+    file_recent(mut t)
+    file_recent_msg(mut t)
+    loop {
+        let .Some(d) = t.order.peek_cloned() else { return .None }
+        if d.process != 0 {
+            if cx.is_alive(pid_of(d.process)) { return .Some(d.at) }
+        } else if t.receives.lookup(d.reference) is .Some(to) {
+            if cx.is_alive(pid_of(to)) { return .Some(d.at) }
+            let _ = t.receives.remove(d.reference)
+        } else if t.messages.get_view(d.reference) is .Some(timer) {
+            if timer.to == 0 || cx.is_alive(pid_of(timer.to)) { return .Some(d.at) }
+            if t.messages.remove(d.reference) is .Some(gone) {
+                let Timer { message, .. } = move gone
+                blobs.drop(move message)
+            }
+        }
+        let _ = t.order.pop()
+    }
+}

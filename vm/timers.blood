@@ -242,7 +242,7 @@ pub fn Vm.next_due(mut vm: Vm) -> Option<i64> {
     }
     vm.core.timers[k].lock.give()
     // The host looks after the ports that have to end. It holds what is common then.
-    if vm.core.common.is_empty() { return next }
+    if vm.core.clock.virtual_time || vm.core.common.is_empty() { return next }
     let .Some(until) = vm.core.common[0].patience else { return next }
     if until == std.i64.MAX { next } else { .Some(std.num.min(next ?? until, until)) }
 }
@@ -295,7 +295,7 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
     }
     // Later than this no clock here can say.
     let ms = a.a.as_small() ?? std.i64.MAX
-    if ms > 9_000_000_000_000 || ms < 0 && !absolute {
+    if ms > 9_000_000_000_000 || ms < -9_223_372_036_854 || ms < 0 && !absolute || !core.clock.can_schedule(ms, absolute) {
         let cause = core.atoms.intern("time")
         return core.because(cause)
     }
@@ -331,19 +331,30 @@ priv fn act_start_timer(world: World, mut core: Core, mut p: Process, mut cx: ac
 /// When a time of `ms` milliseconds is over that begins now. As on the BEAM that is when a millisecond of the clock begins, and the one that has begun
 /// already does not count: programs that wait for one millisecond again and again wait for two each time, and some rely on it.
 @inline
-fn Clock.after(c: Clock, ms: i64) -> i64 { (c.monotonic / 1_000_000 + ms + 1) * 1_000_000 }
+fn Clock.after(c: Clock, ms: i64) -> i64 {
+    if c.virtual_time { c.monotonic + ms * 1_000_000 } else { (c.monotonic / 1_000_000 + ms + 1) * 1_000_000 }
+}
+
+/// Real timers have one extra tick in their deadline. A virtual deadline
+/// stores the exact instant, including any fractional millisecond at start.
+priv fn timer_left(c: Clock, at: i64) -> Term {
+    if c.virtual_time {
+        if at <= c.monotonic { return count(0) }
+        return count(((at - c.monotonic) / 1_000_000).to_u64())
+    }
+    count(std.num.max(0, at / 1_000_000 - c.monotonic / 1_000_000 - 1).to_u64())
+}
 
 /// Milliseconds a timer has left, or `false` if it is no more. If it is to be cancelled, that happens in the same step, so that a timer whose
 /// message comes has not been cancelled.
 priv fn time_left(mut core: Core, mut blobs: Blobs, cx: actor.Context<Process, Message, Fragment>, reference: u64, cancel: bool) -> Term {
     let k = timers_of(core, reference)
-    let now = core.clock.monotonic
     let self_raw = cx.self_pid().raw()
     core.timers[k].lock.take()
     if core.timers[k].recent_msg_ref == reference {
         let left = truth(false)
         if core.timers[k].recent_msg is .Some(t) {
-            if t.to == 0 || t.to == self_raw || cx.is_alive(pid_of(t.to)) { left = count(std.num.max(0, t.at / 1_000_000 - now / 1_000_000 - 1).to_u64()) }
+            if t.to == 0 || t.to == self_raw || cx.is_alive(pid_of(t.to)) { left = timer_left(core.clock, t.at) }
         }
         let gone: Option<Timer> = if cancel {
             core.timers[k].recent_msg_ref = 0
@@ -359,7 +370,7 @@ priv fn time_left(mut core: Core, mut blobs: Blobs, cx: actor.Context<Process, M
     let left = truth(false)
     if core.timers[k].messages.get_view(reference) is .Some(t) {
         // The BEAM cancels the timers of a process that ends.
-        if t.to == 0 || t.to == self_raw || cx.is_alive(pid_of(t.to)) { left = count(std.num.max(0, t.at / 1_000_000 - now / 1_000_000 - 1).to_u64()) }
+        if t.to == 0 || t.to == self_raw || cx.is_alive(pid_of(t.to)) { left = timer_left(core.clock, t.at) }
     }
     let gone: Option<Timer> = if cancel { core.timers[k].messages.remove(reference) } else { .None }
     core.timers[k].lock.give()

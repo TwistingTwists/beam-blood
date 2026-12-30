@@ -73,6 +73,7 @@ pub service Gate {
 }
 
 priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
+    if core.clock.virtual_time { return }
     let now: [i64; 3] = [0, 0, core.clock.used]
     if how == .Steady {
         Gate.clock(mut now, 1)
@@ -1039,7 +1040,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         let_common_go(mut vm.core)
         return move done
     }
-    let watched = if p.watch_turn { watch_start() } else { 0 }
+    let watched = if p.watch_turn && !vm.core.clock.virtual_time { watch_start() } else { 0 }
     let place = p.pc
     let outcome: actor.Execution<Fragment> = .Yielded
     if vm.core.crew {

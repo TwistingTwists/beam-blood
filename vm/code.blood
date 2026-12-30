@@ -797,6 +797,8 @@ pub struct Vm { pub world: World, pub core: Core }
 /// What the host said the time is. The engine has no clock of its own.
 @derive(Copy)
 pub struct Clock {
+    /// Guest time is controlled explicitly, independently of the host clock.
+    pub virtual_time: bool = false,
     /// Nanoseconds since some start.
     pub monotonic: i64,
     /// Nanoseconds since 1970, UTC.
@@ -810,6 +812,7 @@ pub struct Clock {
 }
 /// The two clocks do not run alike, and nobody reads both at once. So the offset stays until it is wrong by a millisecond.
 pub fn Clock.tell(mut c: Clock, monotonic: i64, system: i64) {
+    if c.virtual_time { return }
     c.monotonic = monotonic
     c.system = system
     let offset = system - monotonic
@@ -817,6 +820,7 @@ pub fn Clock.tell(mut c: Clock, monotonic: i64, system: i64) {
 }
 /// The same if only the first clock was looked at. Until somebody looks again, the other one is taken to have moved as far.
 pub fn Clock.move_to(mut c: Clock, monotonic: i64) {
+    if c.virtual_time { return }
     c.system += monotonic - c.monotonic
     c.monotonic = monotonic
 }

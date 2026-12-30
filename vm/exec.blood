@@ -2554,7 +2554,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         .Some(due) => due
                         .None => {
                             let t = get(world, core, p, time)
-                            if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff {
+                            if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff && core.clock.can_schedule(ms.to_i64(), false) {
                                 if ms == 0 { core.clock.monotonic } else { core.clock.after(ms.to_i64()) }
                             } else {
                                 // The next receive starts at the oldest message, even after a catch.

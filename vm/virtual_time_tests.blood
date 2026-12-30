@@ -1,0 +1,79 @@
+namespace vm
+
+test "I13 virtual clocks are isolated and ignore host samples" {
+    let first = Vm.new()
+    let second = Vm.new()
+    first.core.started = 1_234
+    assert !first.virtual_advance(1)
+    assert !first.virtual_jump(0)
+    assert first.virtual_start(1)
+    assert !first.virtual_start(0)
+    assert second.virtual_start(946_684_800_000)
+    assert first.core.clock.offset == 1_000_000 && first.core.started == 0
+    first.core.clock.tell(23, 42)
+    first.core.clock.move_to(100)
+    assert first.core.clock.monotonic == 0 && first.core.clock.system == 1_000_000
+    assert first.virtual_advance(25)
+    assert first.core.clock.monotonic == 25_000_000 && first.core.clock.system == 26_000_000
+    assert second.core.clock.system == 946_684_800_000_000_000 && second.core.clock.monotonic == 0
+    assert first.virtual_advance(0)
+    assert !first.virtual_jump(24_999_999)
+    assert first.core.clock.monotonic == 25_000_000 && first.core.clock.system == 26_000_000
+}
+
+test "I13 invalid virtual deadlines fail before mutation" {
+    let vm = Vm.new()
+    assert !vm.virtual_start(std.u64.MAX)
+    assert vm.virtual_start(1)
+    assert !vm.virtual_jump(-1)
+    assert !vm.virtual_jump(std.i64.MAX)
+    assert !vm.virtual_advance(std.u64.MAX)
+    assert !vm.virtual_jump(VIRTUAL_MAX_NS)
+    assert vm.core.clock.monotonic == 0 && vm.core.clock.system == 1_000_000
+    assert vm.virtual_jump(VIRTUAL_MAX_NS - 2_000_000)
+    assert vm.core.clock.can_schedule(1, false)
+    assert !vm.core.clock.can_schedule(2, false)
+    assert !vm.core.clock.can_schedule(9_000_000_000_000, true)
+    assert vm.virtual_advance(1)
+    assert !vm.virtual_advance(1)
+    assert vm.core.clock.system == VIRTUAL_MAX_NS
+}
+
+test "I13 virtual timers have exact deadlines in the cache and heap" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        assert vm.core.clock.after(25) == 26_000_000
+        assert vm.virtual_start(0)
+        let at = vm.core.clock.after(25)
+        assert at == 25_000_000 && vm.core.clock.after(0) == 0
+        let blobs = Heap.new()
+        vm.core.timers[0].recent_msg_ref = 1
+        vm.core.timers[0].recent_msg = .Some(Timer { at, to: 0, name: vm.core.atoms.ids.id(ERLANG), message: Fragment.of(NIL) })
+        assert time_left(mut vm.core, mut blobs.blobs, cx, 1, false).as_count() == .Some(25)
+        assert vm.virtual_advance(24)
+        assert time_left(mut vm.core, mut blobs.blobs, cx, 1, false).as_count() == .Some(1)
+        assert vm.virtual_due(cx) == .Some(at)
+        assert time_left(mut vm.core, mut blobs.blobs, cx, 1, true).as_count() == .Some(1)
+        assert vm.virtual_due(cx).is_none()
+        assert vm.virtual_jump(25_123_456)
+        assert vm.core.clock.after(25) == 50_123_456
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I13 automatic time ignores dead message and receive destinations" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        assert vm.virtual_start(0)
+        let dead = 0x1_0000_0042u64
+        assert !cx.is_alive(pid_of(dead))
+        vm.core.timers[0].recent = Due { at: 10, process: dead, reference: 1 }
+        vm.core.timers[0].recent_msg_ref = 2
+        vm.core.timers[0].recent_msg = .Some(Timer { at: 20, to: dead, name: NO_NAME, message: Fragment.of(NIL) })
+        vm.core.timers[0].order.push(Due { at: 30, process: dead, reference: 0 })
+        assert vm.virtual_due(cx).is_none()
+        assert vm.core.clock.monotonic == 0
+        assert vm.timers() == (0, 0)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
