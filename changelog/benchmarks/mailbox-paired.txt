@@ -1,0 +1,96 @@
+1 control
+{ping,572392,150000}
+{ring,796425,200000}
+{call,480625,60000}
+{search_behind,53088,2000}
+result 0
+1 indexed
+{ping,642730,150000}
+{ring,485552,200000}
+{call,390417,60000}
+{search_behind,9739,2000}
+result 0
+2 indexed
+{ping,594371,150000}
+{ring,487979,200000}
+{call,392153,60000}
+{search_behind,9683,2000}
+result 0
+2 control
+{ping,588377,150000}
+{ring,487826,200000}
+{call,399989,60000}
+{search_behind,43767,2000}
+result 0
+3 control
+{ping,582001,150000}
+{ring,509620,200000}
+{call,396987,60000}
+{search_behind,44331,2000}
+result 0
+3 indexed
+{ping,670698,150000}
+{ring,718687,200000}
+{call,464132,60000}
+{search_behind,9893,2000}
+result 0
+4 indexed
+{ping,574094,150000}
+{ring,490722,200000}
+{call,390344,60000}
+{search_behind,10030,2000}
+result 0
+4 control
+{ping,575265,150000}
+{ring,497220,200000}
+{call,391057,60000}
+{search_behind,43613,2000}
+result 0
+5 control
+{ping,571424,150000}
+{ring,494467,200000}
+{call,392862,60000}
+{search_behind,43951,2000}
+result 0
+5 indexed
+{ping,576908,150000}
+{ring,481321,200000}
+{call,407873,60000}
+{search_behind,11283,2000}
+result 0
+6 indexed
+{ping,1262324,150000}
+{ring,647986,200000}
+{call,393490,60000}
+{search_behind,9701,2000}
+result 0
+6 control
+{ping,583801,150000}
+{ring,494648,200000}
+{call,398562,60000}
+{search_behind,44915,2000}
+result 0
+7 control
+{ping,587048,150000}
+{ring,529563,200000}
+{call,401683,60000}
+{search_behind,44025,2000}
+result 0
+7 indexed
+{ping,580516,150000}
+{ring,494212,200000}
+{call,391236,60000}
+{search_behind,9853,2000}
+result 0
+8 indexed
+{ping,812699,150000}
+{ring,718034,200000}
+{call,441315,60000}
+{search_behind,9496,2000}
+result 0
+8 control
+{ping,576303,150000}
+{ring,519384,200000}
+{call,396985,60000}
+{search_behind,51433,2000}
+result 0

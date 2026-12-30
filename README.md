@@ -2,7 +2,7 @@
 
 An experimental BEAM virtual machine and developer tool written in Blood. Run the same compiled Erlang module on Erlang/OTP, the Blood interpreter, and the native JIT compiler, then compare their answers.
 
-**Development preview** · Blood 0.0.26 · OTP 29 reference · Apache-2.0
+**0.1.0 · Experimental** · Blood 0.0.26 · OTP 29 reference · Apache-2.0
 
 ## Who is it for?
 
@@ -84,7 +84,7 @@ scripts/blood build vm.cli.main --opt 3 --lto full -o vm-cli
 BLOOM_EXPERIMENT=native BLOOM_JIT=on VM="$PWD/vm-cli" python3 bench/vm/run.py sequential
 ```
 
-The [published performance numbers](performance%20numbers.md) cover the experimental AOT branch. The compiler on `main` is different.
+See all [32 release benchmarks](changelog/0.1.0.md#performance), the [earlier runtime baseline](docs/benchmarks/ba554b1.md) and the [separate AOT experiments](performance%20numbers.md). To reproduce the release comparison with four schedulers, use the [benchmark runner](docs/releases.md#collect-the-release-benchmarks).
 
 ## Inside the runtime
 
@@ -106,11 +106,7 @@ Some macOS CLI tests crashed and two native tests failed to link during earlier 
 
 ## Changelog
 
-### First development preview
-
-- Run a single Erlang module with the interpreter and native JIT.
-- Compare the results with OTP 29 using the included compatibility fixtures.
-- Follow the [testing guide](TESTING.md) to reproduce checks and review known failures.
+[Release history](CHANGELOG.md) · [0.1.0 changes and benchmarks](changelog/0.1.0.md) · [Work in progress](changelog/unreleased.md)
 
 ## Lineage
 
