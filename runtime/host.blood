@@ -124,3 +124,17 @@ priv fn node_dispose<M: Message + ?Discard, F: std.Clone>(move n: Node<M, F>) {
         .None => {}
     }
 }
+
+/// Enable deterministic tie breaking before the first single-threaded turn.
+/// One stamp per slot, with the host stamp marking simulation as enabled.
+pub fn Runtime.simulation_seed<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, seed: u64) -> bool {
+    if rt.cx.crew || rt.cx.counters.turns != 0 || !rt.cx.arrivals.is_empty() { return false }
+    rt.cx.arrivals = Vec.filled(rt.cx.slots.len(), 0)
+    rt.cx.schedule_seed = seed
+    true
+}
+
+/// Rolling digest of eligible actor IDs, granted budgets and selected IDs.
+pub fn Runtime.simulation_digest<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.schedule_digest }
+/// Most recently selected PID, zero before the first simulated turn.
+pub fn Runtime.simulation_choice<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.schedule_choice }

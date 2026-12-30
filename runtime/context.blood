@@ -134,6 +134,11 @@ pub struct Context<P, M, F> {
     priv clock: u64,
     priv counters: Counters,
     priv trace: Trace,
+    /// Empty for ordinary scheduling. One arrival stamp per slot during simulation.
+    priv arrivals: Vec<u64> = [],
+    priv schedule_seed: u64 = 0,
+    priv schedule_digest: u64 = 0,
+    priv schedule_choice: u64 = 0,
     /// Reductions that are not left any more although nobody has spent them.
     priv forgone: u32,
     /// The process that runs has been ended in this turn.
@@ -239,6 +244,7 @@ priv fn queue_of(s: Slot) -> u64 {
 priv fn run_push<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
     let i = slot.to_u64()
     let q = queue_of(cx.slots[i])
+    if !cx.arrivals.is_empty() { record_arrival(mut cx.arrivals, i) }
     let tail = cx.tails[q]
     cx.slots[i].status = .Queued
     cx.slots[i].run_prev = tail
@@ -281,6 +287,49 @@ priv fn pass_low<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     slot
 }
 
+/// Slot zero is the host and cannot run. Its stamp advances at selection
+/// so arrivals during a turn, including requeues, form a new batch.
+@cold
+priv fn record_arrival(mut stamps: Vec<u64>, i: u64) {
+    while stamps.len() <= i { stamps.push(0) }
+    stamps[i] = stamps[0]
+}
+
+/// Simulation breaks ties only within the oldest batch in one priority
+/// class. A later batch cannot bypass an earlier one. A passed turn, a
+/// borrowed priority or low rotation has exactly one eligible recipient.
+/// Hash the candidates in queue order, then the granted budget and winner.
+/// A host collecting each decision can stop at the first divergent turn.
+@cold
+priv fn simulation_pick<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, head: u32, fixed: bool) -> u32 {
+    let batch = cx.arrivals[head.to_u64()]
+    let priority = cx.slots[head.to_u64()].priority
+    let turn = trace_mix(cx.schedule_seed, cx.counters.turns)
+    let digest = trace_mix(trace_mix(cx.schedule_digest, cx.counters.turns), queue_of(cx.slots[head.to_u64()]))
+    cx.arrivals[0] = cx.counters.turns + 1
+    let chosen = head
+    let best = std.u64.MAX
+    let slot = head
+    let count: u64 = 0
+    while slot != NIL {
+        let i = slot.to_u64()
+        if slot != head && (cx.arrivals[i] != batch || cx.slots[i].priority != priority || cx.slots[i].saved_priority != 0) { break }
+        let id = pid_at(cx, slot).raw()
+        digest = trace_mix(digest, id)
+        count += 1
+        let rank = trace_mix(turn, id)
+        if rank < best {
+            chosen = slot
+            best = rank
+        }
+        if fixed || priority == LOWLY.to_u8() || cx.slots[i].saved_priority != 0 { break }
+        slot = cx.slots[i].run_next
+    }
+    cx.schedule_choice = pid_at(cx, chosen).raw()
+    cx.schedule_digest = trace_mix(trace_mix(trace_mix(digest, count), cx.given.to_u64()), cx.schedule_choice)
+    chosen
+}
+
 /// Give preferred work a turn between process turns, even under max load.
 @inline
 priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
@@ -297,6 +346,7 @@ priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
             cx.passed = Pid { word: 0 }
             if to != NIL && cx.left > 0 && cx.slots[to.to_u64()].status is .Queued && cx.slots[to.to_u64()].priority == 0 {
                 cx.given = cx.left
+                if !cx.arrivals.is_empty() { let _ = simulation_pick(mut cx, to, true) }
                 run_unlink(mut cx, to)
                 return to
             }
@@ -306,6 +356,13 @@ priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     }
     let slot = cx.heads[q]
     if q == 0 && cx.slots[slot.to_u64()].priority == LOWLY.to_u8() { slot = pass_low(mut cx) }
+    if !cx.arrivals.is_empty() {
+        cx.given = cx.config.budget
+        cx.left = cx.given
+        let chosen = simulation_pick(mut cx, slot, false)
+        run_unlink(mut cx, chosen)
+        return chosen
+    }
     // The ordinary dequeue already knows the queue and has no predecessor.
     let next = cx.slots[slot.to_u64()].run_next
     cx.heads[q] = next

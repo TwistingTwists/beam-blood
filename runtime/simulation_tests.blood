@@ -1,0 +1,100 @@
+namespace actor
+
+priv fn simulation_pair(seed: u64, split: bool) -> (u64, u64) needs { std.test.Asserts } {
+    let rt = stage(Config { budget: 1, trace: .Digest })
+    let first = enter(mut rt)
+    assert rt.simulation_seed(seed)
+    let second = enter(mut rt)
+    assert !rt.simulation_seed(seed)
+    assert rt.simulation_choice() == 0
+    if split {
+        assert rt.run(1) == Outcome.Paused
+        let chosen = rt.simulation_choice()
+        assert chosen == first.raw() || chosen == second.raw()
+        assert rt.run(1) == Outcome.Idle
+        assert chosen != rt.simulation_choice()
+    } else { assert rt.run(2) == Outcome.Idle }
+    assert_sound(rt)
+    let result = (rt.simulation_choice(), rt.simulation_digest())
+    assert !rt.simulation_seed(seed)
+    let _ = Runtime.shutdown(move rt)
+    result
+}
+
+test "I13 simulation explores both peer orders and replays across run boundaries" {
+    let before = simulation_pair(0, true)
+    let other = false
+    for seed in 0..32u64 {
+        let a = simulation_pair(seed, true)
+        let b = simulation_pair(seed, false)
+        assert a.0 == b.0 && a.1 == b.1
+        if a.0 != before.0 {
+            assert a.1 != before.1
+            other = true
+        }
+    }
+    assert other
+}
+
+test "I1 I9 simulation respects older batches and high priority" {
+    for seed in 0..16u64 {
+        let rt = stage(Config { budget: 1 })
+        assert rt.simulation_seed(seed)
+        let a = enter(mut rt)
+        let b = enter(mut rt)
+        let high = match move rt.spawn_priority(puppet(), HIGH) {
+            .Ok(pid) => pid
+            .Err(_) => { assert false
+                rt.host() }
+        }
+        let _ = rt.run(1)
+        assert rt.simulation_choice() == high.raw()
+        let late = enter(mut rt)
+        let _ = rt.run(1)
+        let first = rt.simulation_choice()
+        assert first == a.raw() || first == b.raw()
+        let _ = rt.run(1)
+        assert rt.simulation_choice() != first && rt.simulation_choice() != late.raw()
+        let _ = rt.run(1)
+        assert rt.simulation_choice() == late.raw()
+        assert rt.counters().reductions == 4
+        assert_sound(rt)
+        let _ = Runtime.shutdown(move rt)
+    }
+}
+
+test "I13 simulation reproduces one hundred schedules including the trace" {
+    let digest: u64 = 0
+    let trace: u64 = 0
+    for n in 0..100u64 {
+        let rt = stage(Config { budget: 2, trace: .Digest })
+        assert rt.simulation_seed(42)
+        for i in 0..6u64 {
+            let pid = enter(mut rt)
+            tell(mut rt, pid, .Work { n: 4 + i })
+            tell(mut rt, pid, .Take(parcel(i, 0)))
+            tell(mut rt, pid, .Take(parcel(i + 1, 0)))
+        }
+        play(mut rt)
+        if n == 0 {
+            digest = rt.simulation_digest()
+            trace = rt.trace().digest()
+        }
+        assert rt.simulation_digest() == digest && rt.trace().digest() == trace
+        assert rt.counters().delivered == 18
+        let _ = Runtime.shutdown(move rt)
+    }
+}
+
+test "I9 I13 default scheduling has no simulation and retains queue order" {
+    let rt = stage(Config { budget: 1, trace: .Record { limit: 16 } })
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    let _ = rt.run(1)
+    assert rt.cx.arrivals.is_empty() && rt.simulation_choice() == 0 && rt.simulation_digest() == 0
+    assert rt.trace().entries()[2].op == Op.Schedule && rt.trace().entries()[2].subject == a.raw()
+    let _ = rt.run(1)
+    assert rt.trace().entries()[4].op == Op.Schedule && rt.trace().entries()[4].subject == b.raw()
+    assert_sound(rt)
+    let _ = Runtime.shutdown(move rt)
+}
