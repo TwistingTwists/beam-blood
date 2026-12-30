@@ -29,12 +29,12 @@ VM=./vm-cli python3 compat/jit/hot_paths.py
 
 The default fixture compares 518 answers in each configuration. It runs with the JIT off, on and in check mode under normal settings, forced collection and short scheduler turns. Look for positive entry counts in compiled modes and a final `differences 0`.
 
-Run all six fixtures and retain a failing exit status if any one fails.
+Run all seven fixtures and retain a failing exit status if any one fails.
 
 ```sh
 (
   status=0
-  for fixture in hot_paths exits query_paths imported_patterns amounts edge; do
+  for fixture in hot_paths exits query_paths imported_patterns amounts edge byte_fold; do
     echo "Testing $fixture"
     VM=./vm-cli python3 compat/jit/hot_paths.py "$fixture" || status=1
   done

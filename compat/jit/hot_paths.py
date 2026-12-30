@@ -4,7 +4,7 @@ from reductions import reductions
 import sys, glob, os, pathlib, re, subprocess, tempfile
 
 name = sys.argv[1] if len(sys.argv) > 1 else "hot_paths"
-expected = {"exits": 100, "query_paths": 162, "hot_paths": 518, "edge": 176, "imported_patterns": 4, "amounts": 181}[name]
+expected = {"byte_fold": 32, "exits": 100, "query_paths": 162, "hot_paths": 518, "edge": 176, "imported_patterns": 4, "amounts": 181}[name]
 here = pathlib.Path(__file__).resolve().parent
 vm = os.path.abspath(os.environ["VM"])
 

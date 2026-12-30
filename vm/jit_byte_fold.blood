@@ -1,0 +1,106 @@
+/// A tail-recursive fold over a guarded byte range, optionally separated
+/// by a byte that adds the accumulator to a running sum and resets it.
+namespace vm
+
+priv struct ByteFold {
+    low: u64
+    high: u64
+    radix: u64
+    separator: Option<u64>
+}
+
+priv fn byte_fold(world: World, d: Draft, i: u64, context: u32, byte: u32) -> Option<ByteFold> {
+    // X0 context, X1 accumulator, X2 optional sum, X3 saved position, X4 byte.
+    if i < 2 || i + 6 >= d.ops.len() || context != 0 || byte != 16 { return .None }
+    if !(d.ops[i - 2] is .BitsStart { a: 0, to: 0, .. }) || !(d.ops[i - 1] is .BitsPosition { a: 0, to: 12 }) { return .None }
+    let top = d.base.to_u64() + i - 2
+    let k = i + 1
+    let separator: Option<u64> = .None
+    if d.ops[k] is .IsSame { a: 16, b, miss } {
+        if i + 10 >= d.ops.len() || miss.to_u64() != d.base.to_u64() + k + 4 { return .None }
+        let sep = constant_count(world, b)?
+        if sep > 255 || !(d.ops[k + 1] is .Add { a: 8, b: 4, to: 8, .. }) { return .None }
+        let .Move { from, to: 4 } = d.ops[k + 2] else { return .None }
+        if constant_count(world, from)? != 0 { return .None }
+        let .CallOnly { to: back, arity: 3 } = d.ops[k + 3] else { return .None }
+        if back.to_u64() != top { return .None }
+        separator = .Some(sep)
+        k += 4
+    }
+    let .IsAtLeast { a: 16, b: lower, .. } = d.ops[k] else { return .None }
+    let .IsAtLeast { a: upper, b: 16, .. } = d.ops[k + 1] else { return .None }
+    let .Whole { what: .Multiply, a: 4, b: factor, to: 4, .. } = d.ops[k + 2] else { return .None }
+    if !(d.ops[k + 3] is .Add { a: 4, b: 16, to: 4, .. }) { return .None }
+    let .Subtract { a: 4, b: offset, to: 4, .. } = d.ops[k + 4] else { return .None }
+    let .CallOnly { to: dest, arity: 3 } = d.ops[k + 5] else { return .None }
+    if dest.to_u64() != top { return .None }
+    for j in i - 2..k + 6 { if d.all[j].stops { return .None } }
+    let low = constant_count(world, lower)?
+    let high = constant_count(world, upper)?
+    let radix = constant_count(world, factor)?
+    if low > high || high > 255 || radix > 256 || constant_count(world, offset)? != low { return .None }
+    .Some(ByteFold { low, high, radix, separator })
+}
+
+/// Enter after opening the position and borrowing the bytes. Commit only
+/// complete iterations. On any miss, retry the current byte in the original
+/// code, including its exact arithmetic overflow and failure continuations.
+priv fn write_byte_fold(mut a: Asm, fold: ByteFold) {
+    let slow = a.label()
+    let again = a.label()
+    let finish = a.label()
+    let advance = a.label()
+    let split = a.label()
+    a.test_mask(1, 15)
+    a.when(NE, slow)
+    a.load(10, 14, 0)
+    a.test_mask(10, 112)
+    a.when(NE, slow)
+    a.right(10, 10, 7)
+    a.load(9, HELD_REG, 24)
+    a.right(9, 9, 7)
+    // x11 is the borrowed base, x10 the byte offset, x9 the exclusive end.
+    a.bind(again)
+    a.compare(10, 9)
+    a.when(HS, finish)
+    a.look(finish)
+    a.load_byte_at(8, 11, 10)
+    if fold.separator is .Some(sep) {
+        a.compare_number(8, sep, 17)
+        a.when(EQ, split)
+    }
+    a.sub_number(16, 8, fold.low, 17)
+    a.compare_number(16, fold.high - fold.low, 17)
+    a.when(HI, finish)
+    a.x86_mul_checked_number(16, 1, fold.radix, finish)
+    a.left(8, 8, 4)
+    a.adds(16, 16, 8)
+    a.when(VS, finish)
+    // The subtraction cannot underflow: the byte is at least low.
+    a.sub_number(1, 16, fold.low << 4, 17)
+    if fold.separator is .Some(_) {
+        a.jump(advance)
+        a.bind(split)
+        a.test_mask(2, 15)
+        a.when(NE, finish)
+        a.adds(16, 2, 1)
+        a.when(VS, finish)
+        a.mov(2, 16)
+        a.number(1, 0)
+        a.left(8, 8, 4)
+    }
+    a.bind(advance)
+    a.mov(4, 8)
+    a.add_number(10, 10, 1, 17)
+    write_pay(mut a)
+    a.jump(again)
+    a.bind(finish)
+    a.left(10, 10, 7)
+    a.load(9, 14, 0)
+    a.compare(10, 9)
+    a.when(EQ, slow)
+    a.store(10, 14, 0)
+    a.load(9, HELD_REG, 32)
+    a.sub(3, 10, 9)
+    a.bind(slow)
+}

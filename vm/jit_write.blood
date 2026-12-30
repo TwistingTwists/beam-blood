@@ -2813,6 +2813,9 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
                 if world.matches[at.to_u64() + 1] is .Integer { bits: 8, how, to } && !how.signed {
                     write_position(world, mut d, i, a)
                     write_bytes(mut d, i)
+                    if d.a.x86 && byte_fold(world, d, i, a, to) is .Some(fold) {
+                        write_byte_fold(mut d.a, fold)
+                    }
                     let odd = d.a.label()
                     let done = d.a.label()
                     d.a.load(10, 14, 0)
