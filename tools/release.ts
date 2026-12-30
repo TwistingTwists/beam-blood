@@ -50,6 +50,7 @@ for (const existing of stable) {
 const base = stable[0] ?? "a0a9e0c9e12ed265cc808afcfc353025e9491634";
 
 await $`git merge-base --is-ancestor ${base} HEAD`;
+
 await $`bun tools/check-release.ts --commits ${base + "..HEAD"}`;
 
 const notes = "changelog/" + version + ".md";
