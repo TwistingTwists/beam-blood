@@ -2,7 +2,7 @@
 
 An experimental BEAM virtual machine and developer tool written in Blood. Run the same compiled Erlang module on Erlang/OTP, the Blood interpreter, and the native JIT compiler, then compare their answers.
 
-**0.1.0 · Experimental** · Blood 0.0.26 · OTP 29 reference · Apache-2.0
+**0.1.0 · Experimental** · Blood 0.0.27 · OTP 29 reference · Apache-2.0
 
 ## Who is it for?
 

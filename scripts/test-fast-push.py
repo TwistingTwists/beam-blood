@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     record = dict(base=base, reviewed=True, folder=tmp, profiles=dict(dev=1))
     unit = dict(passed=1, total=1, failed=0, skipped=0)
     receipt = dict(commit=tip, tree=tree, dev=unit, otp="29.1.2",
-                   blood="0.0.26", jit="off", generic=dict(passed=312, total=312, failed=0, skipped=0, repeats=1))
+                   blood="0.0.27", jit="off", generic=dict(passed=312, total=312, failed=0, skipped=0, repeats=1))
     (work / "seed").mkdir()
     for filename in ("correct.py", "verify.py", "seed/measure.py", "log"):
         (work / filename).touch()
