@@ -11,6 +11,7 @@ const info = 'io:format("~s~n~s~n~s~n~s~n~s~n",[erlang:system_info(otp_release),
 const [otp, version, ...libs] = (await $`erl +S 1 -noshell -eval ${info}`.text()).trim().split(/\r?\n/);
 
 assert.equal(otp, "29", "put OTP 29 on PATH");
+
 assert.equal(libs.length, 3);
 
 const dir = await mkdtemp(join(tmpdir(), "beam-time-"));
