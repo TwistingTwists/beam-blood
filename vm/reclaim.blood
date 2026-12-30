@@ -400,9 +400,12 @@ priv fn begin_round(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment
     let all = std.mem.replace(mut vm.core.literals.books[0].retired, [])
     all.sort_by { a, b => a.word.cmp(b.word) }
     vm.core.literals.books[0].leaving = move all
-    next_round(vm.core.shared[0], process_count(vm.core))
+    // Port relays answer Reclaim too. processes/0 omits them, so its
+    // count can free a shelf while a process still holds a literal.
+    let readers = cx.living()
+    next_round(vm.core.shared[0], readers.len())
     rewrite_holders(mut vm.core)
-    for pid in cx.living() { signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, pid.raw(), .Reclaim) }
+    for pid in readers { signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, pid.raw(), .Reclaim) }
 }
 
 /// Makes the answer of this process. Its registers are in [[Process.saved]].

@@ -101,3 +101,24 @@ test "I4 a binary that moves into free room keeps its bytes" {
     let third = h.literal_apart(both)
     assert third.word == first.word && h.equal(third, both, true) && h.equal(second, both, true)
 }
+
+test "I4 retirement counts port relays even though processes excludes them" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    for pc in [PERISH, RELAY] {
+        let p = process_new(rt.engine.world, mut rt.engine.core, pc)
+        let .Ok(_) = rt.spawn(move p) else { assert false; return }
+    }
+    rt.outside() { mut vm, mut cx =>
+        note_ports(vm.core.shared[0], 1)
+        assert process_count(vm.core) == 1
+        let h = Heap.new()
+        let pair = h.tuple([atom(NORMAL), NIL])
+        let root = h.literal_apart(pair)
+        h.literals.retire(root)
+        std.mem.swap(mut vm.core.literals, mut h.literals)
+        begin_round(mut vm, mut cx)
+        assert owing_in(vm.core.shared[0]) == 2
+        note_ports(vm.core.shared[0], -1)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
