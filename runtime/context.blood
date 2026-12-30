@@ -136,6 +136,7 @@ pub struct Context<P, M, F> {
     priv trace: Trace,
     /// Empty for ordinary scheduling. One arrival stamp per slot during simulation.
     priv arrivals: Vec<u64> = [],
+    priv preferred_pid: Option<u64> = .None,
     priv schedule_seed: u64 = 0,
     priv schedule_digest: u64 = 0,
     priv schedule_choice: u64 = 0,
@@ -318,7 +319,9 @@ priv fn simulation_pick<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, h
         digest = trace_mix(digest, id)
         count += 1
         let rank = trace_mix(turn, id)
-        if rank < best {
+        if cx.preferred_pid is .Some(wanted) {
+            if wanted == id { chosen = slot }
+        } else if rank < best {
             chosen = slot
             best = rank
         }

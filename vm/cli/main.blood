@@ -1,6 +1,6 @@
 /// Runs one function of a compiled module and prints what it returns.
 ///
-///     vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION]
+///     vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--virtual-time EPOCH_MS [--advance MS] [--seed N] [--sim-trace] [--schedule FILE] [--max-turns N] [--max-events N] [--max-ms MS]] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION]
 ///     vm.cli --damage SEED COUNT FILE...
 ///     vm.cli [FLAG]... -- -root DIRECTORY -bindir DIRECTORY [ARGUMENT]...
 ///
@@ -92,6 +92,7 @@ fn wait_prefix(word: str) -> u64 {
 }
 
 struct Options {
+    sim: Simulation = Simulation {},
     waiting: Waiting = Waiting {},
     directories: Vec<str>,
     module: str,
@@ -115,7 +116,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     } catch {
         BadWait {} => 1
         Usage {} => {
-            std.sys.Stdio.eprintln("usage: vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | vm.cli --damage SEED COUNT FILE...")
+            std.sys.Stdio.eprintln("usage: vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--virtual-time EPOCH_MS [--advance MS] [--seed N] [--sim-trace] [--schedule FILE] [--max-turns N] [--max-events N] [--max-ms MS]] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | vm.cli --damage SEED COUNT FILE...")
             2
         }
         std.sys.IoError { path, kind } => {
@@ -194,6 +195,17 @@ fn options() -> Options needs { std.sys.Env, std.sys.Stdio } fails { Usage, BadW
                 o.schedulers = n
                 i += 1
             }
+            "--virtual-time" | "--advance" | "--seed" | "--max-turns" | "--max-events" | "--max-ms" => {
+                if i + 1 >= args.len() { fail Usage {} }
+                simulation_option(mut o.sim, args[i], args[i + 1])?
+                i += 1
+            }
+            "--schedule" => {
+                if i + 1 >= args.len() || o.sim.schedule.is_some() { fail Usage {} }
+                o.sim.schedule = .Some(args[i + 1].clone())
+                i += 1
+            }
+            "--sim-trace" => o.sim.trace = true
             "--stats" => o.stats = true
             "--plain" => o.plain = true
             "--atomvm" => o.atomvm = true
@@ -210,11 +222,16 @@ fn options() -> Options needs { std.sys.Env, std.sys.Stdio } fails { Usage, BadW
         i += 1
     }
     if names == 0 { fail Usage {} }
+    if o.sim.epoch.is_some() {
+        if o.schedulers.0 > 1 || o.schedulers.1 > 1 { fail Usage {} }
+        o.schedulers = (1, 1)
+    } else if o.sim.schedule.is_some() || o.sim.trace || o.sim.seed.is_some() || !o.sim.advances.is_empty() || o.sim.max_turns.is_some() || o.sim.max_events.is_some() || o.sim.max_ms.is_some() { fail Usage {} }
     o
 }
 
 /// What programs have asked this one for and that is not done yet.
 struct Host {
+    sim: Simulation = Simulation {},
     waiting: Waiting,
     directories: Vec<str>,
     /// Processes that wait for something to read from the standard input, and the numbers they know that by.
@@ -273,6 +290,16 @@ fn tell_jit(engine: vm.Vm) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fail
 /// Runs one function and says how it ended.
 fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let rt = new_runtime(o.budget, vm.Vm.for_release(o.release, false))?
+    if o.sim.epoch is .Some(epoch) {
+        if !rt.engine.virtual_start(epoch) {
+            std.sys.Stdio.eprintln("simulation: clock range")
+            return 2
+        }
+        if o.sim.seed.is_some() || o.sim.trace || o.sim.schedule.is_some() {
+            if !rt.simulation_seed(o.sim.seed ?? 0) { return 2 }
+            if o.sim.seed.is_none() { rt.simulation_prefer(0) }
+        }
+    }
     rt.engine.world.version = Box.new(o.version.clone())
     rt.engine.world.has_gate = true
     vm.nif.introduce(mut rt.engine, o.version, o.release, false)
@@ -311,11 +338,29 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
 }
 
 fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, o: Options, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+    if o.sim.schedule is .Some(path) {
+        let bytes = std.sys.Fs.read(path)?
+        let .Some(pids) = read_schedule(bytes) else {
+            std.sys.Stdio.eprintln("simulation: invalid schedule")
+            return 2
+        }
+        host.sim.replay = move pids
+    }
+    host.sim.epoch = o.sim.epoch
+    host.sim.advances = o.sim.advances.clone()
+    host.sim.trace = o.sim.trace
+    host.sim.max_turns = o.sim.max_turns
+    host.sim.max_events = o.sim.max_events
+    host.sim.max_ms = o.sim.max_ms
     let end = if others.is_empty() { try rounds(mut rt, mut host, mut others, o.budget, o.atomvm) } else {
         begin(mut others, 0)
         try attend(mut rt, ground, mut others, mut host)
     }
     let fresh = host.fresh
+    if !host.sim.replay.is_empty() && rt.counters().turns != host.sim.replay.len() {
+        std.sys.Stdio.eprintln("simulation: unused schedule entries after turn ${rt.counters().turns}")
+        return 2
+    }
     let e = match end? {
         .Halted(status) => return status
         .Over(e) => e
@@ -570,7 +615,12 @@ fn write_output(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
 /// Everything that runs: the engine, its processes and what they send.
 fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, budget: u32, atomvm: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     loop {
-        rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
+        let virtual = host.sim.epoch.is_some()
+        if virtual {
+            if rt.counters().turns >= (host.sim.max_turns ?? 1_000_000) { return simulation_error("turn limit") }
+            if host.sim.steps >= (host.sim.max_events ?? 4_000_000) { return simulation_error("event limit") }
+            host.sim.steps += 1
+        } else { rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns) }
         if host.pending != 0 { disk_replies(mut rt, mut host) }
         let deliveries = rt.engine.expire()
         for d in move deliveries {
@@ -585,8 +635,22 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
         // Before the turns, because this may send messages.
         if rt.engine.has_libraries() { rt.outside() { mut engine, mut cx => engine.work_off(mut cx) } }
         let before = rt.counters().turns
-        let _ = rt.run_by(SLICE) { mut engine, mut p, mut cx => engine.execute_with_libraries(mut p, mut cx) }
+        if !host.sim.replay.is_empty() && rt.runnable() > 0 {
+            if before >= host.sim.replay.len() { return simulation_error("truncated schedule") }
+            rt.simulation_prefer(host.sim.replay[before])
+        }
+        let _ = rt.run_by(if virtual { 1 } else { SLICE }) { mut engine, mut p, mut cx => engine.execute_with_libraries(mut p, mut cx) }
+        if !host.sim.replay.is_empty() && rt.counters().turns != before {
+            if before >= host.sim.replay.len() || rt.simulation_choice() != host.sim.replay[before] {
+                return simulation_error("ineligible PID at turn ${before + 1}")
+            }
+        }
+        if host.sim.trace && rt.counters().turns != before {
+            let chosen = rt.simulation_choice()
+            std.sys.Stdio.eprintln("sim turn ${rt.counters().turns} $chosen ${rt.simulation_digest()} ${rt.engine.core.clock.monotonic}")
+        }
         if rt.needs_crew() {
+            if virtual { return simulation_error("unsupported scheduler transition") }
             let ground: Option<Ground> = .None
             found(mut others, mut rt, mut ground, (1, 1), budget, atomvm, host.waiting)
             begin(mut others, 0)
@@ -621,7 +685,23 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
         let asked = std.mem.replace(mut rt.engine.core.common[0].requests, [])
         // part may have made ports runnable since run_by returned.
         let quiet = asked.is_empty() && rt.runnable() == 0 && !rt.engine.has_library_work()
-        for r in move asked { serve(mut rt, mut host, move r, false)? }
+        for r in move asked {
+            if virtual && !(r.what is .Module(_) | .Again { .. } | .Object { .. }) {
+                return simulation_error("unsupported host request")
+            }
+            serve(mut rt, mut host, move r, false)?
+        }
+        if virtual {
+            if !quiet { continue }
+            if rt.engine.hatch() is .Some(start) {
+                let (number, process) = move start
+                let .Ok(pid) = rt.spawn(move process) else { return .Halted(2) }
+                rt.engine.hatched_by(number, pid)
+                continue
+            }
+            if advance_idle(mut rt, mut host.sim) is .Some(stop) { return move stop }
+            continue
+        }
         let due = rt.engine.next_due()
         // How long there is nothing to do, in nanoseconds.
         let idle: i64 = if !quiet { 0 } else if due is .Some(d) { std.num.max(0, d - std.sys.Clock.now().to_i64()) } else { -1 }

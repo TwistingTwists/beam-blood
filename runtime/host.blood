@@ -138,3 +138,10 @@ pub fn Runtime.simulation_seed<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E
 pub fn Runtime.simulation_digest<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.schedule_digest }
 /// Most recently selected PID, zero before the first simulated turn.
 pub fn Runtime.simulation_choice<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.schedule_choice }
+
+/// Observe the usual dequeue order, or provide a recorded winner for the
+/// next turn. The host must compare simulation_choice after that turn.
+/// The selector never follows a recorded PID outside the eligible batch.
+pub fn Runtime.simulation_prefer<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, pid: u64) {
+    rt.cx.preferred_pid = .Some(pid)
+}

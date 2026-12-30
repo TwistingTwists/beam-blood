@@ -1,0 +1,80 @@
+/// Opt-in controls for a single scheduler. Elapsed time is always in
+/// nanoseconds inside the VM. Only the command line uses milliseconds.
+namespace vm.cli
+
+struct Simulation {
+    epoch: Option<u64> = .None,
+    advances: Vec<u64> = [],
+    seed: Option<u64> = .None,
+    max_turns: Option<u64> = .None,
+    max_events: Option<u64> = .None,
+    max_ms: Option<u64> = .None,
+    schedule: Option<str> = .None,
+    replay: Vec<u64> = [],
+    trace: bool = false,
+    index: u64 = 0,
+    steps: u64 = 0,
+}
+
+fn simulation_option(mut s: Simulation, flag: str, value: str) fails { Usage } {
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    let .Some(n) = parsed else { fail Usage {} }
+    match flag {
+        "--virtual-time" if s.epoch.is_none() => s.epoch = .Some(n)
+        "--advance" => s.advances.push(n)
+        "--seed" if s.seed.is_none() => s.seed = .Some(n)
+        "--max-turns" if s.max_turns.is_none() && n > 0 => s.max_turns = .Some(n)
+        "--max-events" if s.max_events.is_none() && n > 0 => s.max_events = .Some(n)
+        "--max-ms" if s.max_ms.is_none() => s.max_ms = .Some(n)
+        _ => fail Usage {}
+    }
+}
+
+fn simulation_error(reason: str) -> Outcome needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("simulation: $reason")
+    .Halted(2)
+}
+
+/// Called only after all current work has drained. The caller starts a
+/// separate iteration to deliver alarms and another single scheduler turn.
+fn advance_idle(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut s: Simulation) -> Option<Outcome> needs { std.sys.Stdio } {
+    rt.outside() { mut engine, mut cx => let _ = engine.virtual_due(cx) }
+    let due = rt.engine.next_due()
+    let now = rt.engine.core.clock.monotonic
+    if due is .Some(at) && at <= now { return .None }
+    if s.advances.is_empty() {
+        let .Some(at) = due else { return .Some(.Stuck) }
+        if at.to_u64() / 1_000_000 > (s.max_ms ?? std.u64.MAX) { return .Some(simulation_error("time limit")) }
+        if !rt.engine.virtual_jump(at) { return .Some(simulation_error("clock range")) }
+    } else {
+        if s.index >= s.advances.len() { return .Some(simulation_error("manual steps exhausted")) }
+        let delta = s.advances[s.index]
+        if delta > (s.max_ms ?? std.u64.MAX) - now.to_u64() / 1_000_000 { return .Some(simulation_error("time limit")) }
+        if !rt.engine.virtual_advance(delta) { return .Some(simulation_error("clock range")) }
+        s.index += 1
+    }
+    let ns = rt.engine.core.clock.monotonic
+    rt.advance_clock(ns.to_u64())
+    if s.trace { std.sys.Stdio.eprintln("sim jump $ns") }
+    .None
+}
+
+/// One nonzero decimal PID per line, with a mandatory final newline.
+fn read_schedule(bytes: [u8]) -> Option<Vec<u64>> {
+    let ids: Vec<u64> = []
+    let id: u64 = 0
+    for b in bytes {
+        if b == 10 {
+            if id == 0 { return .None }
+            ids.push(id)
+            id = 0
+        } else {
+            if b < 48 || b > 57 || (id == 0 && b == 48) { return .None }
+            let digit = b.to_u64() - 48
+            if id > (std.u64.MAX - digit) / 10 { return .None }
+            id = id * 10 + digit
+        }
+    }
+    if id != 0 || ids.is_empty() { return .None }
+    .Some(move ids)
+}
