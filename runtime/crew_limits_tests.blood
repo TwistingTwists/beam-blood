@@ -67,3 +67,20 @@ test "I4 crew total spans mailboxes and is released on consumption" {
         }
     }
 }
+
+test "I4 I7 unlimited crew drains detached mail before new arrivals" {
+    let rt = limit_mailboxes(Config { mailbox_capacity: std.u32.MAX, max_messages: std.u32.MAX }, 4)
+    let pid = rt.cx.host()
+    assert rt.post(pid, .Take(parcel(1, 2)))
+    rt.cx.seat.places[0].mail.push(.Down { pid, monitor: MonitorRef { word: 1 }, exit: .Normal })
+    assert rt.post(pid, .Take(parcel(2, 2)))
+    assert hear(mut rt).heard == .Parcel { sum: 2 }
+    assert rt.post(pid, .Take(parcel(3, 2)))
+    assert hear(mut rt).heard == .Down
+    assert rt.counters().delivered == 1
+    assert hear(mut rt).heard == .Parcel { sum: 4 }
+    assert hear(mut rt).heard == .Parcel { sum: 6 }
+    assert hear(mut rt).heard == .Nothing
+    assert rt.counters().delivered == 3
+    finish_limits(move rt)
+}
