@@ -1,28 +1,45 @@
 # beam-blood
 
-An experimental BEAM runtime written in Blood. Compile an Erlang module once, then run the same bytecode on Erlang/OTP, the Blood interpreter and the native JIT.
+An experimental BEAM virtual machine and developer tool written in Blood. Run the same compiled Erlang module on Erlang/OTP, the Blood interpreter, and the native JIT compiler, then compare their answers.
 
 **Development preview** · Blood 0.0.26 · OTP 29 reference · Apache-2.0
 
-The goal is to run existing Erlang and Elixir applications unchanged and beat OTP 29 JIT on representative workloads. See the [known release blockers](TESTING.md#known-release-blockers). Keep stock OTP installed for its libraries and as the reference implementation.
+## Who is it for?
 
-See [performance numbers](performance%20numbers.md) for the experimental AOT branch’s 17 workloads against OTP 29 JIT, Phoenix throughput and compatibility results. The current `main` branch uses a different compiler.
+Erlang and Elixir developers can check whether existing `.beam` files behave the same way on both runtimes. Runtime and compiler developers can inspect instruction execution, test JIT changes, and benchmark workloads against OTP 29.
 
-## Run your first module
+## Requirements
 
-Start in the repository root on Apple silicon macOS or x86-64 Linux with glibc. Install Git, curl, tar, Clang, OpenSSL 3 and zlib development libraries, Python 3 and Erlang/OTP 29 with `erlc`. The installer verifies the pinned Blood toolchain and fetches its dependencies.
+- A Linux x86-64 machine with glibc or an Apple silicon Mac. See the macOS limitations below.
+- Git, curl, tar, Clang, OpenSSL 3 development files, zlib development files, and Python 3.
+- Erlang/OTP 29 with `erl` and `erlc` on your path. Keep it installed for the OTP libraries and reference implementation.
+
+## Installation
+
+Clone the repository and install the pinned Blood compiler. The installer verifies the archive checksum and fetches the packages listed in `package.lock`.
+
+```sh
+git clone https://github.com/TwistingTwists/beam-blood.git
+cd beam-blood
+scripts/install-blood.sh
+```
+
+## Build instructions
+
+Run these commands from the repository root. Keep the same shell for the remaining steps.
 
 ```sh
 # macOS with Homebrew OpenSSL 3 only
 if [ "$(uname -s)" = Darwin ]; then
   export LIBRARY_PATH="$(brew --prefix openssl@3)/lib:${LIBRARY_PATH:-/usr/lib}"
 fi
-scripts/install-blood.sh
 scripts/blood check
 scripts/blood build vm.cli.main -o vm-cli
 ```
 
-Compile a small recursive function in a temporary directory.
+## Run your first module
+
+This quickstart compiles an Erlang function that adds the integers from 1 through 100. Each runtime reads the same `triangular.beam` file.
 
 ```sh
 work=$(mktemp -d)
@@ -41,14 +58,33 @@ BLOOM_JIT=on ./vm-cli -pa "$work" triangular
 
 All three runs should return **5050**. The VM prefixes its answer with `result`. A matching answer checks the program. Use the [JIT tests](TESTING.md) to verify that generated machine code actually ran.
 
-## Test a change
+## Running tests
 
 ```sh
-scripts/blood test
+scripts/blood test --timeout=180
 VM=./vm-cli python3 compat/jit/hot_paths.py
 ```
 
 See [Testing and release checks](TESTING.md) for prerequisites, expected output, OTP comparisons and benchmarks.
+
+## Compatibility
+
+The goal is to run existing Erlang and Elixir applications without source changes. Full BEAM and ERTS compatibility is still in progress. To compare behavior with stock OTP 29, run the regression suite against the executable you just built.
+
+```sh
+VM="$PWD/vm-cli" BLOOM_JIT=on python3 compat/regressions/run.py
+```
+
+## Performance benchmarks
+
+For a first timing comparison, build an optimized executable and run the sequential workloads. Compare the answers before comparing execution times. Use the stock OTP JIT column as the baseline.
+
+```sh
+scripts/blood build vm.cli.main --opt 3 --lto full -o vm-cli
+BLOOM_EXPERIMENT=native BLOOM_JIT=on VM="$PWD/vm-cli" python3 bench/vm/run.py sequential
+```
+
+The [published performance numbers](performance%20numbers.md) cover the experimental AOT branch. The compiler on `main` is different.
 
 ## Inside the runtime
 
@@ -62,7 +98,19 @@ See [Testing and release checks](TESTING.md) for prerequisites, expected output,
 
 The interpreter is the default. The JIT compiles eligible code and hands control back at an unexecuted instruction when it needs the interpreter. Both use the same process state. Set `BLOOM_JIT=check` to check invariants at turn boundaries.
 
+## Known limitations
+
+Some macOS CLI tests crashed and two native tests failed to link during earlier checks. The full Elixir, Phoenix LiveView, and Ash suites remain unverified on this branch. See [known release blockers](TESTING.md#known-release-blockers) before evaluating this preview.
+
 **Distribution is experimental.** Use isolated, trusted test networks. TCP can listen on all interfaces. Read the [distribution limits](BLOOM.md#bloom) before starting a node.
+
+## Changelog
+
+### First development preview
+
+- Run a single Erlang module with the interpreter and native JIT.
+- Compare the results with OTP 29 using the included compatibility fixtures.
+- Follow the [testing guide](TESTING.md) to reproduce checks and review known failures.
 
 ## Lineage
 
