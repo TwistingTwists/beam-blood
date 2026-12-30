@@ -13,7 +13,7 @@ Record user-visible changes, limitations and candidate timings in [unreleased no
 Use a clean checkout on an idle Linux host with Bun, GNU timeout, OTP 29 JIT and the pinned Blood compiler. Follow [the release checks](../TESTING.md) and document missing coverage. Record the host, revision, executable checksum and build flags. Run from the repository root.
 
 ```sh
-version=0.3.0
+version=0.4.0
 scripts/install-blood.sh
 scripts/blood check
 scripts/blood build vm.cli.main --opt 3 --lto full -o vm-cli
@@ -35,7 +35,7 @@ bun tools/check-release.ts --target "$version"
 git diff --check
 git add VERSION CHANGELOG.md changelog README.md
 git commit -m "chore(release): prepare $version"
-bun tools/check-release.ts --commits v0.2.0..HEAD
+bun tools/check-release.ts --commits v0.3.0..HEAD
 ```
 
 Use the previous release tag for the commit range. Review the diff and push main. From a clean checkout at that exact commit, authenticate gh for TwistingTwists and run the dry run first. The publish command creates the GitHub release and tag together. It does not push commits or send notifications to other services.

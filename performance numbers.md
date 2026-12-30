@@ -1,6 +1,6 @@
 # Experimental Blood BEAM results · 29 December 2026
 
-These measurements cover the experimental AOT build on Blood 0.0.26, preserved as source on experiments/aot. See the [0.2.0 release measurements](changelog/0.2.0.md#performance) for all 32 workloads on the main runtime. The goal of running existing applications unchanged remains open.
+These measurements cover the experimental AOT build on Blood 0.0.26, preserved as source on experiments/aot. See the [0.3.0 release measurements](changelog/0.3.0.md#performance) for all 32 workloads on the main runtime. The goal of running existing applications unchanged remains open.
 
 ## Compatibility
 
