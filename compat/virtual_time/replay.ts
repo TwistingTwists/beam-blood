@@ -28,6 +28,22 @@ try {
 
   const trace = JSON.parse(readFileSync(join(dir, "race.json"), "utf8"));
 
+  const snapshot = trace.result.events.slice();
+
+  trace.result.events.pop();
+  writeFileSync(join(dir, "short.json"), JSON.stringify(trace));
+
+  assert.match(simulate("replay", "short.json", race, 1), /truncated schedule/);
+
+  trace.result.events = snapshot.slice();
+  trace.result.events[0] = snapshot[0].replace(/^sim turn 1 \d+ /, "sim turn 1 999 ");
+  writeFileSync(join(dir, "illegal.json"), JSON.stringify(trace));
+
+  assert.match(simulate("replay", "illegal.json", race, 1), /ineligible PID at turn 1/);
+
+  assert.match(simulate("replay", "race.json", ["virtual_time","day"], 1), /settings or command changed/);
+
+  trace.result.events = snapshot.slice();
   trace.result.events[0] = trace.result.events[0].replace(/ \d+ 0$/, " 999 0");
   writeFileSync(join(dir, "bad.json"), JSON.stringify(trace));
 
@@ -45,7 +61,9 @@ try {
 
   assert.ok(reduced.config.args.filter((x: string) => x === "--advance").length < script.length / 2);
 
-  process.stdout.write("Verified seeded replay, first-event divergence and reduced duplicate-debit failure.\n");
+  const steps = reduced.config.args.filter((x: string) => x === "--advance").length;
+
+  process.stdout.write("Verified seeded replay, truncated and ineligible schedules, first-event divergence and duplicate-debit reduction to " + steps + " advances.\n");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

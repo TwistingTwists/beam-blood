@@ -56,6 +56,7 @@ function checkMode(mode: string, oracle: string) {
   run(mode, "manual", [...auto, "--advance", "0", "--advance", "24", "--advance", "1", "--advance", "75"]);
   run(mode, "manual", [...auto, "--advance", "24"], /manual steps exhausted/);
   run(mode, "day", [...auto, "--max-ms", "86399999"], /time limit/);
+  run(mode, "busy", [...auto, "--max-events", "8"], /event limit/);
   run(mode, "busy", [...auto, "--max-turns", "64"], /turn limit/);
   process.stdout.write(mode + " real and virtual clocks, timers, stale PID, day, manual steps and limits passed\n");
 }
@@ -92,6 +93,15 @@ try {
   ]) run("off", "clocks", flags, /usage:/);
 
   run("off", "manual", [...auto, "--advance", "9000000000000"], /clock range/);
+
+  const flags = [...trace, "--seed", "42"];
+  const first = run("on", "race", flags);
+
+  for (let i = 1; i < 100; i++) {
+    assert.deepEqual(run("on", "race", flags), first);
+  }
+
+  process.stdout.write("100 identical seeded race outputs and decision traces\n");
 
   for (const mode of ["off", "on", "check"]) {
     checkMode(mode, oracle);
