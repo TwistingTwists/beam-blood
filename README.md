@@ -75,6 +75,12 @@ The goal is to run existing Erlang and Elixir applications without source change
 VM="$PWD/vm-cli" BLOOM_JIT=on python3 compat/regressions/run.py
 ```
 
+## Virtual time and deterministic simulation
+
+Test timeouts without sleeping, explore legal sender orders and replay a
+failed run with the same BEAM modules. Start with the [simulation guide](TESTING.md#virtual-time-and-schedule-replay).
+This experimental mode supports one scheduler and pure guest code.
+
 ## Performance benchmarks
 
 For a first timing comparison, build an optimized executable and run the sequential workloads. Compare the answers before comparing execution times. Use the stock OTP JIT column as the baseline.

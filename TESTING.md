@@ -77,3 +77,73 @@ Observed on Apple silicon with Blood 0.0.26 and OTP 29.1.1 against the runtime a
 - The Homebrew OpenSSL libraries linked with a newer macOS deployment target warning. Test on the oldest supported macOS version before shipping binaries.
 
 The full upstream verification and application suites have not been validated on this branch.
+
+## Virtual time and schedule replay
+
+Use Linux, the pinned Blood compiler, OTP 29, Bun and GNU timeout. These
+commands exercise a single scheduler running ordinary Erlang modules.
+The [roadmap](docs/experiments/001-virtual-time-and-deterministic-simulation/plans/01-2026-12-30-13-43-03-simulation-roadmap.md)
+credits Midgard and separates implemented features from proposed work.
+
+```sh
+scripts/blood check
+scripts/blood test runtime vm/virtual_time_tests.blood
+scripts/blood build vm.cli.main --opt 3 --lto full -o vm-cli
+export VM="$PWD/vm-cli"
+bun compat/virtual_time/run.ts
+bun compat/virtual_time/network/run.ts
+bun compat/virtual_time/replay.ts
+```
+
+### Reproduce a race
+
+Run from the checkout. Keep the same executable, compiled modules,
+working directory, flags and JIT mode between recording and replay.
+The Bun driver supplies OTP 29 library paths unless you pass --otp.
+
+```sh
+work=$(mktemp -d)
+erlc +deterministic -o "$work" compat/virtual_time/virtual_time.erl
+bun tools/simulate.ts record "$work/race.json" -- \
+  --virtual-time 0 --seed 42 -pa "$work" virtual_time race
+bun tools/simulate.ts replay "$work/race.json" -- \
+  --virtual-time 0 --seed 42 -pa "$work" virtual_time race
+```
+
+The trace records ordered PID choices, a rolling digest of candidates and
+budgets, clock jumps, VM and module hashes, output and exit status. Replay
+supplies the PIDs to the scheduler and compares the events and result.
+The wrapper reports the earliest differing event after the VM exits.
+It records guest failures as well as successes. Inspect the guest status
+in the output. Use fresh filenames and treat traces as sensitive.
+
+### Clock and scheduler controls
+
+| Option | Behavior |
+| --- | --- |
+| `--virtual-time EPOCH_MS` | Opt in for a module invocation. Monotonic time starts at zero. The system clock starts at the given Unix epoch. The next live deadline advances the clock only when the VM is idle. |
+| `--advance MS` | Repeat to provide manual deltas at successive idle points. The guest observes the end of each jump. An exhausted script fails if the VM still needs an advance. |
+| `--seed N` | Break ties among eligible peers. The ordinary queue order applies when omitted. Guest randomness is independent. |
+| `--sim-trace` | Print turn number, selected PID, digest and elapsed nanoseconds for each turn, and the absolute time of jumps. The Bun runner sets this flag. |
+| `--schedule FILE` | Replay a decimal PID per turn, one per line. Prefer the Bun runner for full result checks. |
+| `--max-turns N` | Bound guest turns. Default 1,000,000. |
+| `--max-events N` | Bound host loop iterations, including idle iterations. Default 4,000,000. |
+| `--max-ms MS` | Limit virtual elapsed time. The runner independently limits each process to 30 real seconds. |
+
+Use the manual fixture with deltas 0, 24, 1 and 75. It checks the remaining
+time before expiry and a final jump over a deadline. To reduce a failing
+manual script, repeat the record command with `shrink` in place of `record`.
+The runner tries up to 128 deletions, retains the same guest error line
+and verifies the resulting trace before writing FILE.reduced. The
+[network fixture](compat/virtual_time/network/README.md) demonstrates a
+lost acknowledgement and an idempotent retry.
+
+### Limits
+
+Use trusted, pure guest code. This is a test driver. It is not a sandbox.
+It rejects crew transitions and unsupported host requests. Native code,
+entropy, CPU counters, environment and external services can still expose
+uncontrolled inputs. The scheduler explores choices among eligible peers
+in the oldest arrival batch, with priority and handoff constraints. It
+cannot explore arbitrary preemption points. The link experiment models
+endpoints in one VM and does not exercise distributed Erlang transport.
