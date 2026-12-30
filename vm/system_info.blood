@@ -582,6 +582,7 @@ priv fn act_set_signal(world: World, mut core: Core, mut p: Process, mut cx: act
     if std.os.linux() && wanted == "siginfo" { return .None }
     for i in 0..SIGNALS.len() {
         if SIGNALS[i] != wanted { continue }
+        if core.clock.virtual_time { return core.fail(atom(core.atoms.intern("enotsup"))) }
         if !world.has_gate { return .Some(atom(core.atoms.ids.id(OK))) }
         core.outside = .Signal { which: i.to_u32(), how }
         p.pause = true
@@ -679,7 +680,7 @@ priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: ac
             return .Some(p.heap.tuple([a.a, by]))
         }
         "update_cpu_info" | "logical_processors_available" => {
-            if !world.has_gate || !std.os.linux() { return native_system_info(world, mut core, mut p, move a) }
+            if core.clock.virtual_time || !world.has_gate || !std.os.linux() { return native_system_info(world, mut core, mut p, move a) }
             if p.forget(0) is .Some(t) { return .Some(t) }
             core.outside = .Available { update: core.atoms.name(a.a.as_atom()?) == "update_cpu_info" }
             p.pause = true
@@ -732,7 +733,7 @@ priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: ac
 }
 priv fn count_files(world: World, mut core: Core, mut p: Process, for_tests: bool) -> Option<Term> {
     if p.forget(0) is .Some(t) { return .Some(t) }
-    if !world.has_gate { return .Some(NIL) }
+    if core.clock.virtual_time || !world.has_gate { return .Some(NIL) }
     core.outside = .Files { for_tests }
     p.pause = true
     .None

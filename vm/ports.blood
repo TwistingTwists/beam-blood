@@ -167,6 +167,7 @@ priv fn text_of(h: Heap, t: Term) -> Option<str> { (try std.text.from_utf8_slice
 /// Opens a port. The answer is a reference with which the port or what is wrong comes as a message, or an atom that says what is wrong.
 priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
+    if core.clock.virtual_time { return .Some(atom(core.atoms.intern("enotsup"))) }
     let .Some(s) = port_settings(core, p.heap, a.b) else { return .Some(atom(core.atoms.ids.id(BADOPT))) }
     if !p.heap.is_tuple(a.a) || p.heap.size(a.a) == 0 { return .Some(atom(BADARG)) }
     let kind = core.atoms.name(p.heap.field(a.a, 0).as_atom() ?? UNDEFINED).clone()

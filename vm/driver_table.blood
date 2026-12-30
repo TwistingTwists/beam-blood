@@ -182,7 +182,7 @@ priv fn load_request(core: Core, h: Heap, path: Term, name: Term, options: Term)
 priv fn act_try_load(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if p.forget(0) is .Some(t) { return .Some(t) }
     let _ = load_request(core, p.heap, a.a, a.b, a.c)?
-    if !world.has_gate { return .Some(about_driver(mut core, mut p.heap, ERROR, "no_ddll_available")) }
+    if core.clock.virtual_time || !world.has_gate { return .Some(about_driver(mut core, mut p.heap, ERROR, "no_ddll_available")) }
     core.outside = .Driver
     p.pause = true
     .None

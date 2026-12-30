@@ -9,6 +9,14 @@ priv const VIRTUAL_MAX_NS: i64 = 9_000_000_000_000_000_000
 pub fn Vm.virtual_start(mut vm: Vm, epoch_ms: u64) -> bool {
     if vm.core.crew || vm.core.clock.virtual_time || vm.core.turns != 0 || epoch_ms > VIRTUAL_MAX_NS.to_u64() / 1_000_000 { return false }
     let epoch = epoch_ms.to_i64() * 1_000_000
+    // A host can have filled this Core before selecting virtual time.
+    // Guest environment mutations stay local. Local time is UTC.
+    vm.core.random = Random.new()
+    vm.core.common[0].environment.clear()
+    vm.core.common[0].zone = [Change { from: std.i64.MIN, offset: 0 }]
+    vm.core.directory = Box.new("/")
+    vm.core.terminal = Terminal { is_terminal: [.None; 3], utf8: false }
+    vm.core.machine = Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }
     vm.core.started = 0
     vm.core.clock = Clock { virtual_time: true, monotonic: 0, system: epoch, used: 0, offset: epoch, fresh: false }
     true

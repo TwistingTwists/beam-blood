@@ -335,6 +335,8 @@ priv fn native_phash(world: World, mut core: Core, mut p: Process, move a: Args)
 priv fn native_random_bytes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = a.a.as_count()?
     if n > MAX_BITS / 8 { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
+    // Never substitute scheduler randomness for cryptographic entropy.
+    if core.clock.virtual_time { return core.fail(atom(core.atoms.intern("low_entropy"))) }
     let .Some(bytes) = core.random.bytes(n) else { return core.fail(atom(core.atoms.intern("low_entropy"))) }
     .Some(p.heap.binary(bytes))
 }

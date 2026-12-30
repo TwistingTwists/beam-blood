@@ -77,3 +77,53 @@ test "I13 automatic time ignores dead message and receive destinations" {
     }
     let _ = actor.Runtime.shutdown(move rt)
 }
+
+test "I13 virtual startup isolates host inputs and uses UTC" {
+    let vm = Vm.new()
+    vm.core.machine.process = 1234
+    vm.core.machine.processors = 8
+    vm.core.terminal.is_terminal[1] = .Some(true)
+    vm.core.common[0].environment.push((std.bytes.of_str("TEST"), std.bytes.of_str("host")))
+    vm.core.common[0].zone = [Change { from: std.i64.MIN, offset: 3600 }]
+    assert !vm.virtual_start(std.u64.MAX)
+    assert vm.core.common[0].environment.len() == 1 && offset_at(vm.core, 0) == 3600
+    assert vm.virtual_start(0)
+    assert vm.core.machine.process == 0 && vm.core.machine.processors == 1
+    assert vm.core.terminal.is_terminal[1].is_none()
+    assert vm.core.common[0].environment.is_empty() && offset_at(vm.core, 0) == 0
+    assert universal(vm.core, 3600, .None) == 3600
+}
+
+test "I13 a virtual guest cannot use host entropy even when a key was installed" {
+    let vm = Vm.new()
+    let key: [u8; 32] = [19; 32]
+    vm.core.random.key(key)
+    assert vm.virtual_start(0)
+    assert vm.core.random.bytes(1).is_none()
+    vm.core.random.key(key)
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let arg = Args { a: count(1), b: ABSENT, c: ABSENT, d: ABSENT }
+    assert native_random_bytes(vm.world, mut vm.core, mut p, arg).is_none()
+    assert vm.core.failure.reason.is(vm.core.atoms.intern("low_entropy"))
+    process_end(mut vm.core, move p)
+}
+
+test "I13 virtual system calls never dispatch a driver, CPU probe or host signal" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        assert vm.virtual_start(0)
+        vm.world.has_gate = true
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        let unsupported = vm.core.atoms.intern("enotsup")
+        let signal = Args { a: atom(vm.core.atoms.intern("sigterm")), b: atom(vm.core.atoms.intern("ignore")), c: ABSENT, d: ABSENT }
+        assert act_set_signal(vm.world, mut vm.core, mut p, mut cx, signal).is_none()
+        assert vm.core.failure.reason.is(unsupported)
+        let cpu = Args { a: atom(vm.core.atoms.intern("logical_processors_available")), b: ABSENT, c: ABSENT, d: ABSENT }
+        assert act_system_info(vm.world, mut vm.core, mut p, mut cx, cpu) is .Some(n) && n.as_count() == .Some(1)
+        let port = Args { a: p.heap.tuple([atom(vm.core.atoms.intern("fd")), count(0), count(1)]), b: NIL, c: ABSENT, d: ABSENT }
+        assert act_open_port(vm.world, mut vm.core, mut p, mut cx, port) is .Some(t) && t.is(unsupported)
+        assert vm.core.outside is .Nothing && !p.pause
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}

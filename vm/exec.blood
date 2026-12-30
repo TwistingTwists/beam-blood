@@ -300,7 +300,7 @@ priv fn collect_work(world: World, mut core: Core, mut p: Process, live: u64, bu
     let told = flags & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
     if p.allocations.depth != 0 { allocated(mut p) }
-    let start = if flags & WATCH_GC != 0 { now() } else { 0 }
+    let start = if flags & WATCH_GC != 0 && !core.clock.virtual_time { now() } else { 0 }
     let roots = dictionary_words(p.dictionary)
     p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[0..roots], mut p.inbox[p.first..], mut p.kept[..])
     let elapsed = if start != 0 { std.num.max(0, now() - start).to_u64() / 1_000_000 } else { 0 }

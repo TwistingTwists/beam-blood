@@ -117,7 +117,7 @@ priv fn act_tty_width(world: World, mut core: Core, mut p: Process, mut cx: acto
     if p.forget(0) is .Some(t) { return .Some(t) }
     let c = a.a.as_small()?
     if c > 0x7fff_ffff || c < -0x8000_0000 { return .None }
-    if !world.has_gate { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])) }
+    if core.clock.virtual_time || !world.has_gate { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])) }
     core.outside = .Width { character: (c & 0xffff_ffff).to_u32() }
     p.pause = true
     .None

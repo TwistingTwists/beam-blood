@@ -388,7 +388,7 @@ priv fn withdraw_ended(mut common: Common) needs { Gate } {
 /// answering their threads. The host calls this now and then, and each turn does at its end.
 pub fn Vm.work_off(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
     keep_common(mut vm.core)
-    let signals = Gate.signals()
+    let signals = if vm.core.clock.virtual_time { 0 } else { Gate.signals() }
     if signals != 0 { vm.core.tell_of_signals(mut cx, signals) }
     withdraw_ended(mut vm.core.common[0])
     let h = Heap.new()
@@ -1008,7 +1008,7 @@ priv fn act_load_nif(world: World, mut core: Core, mut p: Process, mut cx: actor
         p.pause = true
         return .None
     }
-    if !world.has_gate { return .Some(load_failed(mut core, mut p.heap, LibraryError { what: "load_failed", text: std.bytes.of_str("Failed to load NIF library $path: this runtime runs no machine code") })) }
+    if core.clock.virtual_time || !world.has_gate { return .Some(load_failed(mut core, mut p.heap, LibraryError { what: "load_failed", text: std.bytes.of_str("Failed to load NIF library $path: this runtime runs no machine code") })) }
     core.outside = .Load
     p.pause = true
     .None
