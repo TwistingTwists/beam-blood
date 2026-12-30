@@ -80,6 +80,7 @@ VM="$PWD/vm-cli" BLOOM_JIT=on python3 compat/regressions/run.py
 Test timeouts without sleeping, explore legal sender orders and replay a
 failed run with the same BEAM modules. Start with the [simulation guide](TESTING.md#virtual-time-and-schedule-replay).
 This experimental mode supports one scheduler and pure guest code.
+See the [milestone tracker](docs/experiments/001-virtual-time-and-deterministic-simulation/tasks/01-2026-12-30-16-13-50-tasks-simulation-roadmap.md) for tested capabilities and remaining work.
 
 ## Performance benchmarks
 
