@@ -202,5 +202,6 @@ priv const ROW_COUNT: u64 = 7
 /// The final entries in INLINE are serviced between pieces. The
 /// signature test checks this correspondence in both directions.
 priv fn short_operation(which: u8) -> u64 {
-    if which <= 64 { 0 } else { which.to_u64() - 64 }
+    let direct = INLINE.len() - ROW_COUNT
+    if which.to_u64() <= direct { 0 } else { which.to_u64() - direct }
 }

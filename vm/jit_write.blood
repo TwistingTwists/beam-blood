@@ -1614,6 +1614,39 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.select(10, x, y, if INLINE[which.to_u64() - 1].1 == "max" { GE } else { LE })
             d.set(to, 10)
         }
+        "binary_to_integer" => {
+            // The wrapper in erlang still handles signs, other bases,
+            // large values and exceptions. Keep both arguments until commit.
+            d.a.compare_number(1, count(10).word, 17)
+            d.a.when(NE, exit)
+            d.expect(world, a, KIND_BITS, exit)
+            write_bytes(mut d, i)
+            d.a.load_two(8, 9, HELD_REG, 16)
+            d.a.or(10, 8, 9)
+            d.a.test_mask(10, 7 << 4)
+            d.a.when(NE, exit)
+            // 1..17 decimal digits always fit a positive tagged integer.
+            d.a.when_zero(9, exit)
+            d.a.compare_number(9, 17 << 7, 17)
+            d.a.when(HI, exit)
+            d.a.add_right(11, 11, 8, 7)
+            d.a.right(9, 9, 7)
+            d.a.add(9, 9, 11)
+            d.a.number(10, 0)
+            let digit = d.a.label()
+            d.a.bind(digit)
+            d.a.load_byte(8, 11, 0)
+            d.a.sub_number(8, 8, 48, 17)
+            d.a.compare_number(8, 9, 17)
+            d.a.when(HI, exit)
+            d.a.add_left(10, 10, 10, 2)
+            d.a.add_left(10, 8, 10, 1)
+            d.a.add_number(11, 11, 1, 17)
+            d.a.compare(11, 9)
+            d.a.when(NE, digit)
+            d.a.left(10, 10, 4)
+            d.set(to, 10)
+        }
         "integer_to_binary" => write_decimal(mut d, i, exit)
         "setelement" => {
             let x = d.get(world, a, 8)
@@ -2273,6 +2306,24 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
             d.a.when(GE, go)
         }
         .IsAtLeast { a, b, miss } => {
+            // Inclusive byte ranges (for example ASCII digits). A single
+            // unsigned comparison rejects values below the lower bound too.
+            // Keep the second test available for independent entry.
+            if miss != RAISE && i + 2 < d.ops.len() && !d.leads[i + 1] && !d.all[i + 1].stops
+                && d.ops[i + 1] is .IsAtLeast { a: upper, b: subject, miss: other }
+                && other == miss && subject == a && constant_count(world, b) is .Some(lo)
+                && constant_count(world, upper) is .Some(hi) && lo <= hi && hi <= 255 {
+                let exit = d.exit(i)
+                let go = d.miss(i, miss)
+                let x = d.get(world, a, 8)
+                d.a.test_mask(x, 15)
+                d.a.when(NE, exit)
+                d.a.sub_number(10, x, lo << 4, 17)
+                d.a.compare_number(10, (hi - lo) << 4, 17)
+                d.a.when(HI, go)
+                d.a.jump((i + 2).to_u32())
+                return
+            }
             write_order(world, mut d, i, a, b)
             let go = d.miss(i, miss)
             d.a.when(LT, go)
@@ -3410,12 +3461,11 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
             d.a.right(12, 11, 4)
             write_multiple(mut d, 12, s.unit, exit)
         }
-        d.a.add(16, 9, 11)
-        d.a.test_mask(16, 7 << 4)
-        d.a.when(NE, exit)
-        d.a.right(16, 16, 7)
-        d.a.load_two(10, 17, FRAME, AT_APPEND_END)
-        d.a.compare(16, 10)
+        // Equality with the byte end in tagged bits proves alignment too.
+        d.a.load_two(16, 17, FRAME, AT_APPEND_END)
+        d.a.add(10, 9, 11)
+        d.a.left(12, 16, 7)
+        d.a.compare(12, 10)
         d.a.when(NE, exit)
         d.a.add_number(10, 16, fixed_bytes, 12)
         d.a.compare(10, 17)
@@ -3517,6 +3567,20 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
             .Integer => {
                 let bits = built_bits(world, s) ?? 0
                 if bits == 0 { continue }
+                // A byte-aligned little-endian field already has native
+                // byte order. Flush the prefix before fetching its source.
+                if s.little && w.bits % 8 == 0 && (bits == 16 || bits == 32 || bits == 64) {
+                    write_out(mut d, mut w, dest)
+                    let x = d.get(world, s.from, 8)
+                    d.a.signed_right(8, x, 4)
+                    match bits {
+                        16 => d.a.store_half(8, dest, 0)
+                        32 => d.a.store_word(8, dest, 0)
+                        _ => d.a.store(8, dest, 0)
+                    }
+                    d.a.add_number(dest, dest, bits / 8, 17)
+                    continue
+                }
                 if constant_word(world, s.from) is .Some(k) {
                     let value = k >> 4 | (if k >> 63 == 0 { 0 } else { 0xf000_0000_0000_0000 })
                     if s.little { value = low_bits(value, bits).swap_bytes() >> (64 - bits) }

@@ -198,12 +198,33 @@ priv fn native_integer_to_binary(world: World, mut core: Core, mut p: Process, m
     .Some(p.heap.binary(bytes[at..]))
 }
 
-/// For `erlang:binary_to_integer`, which is Erlang around this: the integer, or `badarg` as an answer.
+/// Maximum significant digits for which every value fits in a small
+/// integer, indexed by base minus two. OTP 28 and 29 return 'big' above
+/// this length and let erlang:binary_to_integer process the segments.
+priv const SMALL_DIGITS: [u64; 35] = [
+    59,37,29,25,22,21,19,18,17,17,16,15,15,15,14,14,14,13,13,13,13,13,12,12,12,12,12,12,12,11,11,11,11,11,11,
+]
+
+priv fn parse_small_integer(bytes: [u8], base: u64, big: Term) -> Term {
+    if bytes.is_empty() { return atom(BADARG) }
+    let negative = bytes[0] == 45
+    let start: u64 = if negative || bytes[0] == 43 { 1 } else { 0 }
+    if start == bytes.len() { return atom(BADARG) }
+    while start < bytes.len() && bytes[start] == 48 { start += 1 }
+    if bytes.len() - start > SMALL_DIGITS[base - 2] { return big }
+    let value: u64 = 0
+    for i in start..bytes.len() {
+        let digit = digit_value(bytes[i])
+        if digit >= base { return atom(BADARG) }
+        value = value * base + digit
+    }
+    if negative { small(-value.to_i64()) } else { count(value) }
+}
+
 priv fn native_binary_to_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if p.heap.binary_bytes(a.a) is .Some(bytes) && as_base(a.b) is .Some(base) {
-        if Big.parse(bytes, base) is .Some(n) { return .Some(p.heap.big(n)) }
-        // Too many digits: the Erlang part finds out what is wrong with them.
-        if bytes.len() > MAX_BIG_WORDS * 8 { return .Some(atom(core.atoms.ids.id(BIG))) }
+    if as_base(a.b) is .Some(base) && p.heap.is_binary(a.a) {
+        let big = atom(core.atoms.ids.id(BIG))
+        return .Some(p.heap.look(p.heap.span(a.a)) { bytes => parse_small_integer(bytes, base, big) })
     }
     .Some(atom(BADARG))
 }
