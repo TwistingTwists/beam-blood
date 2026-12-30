@@ -198,6 +198,24 @@ export function shrink(record: Recording) {
     } else i++;
   }
 
+  for (let i = 0; i < current.scenario.writes.length;) {
+    const next = structuredClone(current.scenario);
+    const [write] = next.writes.splice(i, 1);
+
+    if (write.id === next.required) {
+      i++;
+      continue;
+    }
+
+    next.faults = next.faults.filter(f => !("id" in f) || f.id !== write.id);
+    const trial = simulate(next);
+
+    if (trial.failure === record.failure) {
+      current = trial;
+      i = 0;
+    } else i++;
+  }
+
   replay(current);
 
   return current;

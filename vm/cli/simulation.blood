@@ -12,6 +12,10 @@ struct Simulation {
     schedule: Option<str> = .None,
     replay: Vec<u64> = [],
     trace: bool = false,
+    control: bool = false,
+    drain: bool = false,
+    commands: Vec<u8> = [],
+    cursor: u64 = 0,
     index: u64 = 0,
     steps: u64 = 0,
 }

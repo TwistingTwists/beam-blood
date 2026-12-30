@@ -1,0 +1,70 @@
+/// Line protocol for the host only. Guest standard input requests are
+/// refused by the virtual loop. A step executes at most one actor turn.
+namespace vm.cli
+
+priv fn command(mut s: Simulation) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        if s.cursor == s.commands.len() {
+            let chunk = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut chunk)? == 0 { return "quit" }
+            s.commands = chunk.view_of().to_vec()
+            s.cursor = 0
+        }
+        let b = s.commands[s.cursor]
+        s.cursor += 1
+        if b == 10 { return line.to_str() ?? "invalid" }
+        if b != 13 { line.push_byte(b) }
+        if line.len() > 96 { return "invalid" }
+    }
+}
+
+priv fn show_state(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { std.sys.Stdio } {
+    rt.outside() { mut engine, mut cx => let _ = engine.virtual_due(cx) }
+    let due = rt.engine.next_due() ?? -1
+    let (entries, timers) = rt.engine.timers()
+    let shown: u64 = 0
+    for i in 1..rt.slots_used() {
+        if shown == 128 { break }
+        if rt.inspect_slot(i) is .Some(row) && rt.peek(row.0) is .Some(p) {
+            std.sys.Stdio.eprintln("sim actor ${row.0.raw()} ${row.1} ${p.inbox_size()}")
+            shown += 1
+        }
+    }
+    std.sys.Stdio.eprintln("sim state ${rt.engine.core.clock.monotonic} ${rt.counters().turns} ${rt.runnable()} ${rt.live()} $entries $timers $due")
+}
+
+fn control_turn(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut s: Simulation) -> Option<Outcome> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        show_state(mut rt)
+        let cmd = command(mut s)?
+        match cmd {
+            "quit" => return .Some(.Halted(0))
+            "inspect" => continue
+            "step" => return .None
+            "idle" => { s.drain = true; return .None }
+            "auto" => { s.control = false; return .None }
+            text if text.starts_with("advance ") => {
+                let n: Option<u64> = try std.num.parse_u64(text[8..])
+                let .Some(ms) = n else { return .Some(simulation_error("invalid advance")) }
+                let elapsed = rt.engine.core.clock.monotonic.to_u64() / 1_000_000
+                if ms > (s.max_ms ?? std.u64.MAX) - elapsed { return .Some(simulation_error("time limit")) }
+                if !rt.engine.virtual_advance(ms) { return .Some(simulation_error("clock range")) }
+                rt.advance_clock(rt.engine.core.clock.monotonic.to_u64())
+            }
+            text if text.starts_with("kill ") => {
+                let id: Option<u64> = try std.num.parse_u64(text[5..])
+                let .Some(pid) = id else { return .Some(simulation_error("invalid pid")) }
+                let killed = false
+                for i in 1..rt.slots_used() {
+                    if rt.inspect_slot(i) is .Some(row) && row.0.raw() == pid {
+                        killed = rt.kill(row.0)
+                        break
+                    }
+                }
+                if !killed { return .Some(simulation_error("no live actor")) }
+            }
+            _ => return .Some(simulation_error("unknown command"))
+        }
+    }
+}

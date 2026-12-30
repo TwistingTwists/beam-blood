@@ -1,7 +1,7 @@
 %% I13. Stock OTP behaviours, with ordinary receive and timer operations.
 -module(sim_apps).
 -behaviour(gen_server).
--export([calls/0, boundary/0, restarts/0, ordering/0, cancellation/0, retry/0]).
+-export([calls/0, boundary/0, restarts/0, ordering/0, cancellation/0, retry/0, storage/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, child/1]).
 
 init(server) -> {ok, idle};
@@ -95,3 +95,39 @@ attempt(3) -> {ok, 3};
 attempt(N) ->
     Ref = erlang:start_timer(10 bsl (N - 1), self(), retry),
     receive {timeout, Ref, retry} -> attempt(N + 1) end.
+
+%% Script a full disk, transaction rollback and lost commit acknowledgement.
+%% Balance and committed keys survive the client's retries.
+storage() ->
+    Store = spawn_link(fun() -> store([enospc, serialization_failure, lost_ack, ok], 100, #{}) end),
+    ok = debit(Store, order42, 10),
+    Store ! {inspect, self()},
+    receive {balance, 90, 1, []} -> 0 end.
+
+debit(Store, Key, Delay) ->
+    Store ! {debit, self(), Key},
+    receive
+        {Key, ok} -> ok;
+        {Key, Failure} when Failure =:= enospc; Failure =:= serialization_failure ->
+            receive after Delay -> debit(Store, Key, Delay * 2) end
+    after Delay -> debit(Store, Key, Delay * 2)
+    end.
+
+store(Faults, Balance, Seen) ->
+    receive
+        {inspect, From} -> From ! {balance, Balance, map_size(Seen), Faults};
+        {debit, From, Key} ->
+            [Action | Rest] = Faults,
+            case Action of
+                lost_ack -> store(Rest, Balance - 10, Seen#{Key => true});
+                ok ->
+                    From ! {Key, ok},
+                    case maps:is_key(Key, Seen) of
+                        true -> store(Rest, Balance, Seen);
+                        false -> store(Rest, Balance - 10, Seen#{Key => true})
+                    end;
+                Failure ->
+                    From ! {Key, Failure},
+                    store(Rest, Balance, Seen)
+            end
+    end.

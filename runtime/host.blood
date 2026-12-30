@@ -145,3 +145,12 @@ pub fn Runtime.simulation_choice<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, 
 pub fn Runtime.simulation_prefer<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, pid: u64) {
     rt.cx.preferred_pid = .Some(pid)
 }
+
+/// Inspect single-scheduler state between turns. Return only live actors
+/// and their queued signal count. No message ownership crosses the boundary.
+pub fn Runtime.inspect_slot<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, index: u64) -> Option<(Pid, u32)> {
+    if rt.cx.crew || index == 0 || index >= rt.cx.slots.len() { return .None }
+    let s = rt.cx.slots[index]
+    if !(s.status is .Idle | .Queued) { return .None }
+    .Some((pid_at(rt.cx, index.to_u32()), s.messages))
+}

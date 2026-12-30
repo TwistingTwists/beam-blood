@@ -31,6 +31,8 @@ const minimal = shrink(run);
 
 assert.deepEqual(minimal.scenario.faults, scenario.faults.slice(-2));
 
+assert.deepEqual(minimal.scenario.writes, [{ id: 7, at: 70 }]);
+
 const corrupted = structuredClone(minimal);
 
 corrupted.nodes[1].decisions[0] += "1";
@@ -39,4 +41,4 @@ assert.throws(() => replay(corrupted));
 
 if (process.argv[2]) await Bun.write(process.argv[2], JSON.stringify(minimal, null, 2));
 
-process.stdout.write("Cluster replay passed. Six faults reduced to a delay and partition. Corrupted trace rejected.\n");
+process.stdout.write("Cluster replay passed. Eight writes and six faults reduced to one write, a delay and a partition. Corrupted trace rejected.\n");

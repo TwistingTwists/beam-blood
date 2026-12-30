@@ -2,21 +2,35 @@
 // Record and replay a trusted local VM invocation. Never take an executable,
 // module path or guest arguments from a trace supplied by another user.
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const [operation, file, separator, ...args] = Bun.argv.slice(2);
 
-if (!["record", "replay", "shrink"].includes(operation) || !file || separator !== "--" ||
+if (!["record", "replay", "shrink", "bundle"].includes(operation) || !file || separator !== "--" ||
     !args.includes("--virtual-time") || args.includes("--schedule") || args.includes("--sim-trace") ||
-    args.includes("--") || args.includes("--damage") || args.includes("--stats")) {
-  throw Error("Usage: bun tools/simulate.ts record|replay|shrink FILE -- --virtual-time MS [--seed N] -pa DIR MODULE FUNCTION");
+    args.includes("--") || args.includes("--damage") || args.includes("--stats") || args.includes("--interactive")) {
+  throw Error("Usage: bun tools/simulate.ts record|replay|shrink|bundle FILE -- --virtual-time MS [--seed N] -pa DIR MODULE FUNCTION");
 }
 
 const vm = resolve(process.env.VM ?? "./vm-cli");
 const jit = process.env.BLOOM_JIT ?? "off";
 const hash = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+// Bundles keep only the guest modules. OTP and executable identity are
+// validated against the installed copies on the replay host.
+const bundling = operation === "bundle";
+const destination = bundling ? join(file, "trace.json") : file;
+const saved = bundling || operation === "record" ? undefined : JSON.parse(readFileSync(file, "utf8"));
+const portable = bundling || saved?.config?.format === 2;
+const supplied = args.length;
+
+if (bundling) {
+  if (args.includes("--otp")) throw Error("Use implicit OTP libraries for bundles");
+
+  mkdirSync(file, { mode: 0o700 });
+}
 
 if (!args.includes("--otp")) {
   const info = 'io:format("~s~n~s~n~s~n~s~n~s~n",[erlang:system_info(otp_release),erlang:system_info(version),code:lib_dir(erts,ebin),code:lib_dir(stdlib,ebin),code:lib_dir(kernel,ebin)]),halt().';
@@ -29,19 +43,36 @@ if (!args.includes("--otp")) {
 }
 
 const modules: [string, string][] = [];
+let group = 0;
+
+function identity(input: string[]) {
+  let index = 0;
+
+  return portable ? input.map((arg, i) => input[i - 1] === "-pa" ? "modules-" + index++ : arg) : input;
+}
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] !== "-pa") continue;
 
   const dir = resolve(args[++i]);
+  const label = "modules-" + group++;
+  const copying = bundling && i < supplied;
+
+  if (copying) {
+    args[i] = resolve(file, label);
+    mkdirSync(args[i], { mode: 0o700 });
+  }
 
   for (const name of readdirSync(dir).filter(x => x.endsWith(".beam")).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)) {
     const path = join(dir, name);
-    modules.push([path, hash(path)]);
+
+    if (copying) copyFileSync(path, join(args[i], name));
+
+    modules.push([portable ? join(label, name) : path, hash(join(args[i], name))]);
   }
 }
 
-const config = { format: 1, build: hash(vm), jit, args, modules };
+const config = { format: portable ? 2 : 1, build: hash(vm), jit, args: identity(args), modules };
 const scratch = mkdtempSync(join(tmpdir(), "blood-schedule-"));
 
 function run(input: string[], schedule: string[] = []) {
@@ -124,18 +155,18 @@ function shrink(original: Result) {
   }
 
   verify(best, input);
-  writeFileSync(file + ".reduced", JSON.stringify({ config: { ...config, args: input }, result: best }) + "\n", { flag: "wx" });
+  writeFileSync(file + ".reduced", JSON.stringify({ config: { ...config, args: identity(input) }, result: best }) + "\n", { flag: "wx" });
   console.log("Reduced command arguments", JSON.stringify(input));
 }
 
 try {
-  if (operation === "record") {
+  if (operation === "record" || bundling) {
     const result = run(args);
-    writeFileSync(file, JSON.stringify({ config, result }) + "\n", { flag: "wx" });
+    writeFileSync(destination, JSON.stringify({ config, result }) + "\n", { flag: "wx" });
     console.log("Recorded", result.events.length, "events, guest status", result.status);
     process.stdout.write(result.out);
   } else {
-    const trace = JSON.parse(readFileSync(file, "utf8"));
+    const trace = saved;
 
     if (JSON.stringify(config) !== JSON.stringify(trace.config)) throw Error("Build, modules, settings or command changed");
 

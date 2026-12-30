@@ -23,6 +23,7 @@ const steps = new Map([
   ["ordering", []],
   ["cancellation", [25]],
   ["retry", [10, 30]],
+  ["storage", [10, 30, 70]],
 ]);
 
 async function reference() {

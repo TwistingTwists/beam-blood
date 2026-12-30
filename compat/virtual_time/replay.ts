@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
@@ -25,6 +25,15 @@ try {
   assert.match(simulate("record", "race.json", race), /result 0/);
 
   assert.match(simulate("replay", "race.json", race), /Verified/);
+
+  assert.match(simulate("bundle", "archive", race), /result 0/);
+
+  renameSync(join(dir, "archive"), join(dir, "moved"));
+
+  const moved = Bun.spawnSync([process.execPath, tool, "replay", join(dir,"moved","trace.json"), "--",
+    "--virtual-time", "0", "--seed", "42", "-pa", join(dir,"moved","modules-0"), ...race]);
+
+  assert.equal(moved.exitCode, 0, moved.stderr.toString());
 
   const trace = JSON.parse(readFileSync(join(dir, "race.json"), "utf8"));
 

@@ -1,0 +1,5 @@
+namespace vm
+
+/// Include messages already transferred from the actor queue into the
+/// selective receive inbox. Skipped messages are still in that inbox.
+pub fn Process.inbox_size(p: Process) -> u64 { p.waiting() }
