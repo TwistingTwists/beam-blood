@@ -288,6 +288,11 @@ matched(Bits, B) -> case B of <<X:Bits, _/bits>> -> {X rem 1000003, X =:= 0}; _ 
 %% ---- what programs such as Elixir ask of the system when they begin
 
 asked() ->
+    %% Asset installers choose binaries by CPU and OS. Darwin versions vary.
+    say(asked, system_architecture, fun() ->
+        [Cpu, _, Os | _] = string:tokens(erlang:system_info(system_architecture), "-"),
+        {Cpu, lists:takewhile(fun(C) -> C < $0 orelse C > $9 end, Os)}
+    end),
     [say(asked, What, fun() -> erlang:system_info(What) end) || What <- [endian, smp_support, threads, port_tasks, kernel_poll, eager_check_io, cpu_quota, debug_compiled,
         ets_always_compress, lock_checking, lock_counting, io_thread, break_ignored, decentralized_counter_groups_map, multi_scheduling_blockers, unknown_to_all]],
     %% These say how many there are, which each system may decide.
